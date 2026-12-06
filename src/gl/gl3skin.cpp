@@ -153,9 +153,12 @@ skinInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 	if(isPrelit && (!reinstance || geo->lockedSinceInst&Geometry::LOCKPRELIGHT)){
 		for(a = attribs; a->index != ATTRIB_COLOR; a++)
 			;
-		instColor(VERT_RGBA, verts + a->offset,
+		bool32 vertexAlpha = instColor(VERT_RGBA, verts + a->offset,
 			  geo->colors,
 			  header->totalNumVertex, a->stride);
+		// the render cb reads it per mesh
+		for(uint32 i = 0; i < header->numMeshes; i++)
+			header->inst[i].vertexAlpha = vertexAlpha;
 	}
 
 	// Texture coordinates

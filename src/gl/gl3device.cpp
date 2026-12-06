@@ -986,6 +986,9 @@ resetRenderState(void)
 
 	activeTexture = -1;
 	for(int i = 0; i < MAXNUMSTAGES; i++){
+		// forget a previous context's bindings
+		rwStateCache.texstage[i].raster = nil;
+		boundTexture[i] = ~0u;
 		setActiveTexture(i);
 		bindTexture(whitetex);
 	}
@@ -1469,11 +1472,17 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 	case Raster::CAMERATEXTURE:
 		switch(src->type){
 		case Raster::CAMERA:
+			{
+			// read from the source, not whatever render target is bound
+			uint32 prevfb = currentFramebuffer;
+			bindFramebuffer(natsrc->fbo);
 			setActiveTexture(0);
 			glBindTexture(GL_TEXTURE_2D, natdst->texid);
 			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, (dst->height-src->height)-y,
 				0, 0, src->width, src->height);
 			glBindTexture(GL_TEXTURE_2D, boundTexture[0]);
+			bindFramebuffer(prevfb);
+			}
 			return 1;
 		}
 		break;

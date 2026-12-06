@@ -51,6 +51,9 @@ getLevelSize(Raster *raster, int32 level)
 		if(h > minDim)
 			h /= 2;
 	}
+	// halving the stride is wrong for odd widths
+	if(!natras->isCompressed && level > 0)
+		s = w*natras->bpp;
 
 	return s*h;
 }
@@ -457,6 +460,8 @@ rasterLock(Raster *raster, int32 level, int32 lockMode)
 			if(raster->height > 1)
 				raster->height /= 2;
 		}
+		if(!natras->isCompressed && level > 0)
+			raster->stride = raster->width*natras->bpp;
 
 		allocSz = getLevelSize(raster, level);
 		px = (uint8*)rwMalloc(allocSz, MEMDUR_EVENT | ID_DRIVER);
@@ -500,6 +505,10 @@ assert(natras->format == GL_RGBA);
 	case Raster::CAMERA:
 		if(lockMode & Raster::PRIVATELOCK_WRITE)
 			assert(0 && "can't lock framebuffer for writing");
+		// the unlock puts back the size the app gave the camera since its creation, not the creation size
+		raster->originalWidth = raster->width;
+		raster->originalHeight = raster->height;
+		raster->originalStride = raster->stride;
 		raster->width = glGlobals.presentWidth;
 		raster->height = glGlobals.presentHeight;
 		raster->stride = raster->width*natras->bpp;
@@ -694,6 +703,8 @@ rasterFromImage(Raster *raster, Image *image)
 	case 4:
 	default:
 	err:
+		if(truecolimg)
+			truecolimg->destroy();
 		RWERROR((ERR_INVRASTER));
 		return 0;
 	}
@@ -741,12 +752,6 @@ rasterToImage(Raster *raster)
 	int32 depth;
 	Image *image;
 
-	bool unlock = false;
-	if(raster->pixels == nil){
-		raster->lock(0, Raster::LOCKREAD);
-		unlock = true;
-	}
-
 	Gl3Raster *natras = GETGL3RASTEREXT(raster);
 	if(natras->isCompressed){
 		// TODO
@@ -783,7 +788,14 @@ rasterToImage(Raster *raster)
 		RWERROR((ERR_INVRASTER));
 		return nil;
 	}
-		
+
+	// lock only after validating so error returns don't leave it locked
+	bool unlock = false;
+	if(raster->pixels == nil){
+		raster->lock(0, Raster::LOCKREAD);
+		unlock = true;
+	}
+
 	uint8 *in, *out;
 	image = Image::create(raster->width, raster->height, depth);
 	image->allocate();
@@ -877,7 +889,8 @@ destroyNativeRaster(void *object, int32 offset, int32)
 	natras->texid = 0;
 	natras->fbo = 0;
 
-	free(natras->backingStore);
+	rwFree(natras->backingStore);
+	natras->backingStore = nil;
 
 #endif
 	return object;
