@@ -509,7 +509,10 @@ assert(natras->format == GL_RGBA);
 		assert(raster->pixels == nil);
 		raster->pixels = px;
 		glReadBuffer(GL_BACK);
+		// rows are tightly packed, gl pads them to 4 by default
+		glPixelStorei(GL_PACK_ALIGNMENT, 1);
 		glReadPixels(0, 0, raster->width, raster->height, GL_RGB, GL_UNSIGNED_BYTE, px);
+		glPixelStorei(GL_PACK_ALIGNMENT, 4);
 
 		raster->privateFlags = lockMode;
 		break;
