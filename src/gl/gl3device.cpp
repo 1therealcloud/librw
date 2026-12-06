@@ -2274,7 +2274,11 @@ deviceSystemSDL3(DeviceReq req, void *arg, int32 n)
 		return 1;
 
 	case DEVICEGETSUBSSYSTEMINFO: {
-		const char *display_name = SDL_GetDisplayName(n);
+		// sdl3 names a display by its id, not its index
+		int count;
+		SDL_DisplayID *displays = SDL_GetDisplays(&count);
+		const char *display_name = displays && n >= 0 && n < count ? SDL_GetDisplayName(displays[n]) : nil;
+		SDL_free(displays);
 		if (display_name == nil)
 			return 0;
 		strncpy(((SubSystemInfo*)arg)->name, display_name, sizeof(SubSystemInfo::name));
