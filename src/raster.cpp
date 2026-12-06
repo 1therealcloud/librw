@@ -77,7 +77,14 @@ Raster::create(int32 width, int32 height, int32 depth, int32 format, int32 platf
 	s_plglist.construct(raster);
 
 //	printf("%d %d %d %d\n", raster->type, raster->width, raster->height, raster->depth);
-	return engine->driver[raster->platform]->rasterCreate(raster);
+	Raster *r = engine->driver[raster->platform]->rasterCreate(raster);
+	if(r == nil){
+		// driver failed, don't leak
+		s_plglist.destruct(raster);
+		rwFree(raster);
+		numAllocated--;
+	}
+	return r;
 }
 
 void
@@ -532,17 +539,27 @@ Raster::convertTexToCurrentPlatform(rw::Raster *ras)
 	// fall back to going through Image directly
 	int32 width, height, depth, format;
 	Image *img = ras->toImage();
+	if(img == nil)
+		return ras;
 	// TODO: maybe don't *always* do this?
 	img->unpalettize();
 	Raster::imageFindRasterFormat(img, Raster::TEXTURE, &width, &height, &depth, &format);
 	format |= ras->format & (Raster::MIPMAP | Raster::AUTOMIPMAP);
 	Raster *newras = Raster::create(width, height, depth, format);
+	if(newras == nil){
+		img->destroy();
+		return ras;
+	}
 	newras->setFromImage(img);
 	img->destroy();
 	int numLevels = ras->getNumLevels();
 	for(int i = 1; i < numLevels; i++){
 		ras->lock(i, Raster::LOCKREAD);
 		img = ras->toImage();
+		if(img == nil){
+			ras->unlock(i);
+			continue;
+		}
 		// TODO: maybe don't *always* do this?
 		img->unpalettize();
 		newras->lock(i, Raster::LOCKWRITE|Raster::LOCKNOFETCH);

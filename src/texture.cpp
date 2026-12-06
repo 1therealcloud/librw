@@ -200,7 +200,8 @@ TexDictionary::streamRead(Stream *stream)
 		if(tex == nil)
 			goto fail;
 		Texture::s_plglist.streamRead(stream, tex);
-		txd->add(tex);
+		// at the head, as rw's RwTexDictionaryAddTexture
+		txd->addFront(tex);
 	}
 	if(s_plglist.streamRead(stream, txd))
 		return txd;
@@ -357,7 +358,8 @@ Texture::read(const char *name, const char *mask)
 	if(tex && TEXTUREGLOBAL(currentTexDict)){
 		if(tex->dict)
 			tex->inDict.remove();
-		TEXTUREGLOBAL(currentTexDict)->add(tex);
+		// at the head, as rw's RwTexDictionaryAddTexture
+		TEXTUREGLOBAL(currentTexDict)->addFront(tex);
 	}
 	return tex;
 }

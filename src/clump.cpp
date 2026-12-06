@@ -270,6 +270,10 @@ Clump::streamRead(Stream *stream)
 			geometryList[i]->destroy();
 	rwFree(geometryList);
 	rwFree(frmlst.frames);
+	// avoid double free below
+	geometryList = nil;
+	numGeometries = 0;
+	frmlst.frames = nil;
 	if(s_plglist.streamRead(stream, clump))
 		return clump;
 
@@ -477,10 +481,13 @@ Atomic::destroy(void)
 void
 Atomic::setGeometry(Geometry *geo, uint32 flags)
 {
-	if(this->geometry)
-		this->geometry->destroy();
+	// as rw's RpAtomicSetGeometry: setting the same geometry again changes nothing (and mustn't free it)
+	if(geo == this->geometry)
+		return;
 	if(geo)
 		geo->addRef();
+	if(this->geometry)
+		this->geometry->destroy();
 	this->geometry = geo;
 	if(flags & SAMEBOUNDINGSPHERE)
 		return;
@@ -500,9 +507,17 @@ Atomic::getWorldBoundingSphere(void)
 	   (this->object.object.privateFlags & WORLDBOUNDDIRTY) == 0)
 		return s;
 	Matrix *ltm = this->getFrame()->getLTM();
-	// TODO: support scaling
 	V3d::transformPoints(&s->center, &this->boundingSphere.center, 1, ltm);
-	s->radius = this->boundingSphere.radius;
+	// as rw's RpAtomicGetWorldBoundingSphere: a matrix that isn't orthonormal scales the radius by its largest axis
+	if((ltm->flags & Matrix::TYPEMASK) != Matrix::TYPEORTHONORMAL){
+		float32 scale2 = dot(ltm->right, ltm->right);
+		float32 up2 = dot(ltm->up, ltm->up);
+		float32 at2 = dot(ltm->at, ltm->at);
+		if(up2 > scale2) scale2 = up2;
+		if(at2 > scale2) scale2 = at2;
+		s->radius = sqrtf(scale2) * this->boundingSphere.radius;
+	}else
+		s->radius = this->boundingSphere.radius;
 	this->object.object.privateFlags &= ~WORLDBOUNDDIRTY;
 	return s;
 }
