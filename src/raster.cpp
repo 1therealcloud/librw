@@ -182,7 +182,11 @@ Raster::createFromImage(Image *image, int32 platform)
 	raster = Raster::create(width, height, depth, format, platform);
 	if(raster == nil)
 		return nil;
-	return raster->setFromImage(image, platform);
+	if(raster->setFromImage(image, platform) == nil){
+		raster->destroy();
+		return nil;
+	}
+	return raster;
 }
 
 Image*
@@ -451,12 +455,17 @@ d3d_to_gl3(rw::Raster *ras)
 
 	Raster *newras = Raster::create(ras->width, ras->height, ras->depth,
 		                        ras->format | Raster::TEXTURE | Raster::DONTALLOCATE);
+	if(newras == nil)
+		return nil;
 	int numLevels = ras->getNumLevels();
 	gl3::allocateDXT(newras, dxt, numLevels, d3dras->hasAlpha);
 	for(int i = 0; i < numLevels; i++){
 		uint8 *srcpx = ras->lock(i, Raster::LOCKREAD);
 		uint8 *dstpx = newras->lock(i, Raster::LOCKWRITE | Raster::LOCKNOFETCH);
-		flipDXT(dxt, dstpx, srcpx, ras->width, ras->height);
+		// dimensions of this mip level
+		uint32 w = ras->width >> i;
+		uint32 h = ras->height >> i;
+		flipDXT(dxt, dstpx, srcpx, w ? w : 1, h ? h : 1);
 		ras->unlock(i);
 		newras->unlock(i);
 	}
@@ -487,12 +496,17 @@ xbox_to_gl3(rw::Raster *ras)
 
 	Raster *newras = Raster::create(ras->width, ras->height, ras->depth,
 		                        ras->format | Raster::TEXTURE | Raster::DONTALLOCATE);
+	if(newras == nil)
+		return nil;
 	int numLevels = ras->getNumLevels();
 	gl3::allocateDXT(newras, dxt, numLevels, xboxras->hasAlpha);
 	for(int i = 0; i < numLevels; i++){
 		uint8 *srcpx = ras->lock(i, Raster::LOCKREAD);
 		uint8 *dstpx = newras->lock(i, Raster::LOCKWRITE | Raster::LOCKNOFETCH);
-		flipDXT(dxt, dstpx, srcpx, ras->width, ras->height);
+		// dimensions of this mip level
+		uint32 w = ras->width >> i;
+		uint32 h = ras->height >> i;
+		flipDXT(dxt, dstpx, srcpx, w ? w : 1, h ? h : 1);
 		ras->unlock(i);
 		newras->unlock(i);
 	}
