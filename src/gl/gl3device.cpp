@@ -1678,6 +1678,7 @@ openSDL3(EngineOpenParams *openparams)
 	glGlobals.winHeight = openparams->height;
 	glGlobals.winTitle = openparams->windowtitle;
 	glGlobals.pWindow = openparams->window;
+	glGlobals.externalWindow = *openparams->window != nil;
 
 	memset(&gl3Caps, 0, sizeof(gl3Caps));
 
@@ -1720,11 +1721,56 @@ static struct {
 };
 
 static int
+startSDL3External(void)
+{
+	SDL_Window *win = *glGlobals.pWindow;
+	SDL_GLContext ctx = nil;
+
+	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, glGlobals.numSamples);
+
+	int i;
+	for(i = 0; profiles[i].gl; i++){
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, profiles[i].gl);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, profiles[i].major);
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, profiles[i].minor);
+
+		ctx = SDL_GL_CreateContext(win);
+		if(ctx){
+			gl3Caps.gles = profiles[i].gl == SDL_GL_CONTEXT_PROFILE_ES;
+			gl3Caps.glversion = profiles[i].major*10 + profiles[i].minor;
+			break;
+		}
+	}
+	if(ctx == nil){
+		RWERROR((ERR_GENERAL, SDL_GetError()));
+		return 0;
+	}
+
+	if (!((gl3Caps.gles ? gladLoadGLES2Loader : gladLoadGLLoader) ((GLADloadproc) SDL_GL_GetProcAddress, gl3Caps.glversion)) ) {
+		RWERROR((ERR_GENERAL, "gladLoadGLLoader failed"));
+		SDL_GL_DestroyContext(ctx);
+		return 0;
+	}
+
+	glGlobals.window = win;
+	glGlobals.glcontext = ctx;
+	glGlobals.presentWidth = 0;
+	glGlobals.presentHeight = 0;
+	glGlobals.presentOffX = 0;
+	glGlobals.presentOffY = 0;
+	return 1;
+}
+
+static int
 startSDL3(void)
 {
 	SDL_Window *win;
 	SDL_GLContext ctx;
 	DisplayMode *mode;
+
+	// the application owns the window, its size and fullscreen
+	if(glGlobals.externalWindow)
+		return startSDL3External();
 
 	mode = &glGlobals.modes[glGlobals.currentMode];
 
@@ -1783,7 +1829,8 @@ static int
 stopSDL3(void)
 {
 	SDL_GL_DestroyContext(glGlobals.glcontext);
-	SDL_DestroyWindow(glGlobals.window);
+	if(!glGlobals.externalWindow)
+		SDL_DestroyWindow(glGlobals.window);
 	return 1;
 }
 #elif defined(LIBRW_GLFW)
