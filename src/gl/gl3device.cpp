@@ -30,6 +30,10 @@ bool32 needToReadBackTextures;
 int32   alphaFunc;
 float32 alphaRef;
 
+// the shader drops alpha < low, so "greater" is "greater or equal" one step above the ref; the step is under
+// 1/65025, the smallest alpha two 8-bit factors (texture and vertex/material) can multiply to
+#define ALPHAGREATER_STEP (1.0f/65536.0f)
+
 struct UniformState
 {
 	float32 alphaRefLow;
@@ -533,11 +537,17 @@ setFilterMode(uint32 stage, int32 filter, int32 maxAniso = 1)
 				}
 				natras->filterMode = filter;
 			}
-			if(natras->maxAnisotropy != maxAniso){
-				setActiveTexture(stage);
-				glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)maxAniso);
-				natras->maxAnisotropy = maxAniso;
-			}
+		}
+	}
+	// the anisotropy is the raster's own state, as rw's d3d9 driver sets it with each texture: binding a raster
+	// takes the stage's filter from it, so tested only on a filter change it would almost never be applied
+	Raster *raster = rwStateCache.texstage[stage].raster;
+	if(raster){
+		Gl3Raster *natras = PLUGINOFFSET(Gl3Raster, raster, nativeRasterOffset);
+		if(natras->maxAnisotropy != maxAniso){
+			setActiveTexture(stage);
+			glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)maxAniso);
+			natras->maxAnisotropy = maxAniso;
 		}
 	}
 }
@@ -1013,7 +1023,7 @@ setLights(WorldLights *lightData)
 		bits |= VSLIGHT_DIRECT;
 		n++;
 		if(n >= MAX_LIGHTS)
-			goto out;
+			goto full;
 	}
 
 	for(i = 0; i < lightData->numLocals; i++){
@@ -1028,7 +1038,7 @@ setLights(WorldLights *lightData)
 			bits |= VSLIGHT_POINT;
 			n++;
 			if(n >= MAX_LIGHTS)
-				goto out;
+				goto full;
 			break;
 		case Light::SPOT:
 		case Light::SOFTSPOT:
@@ -1046,19 +1056,19 @@ setLights(WorldLights *lightData)
 			bits |= VSLIGHT_SPOT;
 			n++;
 			if(n >= MAX_LIGHTS)
-				goto out;
+				goto full;
 			break;
 		}
 	}
 
+	// the list ends at the first type 0, a full list has none
 	uniformObject.lightParams[n].type = 0.0f;
-
+full:
 	setUniform(u_ambLight, &uniformObject.ambLight);
 	setUniform(u_lightParams, uniformObject.lightParams);
 	setUniform(u_lightPosition, uniformObject.lightPosition);
 	setUniform(u_lightDirection, uniformObject.lightDirection);
 	setUniform(u_lightColor, uniformObject.lightColor);
-out:
 	objectDirty = 1;
 	return bits;
 }
@@ -1125,6 +1135,10 @@ flushCache(void)
 			alphaTest[0] = -1000.0f;
 			alphaTest[1] = alphaRef;
 			break;
+		case ALPHAGREATER:
+			alphaTest[0] = alphaRef + ALPHAGREATER_STEP;
+			alphaTest[1] = 1000.0f;
+			break;
 		}
 		setUniform(u_alphaRef, alphaTest);
 		uniformStateDirty[RWGL_ALPHAFUNC] = false;
@@ -1178,6 +1192,10 @@ flushCache(void)
 		case ALPHALESS:
 			uniformState.alphaRefLow = -1000.0f;
 			uniformState.alphaRefHigh = alphaRef;
+			break;
+		case ALPHAGREATER:
+			uniformState.alphaRefLow = alphaRef + ALPHAGREATER_STEP;
+			uniformState.alphaRefHigh = 1000.0f;
 			break;
 		}
 		uniformState.fogDisable = rwStateCache.fogEnable ? 0.0f : 1.0f;
@@ -1247,7 +1265,8 @@ getFramebufferRect(Raster *frameBuffer)
 #ifdef LIBRW_SDL2
 		SDL_GetWindowSize(glGlobals.window, &r.w, &r.h);
 #elif defined(LIBRW_SDL3)
-		SDL_GetWindowSize(glGlobals.window, &r.w, &r.h);
+		// the back buffer's pixels, as glfw's framebuffer size: the window's size is in points on a high density display
+		SDL_GetWindowSizeInPixels(glGlobals.window, &r.w, &r.h);
 #elif defined(LIBRW_GLFW)
 		glfwGetFramebufferSize(glGlobals.window, &r.w, &r.h);
 #else
@@ -1398,7 +1417,9 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 		mask |= GL_STENCIL_BUFFER_BIT;
 	glDepthMask(GL_TRUE);
 	glClear(mask);
-	glDepthMask(rwStateCache.zwrite);
+	// back to the mask gl has (the flushed one): the cache's own, if not flushed yet, would leave the two apart and a
+	// change back before the next draw would never reach gl
+	glDepthMask(oldGlState.depthMask);
 
 	if(setScissor)
 		glDisable(GL_SCISSOR_TEST);
@@ -1417,10 +1438,11 @@ showRaster(Raster *raster, uint32 flags)
 		SDL_GL_SetSwapInterval(0);
 	SDL_GL_SwapWindow(glGlobals.window);
 #elif defined(LIBRW_SDL3)
-	if(flags & Raster::FLIPWAITVSYNCH)
-		SDL_GL_SetSwapInterval(1);
-	else
-		SDL_GL_SetSwapInterval(0);
+	// set only on a change: wglSwapIntervalEXT every frame can stall the driver
+	int interval = (flags & Raster::FLIPWAITVSYNCH) ? 1 : 0;
+	int current;
+	if(!SDL_GL_GetSwapInterval(&current) || current != interval)
+		SDL_GL_SetSwapInterval(interval);
 	SDL_GL_SwapWindow(glGlobals.window);
 #elif defined(LIBRW_GLFW)
 	if(flags & Raster::FLIPWAITVSYNCH)

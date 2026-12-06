@@ -695,7 +695,9 @@ rasterFromImage(Raster *raster, Image *image)
 		return 0;
 	}
 
-	natras->hasAlpha = image->hasAlpha();
+	// only level 0 decides alpha, smaller mips must not overwrite it
+	if(raster->width == raster->originalWidth && raster->height == raster->originalHeight)
+		natras->hasAlpha = image->hasAlpha();
 
 	bool unlock = false;
 	if(raster->pixels == nil){
