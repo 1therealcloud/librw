@@ -62,8 +62,15 @@ Frame::destroy(void)
 		this->removeChild();
 	if(this->object.privateFlags & Frame::HIERARCHYSYNC)
 		this->inDirtyList.remove();
-	for(Frame *f = this->child; f; f = f->next)
+	Frame *next;
+	for(Frame *f = this->child; f; f = next){
+		next = f->next;
 		f->object.parent = nil;
+		f->next = nil;
+		// orphaned children become roots, root must not point at us
+		f->setHierarchyRoot(f);
+		f->updateObjects();
+	}
 	rwFree(this);
 	numAllocated--;
 }

@@ -320,9 +320,9 @@ defaultReadCB(const char *name, const char *mask)
 	img = Image::readMasked(name, mask);
 	if(img){
 		tex = Texture::create(Raster::createFromImage(img));
-		strncpy(tex->name, name, 32);
+		strncpy(tex->name, name, 31);
 		if(mask)
-			strncpy(tex->mask, mask, 32);
+			strncpy(tex->mask, mask, 31);
 		img->destroy();
 		return tex;
 	}else
@@ -349,9 +349,9 @@ Texture::read(const char *name, const char *mask)
 		tex = Texture::create(nil);
 		if(tex == nil)
 			return nil;
-		strncpy(tex->name, name, 32);
+		strncpy(tex->name, name, 31);
 		if(mask)
-			strncpy(tex->mask, mask, 32);
+			strncpy(tex->mask, mask, 31);
 		raster = Raster::create(0, 0, 0, Raster::DONTALLOCATE);
 		tex->raster = raster;
 	}
@@ -362,6 +362,17 @@ Texture::read(const char *name, const char *mask)
 		TEXTUREGLOBAL(currentTexDict)->addFront(tex);
 	}
 	return tex;
+}
+
+// read a string chunk without overflowing buf
+static void
+readClampedString(Stream *stream, char *buf, uint32 size, uint32 length)
+{
+	uint32 n = length < size-1 ? length : size-1;
+	stream->read8(buf, n);
+	buf[n] = '\0';
+	if(length > n)
+		stream->seek(length - n);
 }
 
 Texture*
@@ -385,13 +396,13 @@ Texture::streamRead(Stream *stream)
 		RWERROR((ERR_CHUNK, "STRING"));
 		return nil;
 	}
-	stream->read8(name, length);
+	readClampedString(stream, name, sizeof(name), length);
 
 	if(!findChunk(stream, ID_STRING, &length, nil)){
 		RWERROR((ERR_CHUNK, "STRING"));
 		return nil;
 	}
-	stream->read8(mask, length);
+	readClampedString(stream, mask, sizeof(mask), length);
 
 	bool32 mipState = getMipmapping();
 	bool32 autoMipState = getAutoMipmapping();

@@ -157,7 +157,13 @@ Clump::streamRead(Stream *stream)
 		RWERROR((ERR_CHUNK, "STRUCT"));
 		return nil;
 	}
-	stream->read32(buf, length);
+	// struct is 4 or 12 bytes, don't overflow buf on bad data
+	buf[1] = buf[2] = 0;
+	if(length > sizeof(buf)){
+		stream->read32(buf, sizeof(buf));
+		stream->seek(length - sizeof(buf));
+	}else
+		stream->read32(buf, length);
 	int32 numAtomics = buf[0];
 	int32 numLights = 0;
 	int32 numCameras = 0;
