@@ -1197,7 +1197,7 @@ static void
 setFrameBuffer(Camera *cam)
 {
 	Raster *fbuf = cam->frameBuffer->parent;
-	Raster *zbuf = cam->zBuffer->parent;
+	Raster *zbuf = cam->zBuffer ? cam->zBuffer->parent : nil;
 	assert(fbuf);
 
 	Gl3Raster *natfb = PLUGINOFFSET(Gl3Raster, fbuf, nativeRasterOffset);
