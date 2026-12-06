@@ -462,10 +462,8 @@ d3d_to_gl3(rw::Raster *ras)
 	for(int i = 0; i < numLevels; i++){
 		uint8 *srcpx = ras->lock(i, Raster::LOCKREAD);
 		uint8 *dstpx = newras->lock(i, Raster::LOCKWRITE | Raster::LOCKNOFETCH);
-		// dimensions of this mip level
-		uint32 w = ras->width >> i;
-		uint32 h = ras->height >> i;
-		flipDXT(dxt, dstpx, srcpx, w ? w : 1, h ? h : 1);
+		// the lock gives ras this level's size
+		flipDXT(dxt, dstpx, srcpx, ras->width, ras->height);
 		ras->unlock(i);
 		newras->unlock(i);
 	}
@@ -503,10 +501,8 @@ xbox_to_gl3(rw::Raster *ras)
 	for(int i = 0; i < numLevels; i++){
 		uint8 *srcpx = ras->lock(i, Raster::LOCKREAD);
 		uint8 *dstpx = newras->lock(i, Raster::LOCKWRITE | Raster::LOCKNOFETCH);
-		// dimensions of this mip level
-		uint32 w = ras->width >> i;
-		uint32 h = ras->height >> i;
-		flipDXT(dxt, dstpx, srcpx, w ? w : 1, h ? h : 1);
+		// the lock gives ras this level's size
+		flipDXT(dxt, dstpx, srcpx, ras->width, ras->height);
 		ras->unlock(i);
 		newras->unlock(i);
 	}
