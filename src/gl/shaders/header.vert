@@ -1,8 +1,4 @@
 
-// the same geometry gives the same depth in every shader, as d3d9's fixed function did, so coplanar copies
-// drawn by different pipelines don't z-fight
-invariant gl_Position;
-
 //#define DIRECTIONALS
 //#define POINTLIGHTS
 //#define SPOTLIGHTS

@@ -1,9 +1,5 @@
 const char *header_vert_src =
 
-"// the same geometry gives the same depth in every shader, as d3d9's fixed function did, so coplanar copies\n"
-"// drawn by different pipelines don't z-fight\n"
-"invariant gl_Position;\n"
-"\n"
 "//#define DIRECTIONALS\n"
 "//#define POINTLIGHTS\n"
 "//#define SPOTLIGHTS\n"
