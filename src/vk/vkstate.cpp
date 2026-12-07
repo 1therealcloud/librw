@@ -2341,7 +2341,7 @@ void
 closeState(void)
 {
 	VkDevice dev = vkGlobals.device;
-	vkDeviceWaitIdle(dev);
+	deviceWaitIdle();
 	savePipelineCache();
 	if(keysFile){
 		fclose(keysFile);
