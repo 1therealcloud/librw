@@ -1355,10 +1355,13 @@ addVideoMode(const SDL_DisplayMode *mode)
 {
 	int i;
 
+	// deviation: only the 32 bit modes, one per resolution whatever the format
+	if(SDL_BITSPERPIXEL(mode->format) <= 16)
+		return;
+
 	for(i = 1; i < vkGlobals.numModes; i++){
 		if(vkGlobals.modes[i].mode.w == mode->w &&
-		   vkGlobals.modes[i].mode.h == mode->h &&
-		   vkGlobals.modes[i].mode.format == mode->format){
+		   vkGlobals.modes[i].mode.h == mode->h){
 			// had this mode already, remember highest refresh rate
 			if(mode->refresh_rate > vkGlobals.modes[i].mode.refresh_rate)
 				vkGlobals.modes[i].mode.refresh_rate = mode->refresh_rate;
