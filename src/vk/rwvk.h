@@ -30,6 +30,10 @@ extern VkCaps vkCaps;
 void initSkin(void);
 void initMatFX(void);
 
+// exponent of the curve the finished frame goes through before it is shown, 1 leaves it alone.
+// screenshots are read before it
+void setGamma(float32 exponent);
+
 void *destroyNativeData(void *object, int32, int32);
 
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);

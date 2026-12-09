@@ -869,6 +869,8 @@ destroySwapchainResources(void)
 	vkGlobals.numImages = 0;
 }
 
+static void destroyGammaTarget(void);
+
 static bool32
 createSwapchain(void)
 {
@@ -903,6 +905,7 @@ createSwapchain(void)
 	vkb::Swapchain sc = ret.value();
 
 	destroySwapchainResources();
+	destroyGammaTarget();
 	if(vkGlobals.swapchain)
 		vkDestroySwapchainKHR(vkGlobals.device, vkGlobals.swapchain, nil);
 
@@ -1277,6 +1280,259 @@ submitAndWait(void)
 	invalidateCmdState();
 }
 
+/*
+ * Gamma
+ */
+
+// the finished frame is copied out and drawn back into the swapchain image through the curve.
+// a copy is cheaper here than a camera that renders somewhere else: everything targets the swapchain directly
+// and msaa resolves into it
+
+#include "shaders/spv/gamma_vert.spv.inc"
+#include "shaders/spv/gamma_frag.spv.inc"
+
+static float32 gammaExponent = 1.0f;
+static VkDescriptorSetLayout gammaSetLayout;
+static VkPipelineLayout gammaLayout;
+static VkDescriptorPool gammaPool;
+static VkDescriptorSet gammaSet;
+// made at the first use, dropped with the swapchain
+static VkPipeline gammaPipeline;
+static VkImage gammaImage;
+static VmaAllocation gammaAlloc;
+static VkImageView gammaView;
+static VkImageLayout gammaImageLayout;
+
+void
+setGamma(float32 exponent)
+{
+	gammaExponent = exponent;
+}
+
+static void
+openGamma(void)
+{
+	VkDescriptorSetLayoutBinding bind = {};
+	bind.binding = 0;
+	bind.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	bind.descriptorCount = 1;
+	bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	VkDescriptorSetLayoutCreateInfo linfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	linfo.bindingCount = 1;
+	linfo.pBindings = &bind;
+	vkCreateDescriptorSetLayout(vkGlobals.device, &linfo, nil, &gammaSetLayout);
+
+	VkPushConstantRange push = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float32) };
+	VkPipelineLayoutCreateInfo pinfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	pinfo.setLayoutCount = 1;
+	pinfo.pSetLayouts = &gammaSetLayout;
+	pinfo.pushConstantRangeCount = 1;
+	pinfo.pPushConstantRanges = &push;
+	vkCreatePipelineLayout(vkGlobals.device, &pinfo, nil, &gammaLayout);
+
+	VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+	VkDescriptorPoolCreateInfo dinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+	dinfo.maxSets = 1;
+	dinfo.poolSizeCount = 1;
+	dinfo.pPoolSizes = &size;
+	vkCreateDescriptorPool(vkGlobals.device, &dinfo, nil, &gammaPool);
+	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	ainfo.descriptorPool = gammaPool;
+	ainfo.descriptorSetCount = 1;
+	ainfo.pSetLayouts = &gammaSetLayout;
+	vkAllocateDescriptorSets(vkGlobals.device, &ainfo, &gammaSet);
+}
+
+// the device is idle
+static void
+destroyGammaTarget(void)
+{
+	if(gammaPipeline)
+		vkDestroyPipeline(vkGlobals.device, gammaPipeline, nil);
+	if(gammaView)
+		vkDestroyImageView(vkGlobals.device, gammaView, nil);
+	if(gammaImage)
+		vmaDestroyImage(vkGlobals.allocator, gammaImage, gammaAlloc);
+	gammaPipeline = VK_NULL_HANDLE;
+	gammaView = VK_NULL_HANDLE;
+	gammaImage = VK_NULL_HANDLE;
+	gammaAlloc = nil;
+}
+
+static void
+closeGamma(void)
+{
+	destroyGammaTarget();
+	vkDestroyDescriptorPool(vkGlobals.device, gammaPool, nil);
+	vkDestroyPipelineLayout(vkGlobals.device, gammaLayout, nil);
+	vkDestroyDescriptorSetLayout(vkGlobals.device, gammaSetLayout, nil);
+	gammaPool = VK_NULL_HANDLE;
+	gammaSet = VK_NULL_HANDLE;
+	gammaLayout = VK_NULL_HANDLE;
+	gammaSetLayout = VK_NULL_HANDLE;
+}
+
+// copy of the swapchain image and the pipeline for its format
+static bool32
+createGammaTarget(void)
+{
+	VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = vkGlobals.colorFormat;
+	ici.extent.width = vkGlobals.extent.width;
+	ici.extent.height = vkGlobals.extent.height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	VmaAllocationCreateInfo aci = {};
+	aci.usage = VMA_MEMORY_USAGE_AUTO;
+	aci.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	if(!VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &gammaImage, &gammaAlloc, nil)))
+		return 0;
+	gammaImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+	vci.image = gammaImage;
+	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	vci.format = vkGlobals.colorFormat;
+	vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	vci.subresourceRange.levelCount = 1;
+	vci.subresourceRange.layerCount = 1;
+	if(!VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &gammaView))){
+		destroyGammaTarget();
+		return 0;
+	}
+	// the set isn't in use, the last frame that read it was before the idle swapchain change
+	VkDescriptorImageInfo img = {};
+	img.sampler = getSampler(Texture::NEAREST, Texture::CLAMP, Texture::CLAMP, 1, 0);
+	img.imageView = gammaView;
+	img.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	w.dstSet = gammaSet;
+	w.descriptorCount = 1;
+	w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w.pImageInfo = &img;
+	vkUpdateDescriptorSets(vkGlobals.device, 1, &w, 0, nil);
+
+	VkShaderModule vs, fs;
+	VkShaderModuleCreateInfo mci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+	mci.codeSize = sizeof(gamma_vert_spv);
+	mci.pCode = gamma_vert_spv;
+	vkCreateShaderModule(vkGlobals.device, &mci, nil, &vs);
+	mci.codeSize = sizeof(gamma_frag_spv);
+	mci.pCode = gamma_frag_spv;
+	vkCreateShaderModule(vkGlobals.device, &mci, nil, &fs);
+	VkPipelineShaderStageCreateInfo stages[2] = {};
+	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = vs;
+	stages[0].pName = "main";
+	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = fs;
+	stages[1].pName = "main";
+	VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+	VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+	vp.viewportCount = 1;
+	vp.scissorCount = 1;
+	VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.cullMode = VK_CULL_MODE_NONE;
+	rs.lineWidth = 1.0f;
+	VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	VkPipelineColorBlendAttachmentState att = {};
+	att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+		VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+	cb.attachmentCount = 1;
+	cb.pAttachments = &att;
+	VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+	ds.dynamicStateCount = 2;
+	ds.pDynamicStates = dyn;
+	VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+	ri.colorAttachmentCount = 1;
+	ri.pColorAttachmentFormats = &vkGlobals.colorFormat;
+	VkGraphicsPipelineCreateInfo gpi = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+	gpi.pNext = &ri;
+	gpi.stageCount = 2;
+	gpi.pStages = stages;
+	gpi.pVertexInputState = &vi;
+	gpi.pInputAssemblyState = &ia;
+	gpi.pViewportState = &vp;
+	gpi.pRasterizationState = &rs;
+	gpi.pMultisampleState = &ms;
+	gpi.pColorBlendState = &cb;
+	gpi.pDynamicState = &ds;
+	gpi.layout = gammaLayout;
+	VkResult res = vkCreateGraphicsPipelines(vkGlobals.device, VK_NULL_HANDLE, 1, &gpi, nil, &gammaPipeline);
+	vkDestroyShaderModule(vkGlobals.device, vs, nil);
+	vkDestroyShaderModule(vkGlobals.device, fs, nil);
+	if(!VKCHECK(res)){
+		gammaPipeline = VK_NULL_HANDLE;
+		destroyGammaTarget();
+		return 0;
+	}
+	return 1;
+}
+
+// the last thing in the frame, the swapchain image is drawn over with the curve of its copy
+static void
+applyGamma(VkCommandBuffer cmd)
+{
+	VkImage image = vkGlobals.images[vkGlobals.imageIndex];
+	VkImageLayout *layout = &vkGlobals.imageLayouts[vkGlobals.imageIndex];
+	// optimisation: the curve is the identity
+	if(gammaExponent == 1.0f || *layout == VK_IMAGE_LAYOUT_UNDEFINED)
+		return;
+	if(gammaImage == VK_NULL_HANDLE && !createGammaTarget())
+		return;
+
+	transitionImage(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, *layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	transitionImage(cmd, gammaImage, VK_IMAGE_ASPECT_COLOR_BIT, gammaImageLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	VkImageCopy copy = {};
+	copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	copy.srcSubresource.layerCount = 1;
+	copy.dstSubresource = copy.srcSubresource;
+	copy.extent.width = vkGlobals.extent.width;
+	copy.extent.height = vkGlobals.extent.height;
+	copy.extent.depth = 1;
+	vkCmdCopyImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		gammaImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+	transitionImage(cmd, gammaImage, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	gammaImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	transitionImage(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	*layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	color.imageView = vkGlobals.imageViews[vkGlobals.imageIndex];
+	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+	info.renderArea.extent = vkGlobals.extent;
+	info.layerCount = 1;
+	info.colorAttachmentCount = 1;
+	info.pColorAttachments = &color;
+	vkCmdBeginRendering(cmd, &info);
+	VkViewport vp = { 0.0f, 0.0f, (float)vkGlobals.extent.width, (float)vkGlobals.extent.height, 0.0f, 1.0f };
+	VkRect2D scissor = { { 0, 0 }, vkGlobals.extent };
+	vkCmdSetViewport(cmd, 0, 1, &vp);
+	vkCmdSetScissor(cmd, 0, 1, &scissor);
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gammaPipeline);
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gammaLayout, 0, 1, &gammaSet, 0, nil);
+	vkCmdPushConstants(cmd, gammaLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float32), &gammaExponent);
+	vkCmdDraw(cmd, 3, 1, 0, 0);
+	vkCmdEndRendering(cmd);
+}
+
 static void
 showRaster(Raster *raster, uint32 flags)
 {
@@ -1286,6 +1542,8 @@ showRaster(Raster *raster, uint32 flags)
 	if(!vkGlobals.frameStarted)
 		return;
 	endRendering();
+	if(!vkGlobals.minimized)
+		applyGamma(vkGlobals.cmd);
 
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];
 	if(vkGlobals.minimized){
@@ -1708,6 +1966,7 @@ initVulkan(void)
 	if(!openShaders())
 		return 0;
 	openState();
+	openGamma();
 	openIm2D();
 	openIm3D();
 	return 1;
@@ -1722,6 +1981,7 @@ termVulkan(void)
 		runDeferred(&vkGlobals.frames[i], allDeferred);
 	closeIm3D();
 	closeIm2D();
+	closeGamma();
 	closeState();
 	closeShaders();
 	deviceWaitIdle();

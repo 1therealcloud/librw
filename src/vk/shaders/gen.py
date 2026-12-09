@@ -27,6 +27,8 @@ variants = [
 	("simple_noAT_frag", "simple.frag", ["-DNO_ALPHATEST"]),
 	("matfx_env_frag", "matfx_env.frag", []),
 	("matfx_env_noAT_frag", "matfx_env.frag", ["-DNO_ALPHATEST"]),
+	("gamma_vert", "gamma.vert", []),
+	("gamma_frag", "gamma.frag", []),
 ]
 
 here = os.path.dirname(os.path.abspath(__file__))
