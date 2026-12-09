@@ -176,6 +176,15 @@ skinInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 		instColor(VERT_RGBA, verts + a->offset,
 			  (RGBA*)skin->indices,
 			  header->totalNumVertex, a->stride);
+		// optimisation: only the skin's bones are uploaded, the rest of the palette
+		// is stale ring memory, so no vertex may index past them (even with weight 0)
+		uint8 maxBone = skin->numBones < MAXBONES ? skin->numBones : MAXBONES;
+		maxBone = maxBone > 0 ? maxBone-1 : 0;
+		uint8 *idx = verts + a->offset;
+		for(uint32 i = 0; i < header->totalNumVertex; i++, idx += a->stride)
+			for(int32 j = 0; j < 4; j++)
+				if(idx[j] > maxBone)
+					idx[j] = maxBone;
 	}
 
 	// creates the VMA buffer on first call, re-uploads otherwise
@@ -198,7 +207,10 @@ uploadSkinMatrices(Atomic *a)
 	int n = hier && hier->numNodes < MAXBONES ? hier->numNodes : MAXBONES;
 	int nb = skin->numBones < MAXBONES ? skin->numBones : MAXBONES;
 
-	// always the full palette so the uniform block range is fixed
+	// the uniform block range is fixed to the full palette, but the vertices
+	// never index past the skin's bones (clamped at instancing)
+	if(nb < 1)
+		nb = 1;
 	uint32 offset;
 	Matrix *m = (Matrix*)allocUniform(MAXBONES*16*sizeof(float), &offset);
 	Matrix *start = m;
@@ -230,8 +242,8 @@ uploadSkinMatrices(Atomic *a)
 			m++;
 		}
 	}
-	// ring memory is stale, fill the rest of the palette
-	for(i = m - start; i < MAXBONES; i++){
+	// optimisation: identity only up to the bones the vertices can index
+	for(i = m - start; i < nb; i++){
 		m->setIdentity();
 		m->flags = 0;
 		m++;
