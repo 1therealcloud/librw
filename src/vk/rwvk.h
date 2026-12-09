@@ -34,6 +34,31 @@ void initMatFX(void);
 // screenshots are read before it
 void setGamma(float32 exponent);
 
+// nvidia reflex, VK_NV_low_latency2. all of it does nothing without the extension
+enum ReflexMode
+{
+	REFLEX_OFF,
+	REFLEX_ON,
+	REFLEX_BOOST	// on, the gpu's clocks kept up
+};
+// the frame's points in time for the driver's latency measures
+enum ReflexMarker
+{
+	REFLEX_SIMULATION_START,	// starts the next frame
+	REFLEX_SIMULATION_END,
+	REFLEX_RENDERSUBMIT_START,
+	REFLEX_INPUT_SAMPLE
+};
+bool32 reflexSupported(void);
+// intervalUs is the shortest time between frames the sleep keeps to, 0 for none.
+// cheap when nothing changed, it stays across swapchains
+void setReflexMode(int32 mode, uint32 intervalUs);
+// waits until the next frame should start, before its input is read.
+// returns 0 if it didn't wait: reflex off or nothing presented to
+bool32 reflexSleep(void);
+// the end of the frame's submit and its present are marked by the device
+void reflexMarker(int32 marker);
+
 void *destroyNativeData(void *object, int32, int32);
 
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);

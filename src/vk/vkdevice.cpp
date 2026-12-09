@@ -647,6 +647,7 @@ struct PresentJob
 	bool32 acquire;
 	VkFence nextFence;
 	VkSemaphore nextSem;
+	uint64 presentId;	// reflex's frame, 0 for none
 };
 
 static std::mutex queueLock;
@@ -668,6 +669,19 @@ queueSubmit(const VkSubmitInfo2 *si, VkFence fence)
 {
 	std::lock_guard<std::mutex> l(queueLock);
 	return vkQueueSubmit2(vkGlobals.queue, 1, si, fence);
+}
+
+// reflex's markers go with the present id of their frame. the spec asks no external sync of them,
+// the present thread sets its own
+static void
+setLatencyMarker(VkLatencyMarkerNV marker, uint64 presentId)
+{
+	if(!vkGlobals.lowLatency || presentId == 0 || vkGlobals.swapchain == VK_NULL_HANDLE)
+		return;
+	VkSetLatencyMarkerInfoNV mi = { VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV };
+	mi.presentID = presentId;
+	mi.marker = marker;
+	vkSetLatencyMarkerNV(vkGlobals.device, vkGlobals.swapchain, &mi);
 }
 
 static void
@@ -694,7 +708,13 @@ presentMain(void)
 		si.pCommandBufferInfos = job.cbi;
 		si.signalSemaphoreInfoCount = 1;
 		si.pSignalSemaphoreInfos = &signal;
+		// the driver ties the gpu's work to the frame
+		VkLatencySubmissionPresentIdNV submitId = { VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV };
+		submitId.presentID = job.presentId;
+		if(job.presentId)
+			si.pNext = &submitId;
 		VKCHECK(queueSubmit(&si, job.fence));
+		setLatencyMarker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, job.presentId);
 		l.lock();
 		presentSubmitted = 1;
 		l.unlock();
@@ -720,11 +740,18 @@ presentMain(void)
 		pi.swapchainCount = 1;
 		pi.pSwapchains = &vkGlobals.swapchain;
 		pi.pImageIndices = &job.imageIndex;
+		VkPresentIdKHR presentId = { VK_STRUCTURE_TYPE_PRESENT_ID_KHR };
+		presentId.swapchainCount = 1;
+		presentId.pPresentIds = &job.presentId;
+		if(job.presentId)
+			pi.pNext = &presentId;
 		VkResult res;
+		setLatencyMarker(VK_LATENCY_MARKER_PRESENT_START_NV, job.presentId);
 		{
 			std::lock_guard<std::mutex> q(queueLock);
 			res = vkQueuePresentKHR(vkGlobals.queue, &pi);
 		}
+		setLatencyMarker(VK_LATENCY_MARKER_PRESENT_END_NV, job.presentId);
 
 		l.lock();
 		if(res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR)
@@ -884,6 +911,7 @@ destroySwapchainResources(void)
 }
 
 static void destroyGammaTarget(void);
+static void applyLatencySleepMode(void);
 
 static bool32
 createSwapchain(void)
@@ -911,6 +939,11 @@ createSwapchain(void)
 	if(fullScreenExclusiveControl)
 		builder.add_pNext(&fse);
 #endif
+	// reflex works only on swapchains made for it
+	VkSwapchainLatencyCreateInfoNV lci = { VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV };
+	lci.latencyModeEnable = VK_TRUE;
+	if(vkGlobals.lowLatency)
+		builder.add_pNext(&lci);
 	if(vkGlobals.vsync)
 		builder.set_desired_present_mode(VK_PRESENT_MODE_FIFO_KHR);
 	else{
@@ -949,6 +982,8 @@ createSwapchain(void)
 		vkGlobals.imageLayouts[i] = VK_IMAGE_LAYOUT_UNDEFINED;
 		vkCreateSemaphore(vkGlobals.device, &sci, nil, &vkGlobals.renderSems[i]);
 	}
+	// the sleep mode is the swapchain's
+	applyLatencySleepMode();
 
 	return 1;
 }
@@ -1555,6 +1590,124 @@ applyGamma(VkCommandBuffer cmd)
 	vkCmdEndRendering(cmd);
 }
 
+/*
+ * Reflex
+ */
+
+// VK_NV_low_latency2: the sleep before a frame's input keeps the gpu's queue short, the markers tell the driver
+// where the frame's time goes. a frame's markers and its present share its id
+
+static VkSemaphore latencySem;	// timeline, the sleep signals it when the frame should start
+static uint64 latencySemValue;
+static int32 latencyMode;
+static uint32 latencyInterval;
+static uint64 latencyFrameId;	// of the frame being made
+static uint64 latencyPresentId;	// of the last present, they only grow
+static const uint64 latencySleepTimeout = 200*1000*1000;	// ns
+
+static bool32
+createLatencySem(void)
+{
+	VkSemaphoreTypeCreateInfo tci = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+	tci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+	tci.initialValue = 0;
+	VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+	sci.pNext = &tci;
+	latencySemValue = 0;
+	latencyFrameId = 0;
+	latencyPresentId = 0;
+	return vkCreateSemaphore(vkGlobals.device, &sci, nil, &latencySem) == VK_SUCCESS;
+}
+
+static void
+destroyLatencySem(void)
+{
+	if(latencySem)
+		vkDestroySemaphore(vkGlobals.device, latencySem, nil);
+	latencySem = VK_NULL_HANDLE;
+}
+
+static void
+applyLatencySleepMode(void)
+{
+	if(!vkGlobals.lowLatency || vkGlobals.swapchain == VK_NULL_HANDLE)
+		return;
+	VkLatencySleepModeInfoNV mi = { VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV };
+	mi.lowLatencyMode = latencyMode != REFLEX_OFF;
+	mi.lowLatencyBoost = latencyMode == REFLEX_BOOST;
+	mi.minimumIntervalUs = latencyMode != REFLEX_OFF ? latencyInterval : 0;
+	VKCHECK(vkSetLatencySleepModeNV(vkGlobals.device, vkGlobals.swapchain, &mi));
+}
+
+bool32
+reflexSupported(void)
+{
+	return vkGlobals.lowLatency;
+}
+
+void
+setReflexMode(int32 mode, uint32 intervalUs)
+{
+	if(mode < REFLEX_OFF || mode > REFLEX_BOOST)
+		mode = REFLEX_OFF;
+	if(mode == REFLEX_OFF)
+		intervalUs = 0;
+	if(mode == latencyMode && intervalUs == latencyInterval)
+		return;
+	latencyMode = mode;
+	latencyInterval = intervalUs;
+	applyLatencySleepMode();
+}
+
+bool32
+reflexSleep(void)
+{
+	if(!vkGlobals.lowLatency || latencyMode == REFLEX_OFF || latencySem == VK_NULL_HANDLE ||
+	   vkGlobals.swapchain == VK_NULL_HANDLE || vkGlobals.minimized)
+		return 0;
+	VkLatencySleepInfoNV si = { VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV };
+	si.signalSemaphore = latencySem;
+	si.value = latencySemValue+1;
+	if(vkLatencySleepNV(vkGlobals.device, vkGlobals.swapchain, &si) != VK_SUCCESS)
+		return 0;
+	latencySemValue = si.value;
+	VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+	wi.semaphoreCount = 1;
+	wi.pSemaphores = &latencySem;
+	wi.pValues = &latencySemValue;
+	// a signal that never comes doesn't hang the game
+	vkWaitSemaphores(vkGlobals.device, &wi, latencySleepTimeout);
+	return 1;
+}
+
+void
+reflexMarker(int32 marker)
+{
+	static const VkLatencyMarkerNV markers[] = {
+		VK_LATENCY_MARKER_SIMULATION_START_NV,
+		VK_LATENCY_MARKER_SIMULATION_END_NV,
+		VK_LATENCY_MARKER_RENDERSUBMIT_START_NV,
+		VK_LATENCY_MARKER_INPUT_SAMPLE_NV
+	};
+	if(!vkGlobals.lowLatency || marker < 0 || marker >= (int32)nelem(markers))
+		return;
+	if(marker == REFLEX_SIMULATION_START)
+		latencyFrameId++;
+	setLatencyMarker(markers[marker], latencyFrameId);
+}
+
+// the id of the frame being shown. a show without a new frame (loading screens) gets one of its own
+static uint64
+takeLatencyPresentId(void)
+{
+	if(!vkGlobals.lowLatency)
+		return 0;
+	if(latencyFrameId <= latencyPresentId)
+		latencyFrameId = latencyPresentId+1;
+	latencyPresentId = latencyFrameId;
+	return latencyPresentId;
+}
+
 static void
 showRaster(Raster *raster, uint32 flags)
 {
@@ -1610,6 +1763,7 @@ showRaster(Raster *raster, uint32 flags)
 	j->acquire = vsync == vkGlobals.vsync;
 	j->nextFence = vkGlobals.frames[next].fence;
 	j->nextSem = vkGlobals.frames[next].acquireSem;
+	j->presentId = takeLatencyPresentId();
 	{
 		std::lock_guard<std::mutex> l(presentLock);
 		presentBusy = 1;
@@ -1864,6 +2018,29 @@ startVulkan(void)
 	fullScreenExclusiveControl = surfaceCaps2 &&
 		phys.enable_extension_if_present(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 #endif
+	// nvidia reflex where we have it: its sleep signals a timeline semaphore, its markers go with present ids
+	static const char *llExts[] = {
+		VK_NV_LOW_LATENCY_2_EXTENSION_NAME,
+		VK_KHR_PRESENT_ID_EXTENSION_NAME
+	};
+	vkGlobals.lowLatency = 0;
+	if(phys.is_extension_present(llExts[0]) && phys.is_extension_present(llExts[1])){
+		VkPhysicalDeviceVulkan12Features tl = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+		VkPhysicalDevicePresentIdFeaturesKHR pid = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
+		VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+		f2.pNext = &tl;
+		tl.pNext = &pid;
+		vkGetPhysicalDeviceFeatures2(phys.physical_device, &f2);
+		if(tl.timelineSemaphore && pid.presentId){
+			tl = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+			tl.timelineSemaphore = VK_TRUE;
+			pid = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
+			pid.presentId = VK_TRUE;
+			vkGlobals.lowLatency = phys.enable_extensions_if_present(nelem(llExts), llExts) &&
+				phys.enable_extension_features_if_present(tl) &&
+				phys.enable_extension_features_if_present(pid);
+		}
+	}
 
 	vkb::DeviceBuilder db(phys);
 	auto devRet = db.build();
@@ -1926,6 +2103,8 @@ startVulkan(void)
 	vkAllocateCommandBuffers(vkGlobals.device, &ai, &vkGlobals.oneTimeCmd);
 	fci.flags = 0;
 	vkCreateFence(vkGlobals.device, &fci, nil, &vkGlobals.oneTimeFence);
+	if(vkGlobals.lowLatency && !createLatencySem())
+		vkGlobals.lowLatency = 0;
 	if(!createStagingRing())
 		return 0;
 	// mips are blitted from the level above
@@ -1974,6 +2153,7 @@ stopVulkan(void)
 	}
 	destroyBufferArena();
 	vkDestroyFence(vkGlobals.device, vkGlobals.oneTimeFence, nil);
+	destroyLatencySem();
 	vkDestroyCommandPool(vkGlobals.device, vkGlobals.uploadPool, nil);
 	vkDestroySwapchainKHR(vkGlobals.device, vkGlobals.swapchain, nil);
 	vkGlobals.swapchain = VK_NULL_HANDLE;

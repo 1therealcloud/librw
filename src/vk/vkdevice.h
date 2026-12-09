@@ -97,6 +97,8 @@ struct VkGlobals
 
 	VkPhysicalDeviceProperties props;
 	bool32 vertexInputDynamic;	// VK_EXT_vertex_input_dynamic_state
+	// VK_NV_low_latency2 with present ids, nvidia reflex
+	bool32 lowLatency;
 
 	// window
 	SDL_Window **pWindow;
