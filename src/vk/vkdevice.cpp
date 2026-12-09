@@ -1903,7 +1903,9 @@ startVulkan(void)
 	vkGlobals.frameStarted = 0;
 	vkGlobals.cmd = VK_NULL_HANDLE;
 
-	vkGlobals.vsync = 1;
+	// optimisation: the present mode of a show without FLIPWAITVSYNCH, as the game asks for, a first show that
+	// differs makes the swapchain again
+	vkGlobals.vsync = 0;
 	if(!createSwapchain())
 		return 0;
 	startPresentThread();
