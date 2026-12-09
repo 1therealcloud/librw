@@ -11,6 +11,10 @@
 #include <sys/types.h>
 #include <dirent.h>
 #endif
+#if defined(__SSE2__) || defined(_M_X64)
+#define RW_SSE2
+#include <emmintrin.h>
+#endif
 
 #include "rwbase.h"
 #include "rwerror.h"
@@ -333,13 +337,34 @@ Matrix::mult(Matrix *dst, const Matrix *src1, const Matrix *src2)
 	else{
 		// rw's x86 multiply reads each row of src1 before it writes that row of dst,
 		// so dst may be one of the sources (Interior_c::CalcMatrix passes dst as src1)
-		Matrix tmp;
 		uint32 flags = src1->flags & src2->flags;
+#ifdef RW_SSE2
+		// optimisation: a row per register, same per-lane mul/add order as mult_ so the result is identical.
+		// the w lanes hold flags and pads, keep them out of the arithmetic
+		const __m128 mask = _mm_castsi128_ps(_mm_set_epi32(0, -1, -1, -1));
+		__m128 r = _mm_and_ps(_mm_loadu_ps(&src2->right.x), mask);
+		__m128 u = _mm_and_ps(_mm_loadu_ps(&src2->up.x), mask);
+		__m128 a = _mm_and_ps(_mm_loadu_ps(&src2->at.x), mask);
+		__m128 p = _mm_and_ps(_mm_loadu_ps(&src2->pos.x), mask);
+		const float32 *s = &src1->right.x;
+		__m128 row[4];
+		for(int32 i = 0; i < 4; i++, s += 4)
+			row[i] = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(s[0]), r),
+				_mm_mul_ps(_mm_set1_ps(s[1]), u)),
+				_mm_mul_ps(_mm_set1_ps(s[2]), a));
+		row[3] = _mm_add_ps(row[3], p);
+		_mm_storeu_ps(&dst->right.x, row[0]);
+		_mm_storeu_ps(&dst->up.x, row[1]);
+		_mm_storeu_ps(&dst->at.x, row[2]);
+		_mm_storeu_ps(&dst->pos.x, row[3]);
+#else
+		Matrix tmp;
 		mult_(&tmp, src1, src2);
 		dst->right = tmp.right;
 		dst->up = tmp.up;
 		dst->at = tmp.at;
 		dst->pos = tmp.pos;
+#endif
 		dst->flags = flags;
 	}
 	return dst;
