@@ -23,6 +23,7 @@ namespace rw {
 namespace vk {
 
 int32 im2dOverrideShader = -1;
+Shader *im3dOverrideShader;
 
 // immediate geometry is appended to per frame host visible ring buffers
 // a full ring is replaced by a bigger one, the old one dies with the frame
@@ -291,7 +292,7 @@ im3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
 		lightingCB();
 		im3DShader = SHADER_DEFAULT_FULLLIGHT;
 	}else
-		im3DShader = SHADER_IM3D;
+		im3DShader = im3dOverrideShader ? im3dOverrideShader->id : SHADER_IM3D;
 
 	if((flags & im3d::VERTEXUV) == 0)
 		SetRenderStatePtr(TEXTURERASTER, nil);

@@ -71,6 +71,9 @@ struct Shader
 	void destroy(void);
 };
 
+// used instead of the im3d shader for unlit im3d geometry, nil for none
+extern Shader *im3dOverrideShader;
+
 // render states and uniforms
 bool32 getAlphaTest(void);
 void setAlphaBlend(bool32 enable);

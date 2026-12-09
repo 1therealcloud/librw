@@ -24,6 +24,7 @@ uint32 im2DVao;
 #endif
 
 Shader *im2dOverrideShader;
+Shader *im3dOverrideShader;
 
 static int32 u_xform;
 
@@ -311,7 +312,9 @@ im3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
 		setMaterial(im3dMaterialColor, im3dSurfaceProps);
 		int32 vsBits = lightingCB();
 		defaultShader_fullLight->use();
-	}else
+	}else if(im3dOverrideShader)
+		im3dOverrideShader->use();
+	else
 		im3dShader->use();
 
 	if((flags & im3d::VERTEXUV) == 0)

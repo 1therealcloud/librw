@@ -197,6 +197,8 @@ extern const char *header_vert_src;
 extern const char *header_frag_src;
 
 extern Shader *im2dOverrideShader;
+// used instead of the im3d shader for unlit im3d geometry, nil for none
+extern Shader *im3dOverrideShader;
 
 // per Scene
 void setProjectionMatrix(float32*);
