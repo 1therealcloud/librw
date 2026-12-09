@@ -26,6 +26,17 @@
 #include "vkpipe.h"
 #include <SDL3/SDL_vulkan.h>
 #include <VkBootstrap.h>
+#ifdef _WIN32
+// VK_EXT_full_screen_exclusive's types are windows' (none of its functions are called)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <vulkan/vulkan_win32.h>
+#endif
 
 #define PLUGIN_ID 0
 
@@ -34,6 +45,9 @@ namespace vk {
 
 VkGlobals vkGlobals;
 VkCaps vkCaps;
+
+// the swapchain can be kept out of the driver's exclusive fullscreen (VK_EXT_full_screen_exclusive)
+static bool32 fullScreenExclusiveControl;
 
 #define VKCHECK(x) checkResult(x, #x)
 
@@ -889,6 +903,14 @@ createSwapchain(void)
 	       .set_image_usage_flags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
 	                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
 	       .set_old_swapchain(vkGlobals.swapchain);
+#ifdef _WIN32
+	// a window over the whole screen stays a window: the driver's own exclusive mode set the display's mode again on
+	// each focus change, alt-tab and minimize blanked the screen for seconds. flip through dwm is as fast
+	VkSurfaceFullScreenExclusiveInfoEXT fse = { VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT };
+	fse.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+	if(fullScreenExclusiveControl)
+		builder.add_pNext(&fse);
+#endif
 	if(vkGlobals.vsync)
 		builder.set_desired_present_mode(VK_PRESENT_MODE_FIFO_KHR);
 	else{
@@ -1782,6 +1804,14 @@ startVulkan(void)
 	const char *const *exts = SDL_Vulkan_GetInstanceExtensions(&numExt);
 	for(uint32 i = 0; i < numExt; i++)
 		ib.enable_extension(exts[i]);
+#ifdef _WIN32
+	// VK_EXT_full_screen_exclusive needs it
+	auto sysInfo = vkb::SystemInfo::get_system_info(vkGetInstanceProcAddr);
+	bool32 surfaceCaps2 = sysInfo.has_value() &&
+		sysInfo.value().is_extension_available(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+	if(surfaceCaps2)
+		ib.enable_extension(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+#endif
 	auto instRet = ib.build();
 	if(!instRet){
 		RWERROR((ERR_GENERAL, instRet.error().message().c_str()));
@@ -1830,6 +1860,10 @@ startVulkan(void)
 	vi.vertexInputDynamicState = VK_TRUE;
 	vkGlobals.vertexInputDynamic = phys.enable_extension_if_present(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME) &&
 		phys.enable_extension_features_if_present(vi);
+#ifdef _WIN32
+	fullScreenExclusiveControl = surfaceCaps2 &&
+		phys.enable_extension_if_present(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+#endif
 
 	vkb::DeviceBuilder db(phys);
 	auto devRet = db.build();
