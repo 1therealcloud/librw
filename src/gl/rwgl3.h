@@ -301,6 +301,9 @@ struct Gl3Caps
 	float maxAnisotropy;
 };
 extern Gl3Caps gl3Caps;
+// an overlay over the finished frame (dear imgui's opengl backend): called by the show before the swap,
+// with the window's framebuffer bound. gl's state must be as it was when it returns. nil for none
+void setOverlayCallback(void (*cb)(void));
 // GLES can't read back textures very nicely.
 // In most cases that's not an issue, but when it is,
 // this has to be set before the texture is filled:

@@ -1432,11 +1432,24 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 		glDisable(GL_SCISSOR_TEST);
 }
 
+static void (*overlayCallback)(void);
+
+void
+setOverlayCallback(void (*cb)(void))
+{
+	overlayCallback = cb;
+}
+
 static void
 showRaster(Raster *raster, uint32 flags)
 {
 //	glViewport(raster->offsetX, raster->offsetY,
 //		raster->width, raster->height);
+
+	if(overlayCallback){
+		bindFramebuffer(0);
+		overlayCallback();
+	}
 
 #ifdef LIBRW_SDL2
 	if(flags & Raster::FLIPWAITVSYNCH)

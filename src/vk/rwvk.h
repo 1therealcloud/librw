@@ -1,5 +1,12 @@
 #ifdef RW_VULKAN
 #include <SDL3/SDL.h>
+
+// vulkan's dispatchable handles as vulkan_core.h declares them, for the overlay without its headers
+typedef struct VkInstance_T *VkInstance;
+typedef struct VkPhysicalDevice_T *VkPhysicalDevice;
+typedef struct VkDevice_T *VkDevice;
+typedef struct VkQueue_T *VkQueue;
+typedef struct VkCommandBuffer_T *VkCommandBuffer;
 #endif
 
 namespace rw {
@@ -33,6 +40,31 @@ void initMatFX(void);
 // exponent of the curve the finished frame goes through before it is shown, 1 leaves it alone.
 // screenshots are read before it
 void setGamma(float32 exponent);
+
+#ifdef RW_VULKAN
+// an overlay over the finished frame (dear imgui's vulkan backend): drawn after the gamma curve on the
+// swapchain image, it isn't in screenshots. what its renderer needs of the device
+struct OverlayInfo
+{
+	uint32 apiVersion;
+	VkInstance instance;
+	VkPhysicalDevice physDevice;
+	VkDevice device;
+	uint32 queueFamily;
+	VkQueue queue;
+	int32 colorFormat;	// VkFormat of the swapchain's images, a new swapchain can change it
+	uint32 numImages;	// of the swapchain
+	uint32 numFrames;	// in flight: what a frame's commands use is free again that many frames later
+};
+void getOverlayInfo(OverlayInfo *info);
+// called by the show of each frame that's presented, inside dynamic rendering of the swapchain image
+// (its colour only, loaded, no depth) with the frame's command buffer. nil for none
+void setOverlayCallback(void (*cb)(VkCommandBuffer cmd));
+// the queue to the caller alone, for an overlay's own submits: the device's submits and presents
+// wait until unlockQueue
+void lockQueue(void);
+void unlockQueue(void);
+#endif
 
 // nvidia reflex, VK_NV_low_latency2. all of it does nothing without the extension
 enum ReflexMode

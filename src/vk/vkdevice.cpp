@@ -1622,6 +1622,74 @@ applyGamma(VkCommandBuffer cmd)
 }
 
 /*
+ * Overlay
+ */
+
+static void (*overlayCallback)(VkCommandBuffer cmd);
+
+void
+getOverlayInfo(OverlayInfo *info)
+{
+	info->apiVersion = VK_API_VERSION_1_3;
+	info->instance = vkGlobals.instance;
+	info->physDevice = vkGlobals.physDevice;
+	info->device = vkGlobals.device;
+	info->queueFamily = vkGlobals.queueFamily;
+	info->queue = vkGlobals.queue;
+	info->colorFormat = vkGlobals.colorFormat;
+	info->numImages = vkGlobals.numImages;
+	info->numFrames = vkGlobals.numFrames;
+}
+
+void
+setOverlayCallback(void (*cb)(VkCommandBuffer cmd))
+{
+	overlayCallback = cb;
+}
+
+void
+lockQueue(void)
+{
+	queueLock.lock();
+}
+
+void
+unlockQueue(void)
+{
+	queueLock.unlock();
+}
+
+// after the gamma curve, the last thing drawn before the present
+static void
+drawOverlay(VkCommandBuffer cmd)
+{
+	if(overlayCallback == nil)
+		return;
+	ZoneScopedN("vk overlay");
+	VkImageLayout *layout = &vkGlobals.imageLayouts[vkGlobals.imageIndex];
+	// nothing was drawn this frame, there's nothing to keep
+	VkAttachmentLoadOp load = *layout == VK_IMAGE_LAYOUT_UNDEFINED ?
+		VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+	transitionImage(cmd, vkGlobals.images[vkGlobals.imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
+		*layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	*layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	color.imageView = vkGlobals.imageViews[vkGlobals.imageIndex];
+	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	color.loadOp = load;
+	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+	info.renderArea.extent = vkGlobals.extent;
+	info.layerCount = 1;
+	info.colorAttachmentCount = 1;
+	info.pColorAttachments = &color;
+	vkCmdBeginRendering(cmd, &info);
+	overlayCallback(cmd);
+	vkCmdEndRendering(cmd);
+}
+
+/*
  * Reflex
  */
 
@@ -1749,8 +1817,10 @@ showRaster(Raster *raster, uint32 flags)
 	if(!vkGlobals.frameStarted)
 		return;
 	endRendering();
-	if(!vkGlobals.minimized)
+	if(!vkGlobals.minimized){
 		applyGamma(vkGlobals.cmd);
+		drawOverlay(vkGlobals.cmd);
+	}
 
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];
 	if(vkGlobals.minimized){
