@@ -10,3 +10,7 @@
 [submodule "src/vk/vk-bootstrap"]
 	path = src/vk/vk-bootstrap
 	url = https://github.com/charles-lunarg/vk-bootstrap.git
+[submodule "src/vk/FidelityFX-SDK"]
+	path = src/vk/FidelityFX-SDK
+	url = https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git
+	shallow = true
