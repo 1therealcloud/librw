@@ -1,6 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "header.frag"
+#define MOTION_FRAG
+#include "motion.glsl"
 
 #define shininess (u_fxparams.x)
 #define disableFBA (u_fxparams.y)
@@ -30,4 +32,5 @@ main(void)
 	DoAlphaTest(color.a);
 
 	fragColor = color;
+	DoMotion();
 }

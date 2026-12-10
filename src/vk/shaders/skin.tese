@@ -3,6 +3,8 @@
 // skin.tesc's patches for simple.frag
 #include "header_ubo.glsl"
 #include "pntess.glsl"
+#define MOTION_TESE
+#include "motion.glsl"
 
 layout(triangles, fractional_odd_spacing, ccw) in;
 
@@ -23,6 +25,7 @@ main(void)
 	v_tex0 = t_tex0[0]*w.x + t_tex0[1]*w.y + t_tex0[2]*w.z;
 	vec3 pos = PnPosition(t_worldPos[0], t_worldPos[1], t_worldPos[2], pn_h, w);
 	precise vec4 clip = u_proj * u_view * vec4(pos, 1.0);
+	DoMotion(w, t_worldPos[0]*w.x + t_worldPos[1]*w.y + t_worldPos[2]*w.z, pos);
 	v_fog = PnFog(clip.w);
 	gl_Position = PnVulkanClip(clip);
 }

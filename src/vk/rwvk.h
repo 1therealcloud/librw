@@ -7,6 +7,8 @@ typedef struct VkPhysicalDevice_T *VkPhysicalDevice;
 typedef struct VkDevice_T *VkDevice;
 typedef struct VkQueue_T *VkQueue;
 typedef struct VkCommandBuffer_T *VkCommandBuffer;
+// non-dispatchable, as vulkan_core.h declares it in 64 bit builds
+typedef struct VkImage_T *VkImage;
 #endif
 
 namespace rw {
@@ -78,6 +80,107 @@ struct ProfileZone
 	ProfileZone(const char *name) {}
 #endif
 };
+
+#ifdef USE_AMD_FSR
+// amd fsr upscaling through the signed fidelityfx dlls next to the exe.
+// the dll is loaded by the first call after the device is open
+enum { UPSCALE_MAX_VERSIONS = 16 };
+struct UpscaleVersion
+{
+	uint64 id;	// for upscaleCreate
+	int32 major;	// 3 for fsr 3.1, 4 for the ml one
+	bool32 driver;	// provided by the driver, newer than the dll's
+	char name[32];	// "FSR 3.1.6", the driver's end in " *"
+};
+// ffx's FfxApiUpscaleQualityMode
+enum UpscaleQuality
+{
+	UPSCALE_NATIVE_AA,
+	UPSCALE_QUALITY,
+	UPSCALE_BALANCED,
+	UPSCALE_PERFORMANCE,
+	UPSCALE_ULTRA_PERFORMANCE
+};
+enum UpscaleFlags
+{
+	UPSCALE_HDR = 1,
+	UPSCALE_DEPTH_INVERTED = 2,	// 1 is near
+	UPSCALE_DEPTH_INFINITE = 4,
+	UPSCALE_AUTO_EXPOSURE = 8,
+	UPSCALE_JITTERED_MOTION = 0x10,	// the motion vectors have the jitter in them
+	UPSCALE_DISPLAY_MOTION = 0x20,	// the motion vectors are display size
+	UPSCALE_DYNAMIC_RESOLUTION = 0x40,
+	UPSCALE_NON_LINEAR = 0x80,	// the colour is gamma encoded
+	UPSCALE_DEBUG_CHECKS = 0x100	// warnings to stderr
+};
+struct UpscaleImage
+{
+	VkImage image;	// nil for an optional one left out
+	int32 format;	// VkFormat
+	uint32 width, height;
+	uint32 usage;	// VkImageUsageFlags it was made with
+	int32 layout;	// VkImageLayout it's in
+	int32 finalLayout;	// what it's left in, 0 for layout
+};
+struct UpscaleDispatch
+{
+	UpscaleImage color;	// render size, jittered like depth and the masks
+	UpscaleImage depth;	// single sampled
+	UpscaleImage motion;	// from this frame to the last, unjittered unless UPSCALE_JITTERED_MOTION
+	UpscaleImage reactive;	// r8, optional
+	UpscaleImage transparency;	// r8 transparency and composition mask, optional
+	UpscaleImage output;	// display size, needs storage usage
+	float32 motionScale[2];	// to pixels
+	float32 jitter[2];	// pixels, upscaleJitterOffset's
+	uint32 renderWidth, renderHeight;	// of the inputs, 0 for the context's
+	float32 frameTimeMs;
+	float32 cameraNear, cameraFar;
+	float32 fovY;	// radians
+	float32 sharpness;	// 0 to 1, 0 for none
+	bool32 reset;	// camera cut, drops the history
+};
+bool32 upscaleSupported(void);
+int32 upscaleGetVersions(UpscaleVersion *versions, int32 max);
+// versionId 0 picks the newest. again for a new size, the old context goes when its frames are done
+bool32 upscaleCreate(uint32 renderWidth, uint32 renderHeight, uint32 displayWidth, uint32 displayHeight,
+	uint32 flags, uint64 versionId);
+void upscaleDestroy(void);
+// before the device goes or after it's lost, waits for the gpu
+void upscaleShutdown(void);
+// the context's version, nil without one
+const char *upscaleActiveVersion(void);
+bool32 upscaleRenderSize(int32 quality, uint32 displayWidth, uint32 displayHeight,
+	uint32 *renderWidth, uint32 *renderHeight);
+// jitter in pixels for frame index % phaseCount, 0 when unsupported
+int32 upscaleJitterPhaseCount(uint32 renderWidth, uint32 displayWidth);
+bool32 upscaleJitterOffset(int32 index, int32 phaseCount, float32 *x, float32 *y);
+// texture lod bias for rendering at renderWidth
+float32 upscaleMipBias(uint32 renderWidth, uint32 displayWidth);
+// recorded into the frame's command buffer, outside rendering
+bool32 upscaleDispatch(const UpscaleDispatch *d);
+
+// the main camera's scene upscaled (beginScene): needs the motion vectors and no multisampling. before the camera's
+// first clear: the context for the swapchain's size, the jitter and the textures' mip bias. false if it's off this
+// frame
+bool32 upscaleBeginScene(int32 quality, uint64 versionId);
+// the scene so far as its opaque part, for the reactive mask of what's drawn after. once, after the opaque scene
+void upscaleSceneOpaque(void);
+// after motionResolve: upscaled into the swapchain, the camera draws there again. sharpness 0 to 1. shown as it is if
+// it fails
+bool32 upscaleEndScene(float32 sharpness, float32 frameTimeMs);
+
+// amd fsr frame generation: a frame generated between each two shown, through ffx's swapchain in place of ours, from
+// upscaleEndScene's inputs. a frame without them (no upscaled scene) is shown again in place of a generated one.
+// reflex is off while it's on
+bool32 frameGenSupported(void);
+// a change makes the swapchain again at the next frame
+void setFrameGen(bool32 on);
+// the swapchain generates frames
+bool32 frameGenActive(void);
+// the swapchain image as it is, without the hud, for what's drawn after to be kept out of the generated frames.
+// after upscaleEndScene, before the 2d
+void frameGenHudless(void);
+#endif
 #endif
 
 // nvidia reflex, VK_NV_low_latency2. all of it does nothing without the extension
@@ -242,6 +345,57 @@ Raster *sceneDistance(void);
 // can write depth that what's drawn after doesn't see
 bool32 saveDepth(void);
 void restoreDepth(void);
+
+// motion vectors of the motion camera for a temporal upscaler (vkmotion.h): what moved itself since the last frame
+// draws its own, from its last frame's matrix, bones and setMotionParams, the rest moved with the camera. not with
+// multisampling. nothing changes while there's no motion camera
+bool32 motionSupported(void);
+// the scene's camera, with the frame buffer it draws the scene into now, nil for off. in another frame buffer
+// (mirrors) it gets none
+void setMotionCamera(Camera *cam);
+// the main camera (a Raster::CAMERA frame buffer) draws into a colour image and a z raster of their own at width x
+// height, for an upscaler: from its next clear until endScene, once a frame. false if it can't (multisampled)
+bool32 beginScene(uint32 width, uint32 height);
+// the scene scaled into the swapchain, the camera draws there at the display's size again. showRaster does it if
+// nothing did
+void endScene(void);
+// msaa stays off from the next frame, as an upscaler needs, the level asked for is kept
+void blockMultisampling(bool32 block);
+
+// the motion camera's projection moved by halton(2,3) over phases frames, within half a pixel, 0 for none
+void setMotionJitter(int32 phases);
+// the next frame has no history, a camera cut
+void motionReset(void);
+// what a render cb's shader moves the atomic by besides its matrices (4 floats, the game pipes' wind), the shader
+// gets the last frame's as u_motionParams
+void setMotionParams(const float32 *params);
+// the motion image from the frame's own motion and depth, once a frame after the opaque scene, before what draws
+// into the depth without moving with it. false if there's none
+bool32 motionResolve(void);
+// the motion over the current camera: red and green along x and y (16 pixels saturate), blue where it's its own
+void motionRenderDebug(void);
+#ifdef RW_VULKAN
+struct MotionInfo
+{
+	// rg16f, in the uv of the viewport, from a pixel of this frame to where it was in the last, without the jitter
+	VkImage motion;
+	int32 motionFormat;	// VkFormat
+	int32 motionLayout;	// VkImageLayout, shader read only
+	uint32 width, height;	// the viewport's
+	// the camera's, single sampled, the viewport at x, y. layouts as they are now
+	VkImage depth;
+	int32 depthFormat;
+	int32 depthLayout;
+	VkImage color;
+	int32 colorFormat;
+	int32 colorLayout;
+	int32 x, y;
+	float32 jitter[2];	// pixels, rows down, as fsr takes it
+	bool32 reset;	// no history
+};
+// after this frame's motionResolve
+bool32 getMotionInfo(MotionInfo *info);
+#endif
 
 void *destroyNativeData(void *object, int32, int32);
 

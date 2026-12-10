@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <assert.h>
 #include <thread>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include "vkpipe.h"
 #include "vktarget.h"
 #include "vkrt.h"
+#include "vkmotion.h"
 
 #define PLUGIN_ID 0
 
@@ -45,7 +47,7 @@ static const float32 ALPHA_HALF_STEP = 0.5f/255.0f;
 #define PIPELINE_KEYS_FILE "vkpipeline.keys"
 #define PIPELINE_KEYS_TMP "vkpipeline.keys.tmp"
 #define PIPELINE_KEYS_MAGIC 0x53504B56	// "VKPS"
-#define PIPELINE_KEYS_VERSION 3
+#define PIPELINE_KEYS_VERSION 4
 #define PIPELINE_SAVE_FRAMES 600	// save a changed cache at most this often
 #define UNIFORM_RING_SIZE (16*1024*1024)	// initial size per frame, grows
 #define SETS_PER_POOL 4096
@@ -198,10 +200,20 @@ struct PipelineKey {
 	VkFormat depthFormat;
 	uint32 topologyClass;
 	uint32 samples;
+	uint32 motion;	// MotionMode
+	uint32 pad;
+};
+
+// the motion attachment of the pipeline, MOTION_FORMAT after the colour
+enum MotionMode {
+	MOTION_NONE,
+	MOTION_KEEP,	// there, not written
+	MOTION_WRITE	// written, the shaders' MOTION specialized to true
 };
 
 static VkFormat curColorFormat, curDepthFormat;
 static uint32 curSamples;
+static bool32 curMotion;	// the target has the motion attachment
 
 // what reads the uniforms and push constants, the pn triangles' stages with tessellation
 static VkShaderStageFlags
@@ -265,6 +277,10 @@ static VmaAllocation whiteAlloc;
 static VkImageView whiteView;
 
 static float maxAnisotropy;
+// the mipmapped textures' lod bias, in LOD_BIAS_STEPs
+static int32 texLodBias;
+static const float32 LOD_BIAS_STEP = 1.0f/16.0f;
+static const int32 LOD_BIAS_MAX = 127;
 
 static VkBlendFactor blendMap[] = {
 	VK_BLEND_FACTOR_ZERO,	// actually invalid
@@ -370,6 +386,10 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	if(tess != (key->topologyClass == 3))
 		return VK_ERROR_INITIALIZATION_FAILED;
 
+	VkBool32 motionOn = VK_TRUE;
+	VkSpecializationMapEntry motionEntry = { MOTION_SPEC_ID, 0, sizeof(VkBool32) };
+	VkSpecializationInfo motionSpec = { 1, &motionEntry, sizeof(VkBool32), &motionOn };
+
 	VkPipelineShaderStageCreateInfo stages[4] = {};
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -387,6 +407,9 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	stages[3].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
 	stages[3].module = tess ? tes : VK_NULL_HANDLE;
 	stages[3].pName = "main";
+	if(key->motion == MOTION_WRITE)
+		for(int i = 0; i < 4; i++)
+			stages[i].pSpecializationInfo = &motionSpec;
 
 	// gl's domain, so the shaders' ccw keeps the triangles' winding
 	VkPipelineTessellationDomainOriginStateCreateInfo domain = {};
@@ -443,10 +466,18 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	blendAttach.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
 		VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 
+	// the motion attachment isn't blended, what doesn't write it leaves it alone
+	VkPipelineColorBlendAttachmentState blendAttachs[2] = { blendAttach, {} };
+	if(key->motion == MOTION_WRITE)
+		blendAttachs[1].colorWriteMask = blendAttach.colorWriteMask;
+	VkFormat colorFormats[2] = { key->colorFormat, MOTION_FORMAT };
+
 	VkPipelineColorBlendStateCreateInfo blend = {};
 	blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 	blend.attachmentCount = key->colorFormat != VK_FORMAT_UNDEFINED ? 1 : 0;
-	blend.pAttachments = &blendAttach;
+	if(blend.attachmentCount && key->motion != MOTION_NONE)
+		blend.attachmentCount = 2;
+	blend.pAttachments = blendAttachs;
 
 	static VkDynamicState dynStates[] = {
 		VK_DYNAMIC_STATE_VIEWPORT,
@@ -474,7 +505,7 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	VkPipelineRenderingCreateInfo rendering = {};
 	rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
 	rendering.colorAttachmentCount = blend.attachmentCount;
-	rendering.pColorAttachmentFormats = &key->colorFormat;
+	rendering.pColorAttachmentFormats = colorFormats;
 	rendering.depthAttachmentFormat = key->depthFormat;
 	if(hasStencil(key->depthFormat))
 		rendering.stencilAttachmentFormat = key->depthFormat;
@@ -571,7 +602,8 @@ static bool32
 validRecord(const PipelineRecord *rec)
 {
 	const PipelineKey *k = &rec->key;
-	if(!isShaderValid(k->shader) || k->topologyClass > 3 ||
+	if(!isShaderValid(k->shader) || k->topologyClass > 3 || k->motion > MOTION_WRITE ||
+	   (k->motion != MOTION_NONE && !motionSupported()) ||
 	   ((k->blend>>1) & 0xF) >= nelem(blendMap) || ((k->blend>>5) & 0xF) >= nelem(blendMap))
 		return 0;
 	if(vkGlobals.vertexInputDynamic)
@@ -829,7 +861,7 @@ static VkSamplerAddressMode addressConvMap[] = {
 };
 
 VkSampler
-getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 mipmaps)
+getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 mipmaps, int32 lodBias)
 {
 	if(filter < Texture::NEAREST || filter > Texture::LINEARMIPLINEAR) filter = Texture::NEAREST;
 	if(addressU < Texture::WRAP || addressU > Texture::BORDER) addressU = Texture::WRAP;
@@ -837,7 +869,10 @@ getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 
 	if(maxAniso < 1) maxAniso = 1;
 	if(maxAniso > (int32)maxAnisotropy) maxAniso = (int32)maxAnisotropy;
 	if(maxAniso > 255) maxAniso = 255;
-	uint32 key = filter | addressU<<4 | addressV<<8 | maxAniso<<12 | (mipmaps ? 1 : 0)<<20;
+	if(!mipmaps || filter < Texture::MIPNEAREST) lodBias = 0;
+	if(lodBias < -LOD_BIAS_MAX) lodBias = -LOD_BIAS_MAX;
+	if(lodBias > LOD_BIAS_MAX) lodBias = LOD_BIAS_MAX;
+	uint32 key = filter | addressU<<4 | addressV<<8 | maxAniso<<12 | (mipmaps ? 1 : 0)<<20 | (uint32)(lodBias & 0xFF)<<21;
 
 	for(int32 i = 0; i < numSamplers; i++)
 		if(samplers[i].key == key)
@@ -854,6 +889,7 @@ getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 
 	info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	info.anisotropyEnable = maxAniso > 1;
 	info.maxAnisotropy = (float)maxAniso;
+	info.mipLodBias = lodBias*LOD_BIAS_STEP;
 	info.minLod = 0.0f;
 	// like GL without a mipmap filter: only the base level
 	info.maxLod = (mipmaps && filter >= Texture::MIPNEAREST) ? VK_LOD_CLAMP_NONE : 0.25f;
@@ -875,6 +911,16 @@ getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 
 /*
  * render states
  */
+
+void
+setTextureLodBias(float32 bias)
+{
+	int32 b = (int32)floorf(bias/LOD_BIAS_STEP + 0.5f);
+	if(b != texLodBias){
+		texLodBias = b;
+		textureSetDirty = 1;
+	}
+}
 
 void
 setAlphaBlend(bool32 enable)
@@ -1322,11 +1368,12 @@ resetRenderState(void)
 }
 
 void
-setRenderTargetFormats(VkFormat color, VkFormat depth, uint32 samples, bool bottomUp)
+setRenderTargetFormats(VkFormat color, VkFormat depth, uint32 samples, bool bottomUp, bool32 motion)
 {
 	curColorFormat = color;
 	curDepthFormat = depth;
 	curSamples = samples;
+	curMotion = motion;
 	// the shaders flip y so the picture is gl's and its winding stays counter clockwise,
 	// targets stored bottom up like gl's flip it once more
 	curDynState.frontFace = bottomUp ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
@@ -1533,6 +1580,15 @@ bindPipeline(int shader)
 	if(rwStateCache.blendEnable)
 		blend = 1 | rwStateCache.srcblend<<1 | rwStateCache.destblend<<5;
 	uint32 topo = topologyClass(curDynState.topology);
+	// a moving atomic's own motion, where it's what's in front: what doesn't write the depth leaves it to what's behind
+	uint32 motion = MOTION_NONE;
+	if(curMotion){
+		motion = MOTION_KEEP;
+		if(topo >= 2 && curDynState.depthWrite && motionDrawWanted() && hasShaderMotion(shader)){
+			motion = MOTION_WRITE;
+			motionPrepareDraw();
+		}
+	}
 	// a dynamic vertex layout is set on the command buffer, not part of the pipeline
 	uint64 layoutHash = curLayoutHash;
 	if(vkGlobals.vertexInputDynamic){
@@ -1545,7 +1601,7 @@ bindPipeline(int shader)
 	if(boundPipeline != VK_NULL_HANDLE &&
 	   key.layoutHash == layoutHash && key.shader == shader && key.blend == blend &&
 	   key.colorFormat == curColorFormat && key.depthFormat == curDepthFormat &&
-	   key.samples == curSamples && key.topologyClass == topo){
+	   key.samples == curSamples && key.topologyClass == topo && key.motion == motion){
 		flushDynamicState(cmd);
 		return;
 	}
@@ -1556,6 +1612,7 @@ bindPipeline(int shader)
 	key.depthFormat = curDepthFormat;
 	key.samples = curSamples;
 	key.topologyClass = topo;
+	key.motion = motion;
 
 	VkPipeline p = getPipeline(&key);
 	if(p == VK_NULL_HANDLE)
@@ -1766,6 +1823,36 @@ setBoneMatrices(uint32 offset)
 	}
 }
 
+uint32
+getBoneMatrices(void)
+{
+	return dynOffsets[BINDING_BONES];
+}
+
+void
+setPrevBoneMatrices(uint32 offset)
+{
+	if(dynOffsets[BINDING_PREV_BONES] != offset){
+		dynOffsets[BINDING_PREV_BONES] = offset;
+		uniformSetDirty = 1;
+	}
+}
+
+void
+setMotionUniforms(const UniformMotion *motion)
+{
+	memcpy(allocUniform(sizeof(UniformMotion), &dynOffsets[BINDING_MOTION]), motion, sizeof(UniformMotion));
+	uniformSetDirty = 1;
+}
+
+void
+setMotionMatrices(const float32 *viewProj, const float32 *prevViewProj)
+{
+	memcpy(uniformScene.motionViewProj, viewProj, 64);
+	memcpy(uniformScene.motionPrevViewProj, prevViewProj, 64);
+	sceneDirty = 1;
+}
+
 void
 setMaterial(const RGBA &color, const SurfaceProperties &surfaceprops, float extraSurfProp)
 {
@@ -1817,6 +1904,8 @@ createRing(UniformRing *ring, uint32 size)
 		{ ring->buf, 0, sizeof(UniformObject) },
 		{ ring->buf, 0, sizeof(UniformBones) },
 		{ ring->buf, 0, sizeof(UniformUser) },
+		{ ring->buf, 0, sizeof(UniformMotion) },
+		{ ring->buf, 0, sizeof(UniformBones) },
 	};
 	VkWriteDescriptorSet writes[NUM_UNIFORM_BINDINGS] = {};
 	for(int i = 0; i < NUM_UNIFORM_BINDINGS; i++){
@@ -2084,7 +2173,7 @@ flushTextures(VkCommandBuffer cmd)
 	for(int i = 1; i < NUM_TEXTURE_BINDINGS; i++)
 		if(rwStateCache.texstage[i].raster)
 			single = false;
-	if(single && natras->texSet && natras->texSetEpoch == texSetEpoch &&
+	if(single && natras->texSet && natras->texSetEpoch == texSetEpoch && natras->texSetLodBias == texLodBias &&
 	   natras->texSetFilter == ts->filter && natras->texSetMaxAniso == ts->maxAniso &&
 	   natras->texSetAddressU == ts->addressingU && natras->texSetAddressV == ts->addressingV){
 		bindTextureSet(cmd, natras->texSet);
@@ -2102,7 +2191,7 @@ flushTextures(VkCommandBuffer cmd)
 			views[i] = natras->view;
 			// autogenerated mips are only in the image
 			samplers[i] = getSampler(ts->filter, ts->addressingU, ts->addressingV,
-				ts->maxAniso, natras->numMips > 1);
+				ts->maxAniso, natras->numMips > 1, texLodBias);
 		}else{
 			views[i] = whiteView;
 			samplers[i] = getSampler(Texture::NEAREST, Texture::WRAP, Texture::WRAP, 1, 0);
@@ -2112,6 +2201,7 @@ flushTextures(VkCommandBuffer cmd)
 	if(single){
 		natras->texSet = set;
 		natras->texSetEpoch = texSetEpoch;
+		natras->texSetLodBias = texLodBias;
 		natras->texSetFilter = ts->filter;
 		natras->texSetMaxAniso = ts->maxAniso;
 		natras->texSetAddressU = ts->addressingU;
@@ -2400,8 +2490,10 @@ beginFrameState(void)
 	objectDirty = 1;
 	userDirty = 1;
 	lastObjectValid = 0;
-	// the bones binding must always be valid: a zero block for non-skin shaders
+	// the bones binding must always be valid: a zero block for non-skin shaders, the motion's too
 	memset(allocUniform(sizeof(UniformBones), &dynOffsets[BINDING_BONES]), 0, sizeof(UniformBones));
+	dynOffsets[BINDING_MOTION] = dynOffsets[BINDING_BONES];
+	dynOffsets[BINDING_PREV_BONES] = dynOffsets[BINDING_BONES];
 	lastCmd = VK_NULL_HANDLE;
 }
 

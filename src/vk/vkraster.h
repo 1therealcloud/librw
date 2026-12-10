@@ -46,6 +46,7 @@ struct VkRaster
 	int32 texSetAddressU;
 	int32 texSetAddressV;
 	int32 texSetMaxAniso;
+	int32 texSetLodBias;
 };
 
 extern int32 nativeRasterOffset;

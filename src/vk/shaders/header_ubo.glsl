@@ -18,6 +18,9 @@ layout(std140, set = 0, binding = 1) uniform Scene
 {
 	mat4 u_proj;
 	mat4 u_view;
+	// the motion camera's unjittered view projection in this frame and the last, motion.glsl
+	mat4 u_motionViewProj;
+	mat4 u_motionPrevViewProj;
 };
 
 #define MAX_LIGHTS 8
@@ -53,6 +56,17 @@ layout(std140, set = 0, binding = 2) uniform Object
 layout(std140, set = 0, binding = 3) uniform Bones
 {
 	mat4 u_boneMatrices[MAX_BONES];
+};
+
+// a moving atomic's last frame, for motion.glsl
+layout(std140, set = 0, binding = 5) uniform Motion
+{
+	mat4 u_prevWorld;
+	vec4 u_motionParams;	// the last frame's of what the render cb gave (setMotionParams)
+};
+layout(std140, set = 0, binding = 6) uniform PrevBones
+{
+	mat4 u_prevBoneMatrices[MAX_BONES];
 };
 
 // application uniforms, members in the order of registerUniform

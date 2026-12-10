@@ -127,6 +127,7 @@ isTessModule(int module)
 }
 
 static VkShaderModule modules[NUM_MODULES];
+static bool32 moduleMotion[NUM_MODULES];
 
 // shaders of the application, id NUM_SHADERS+i
 struct ExtShader
@@ -134,10 +135,33 @@ struct ExtShader
 	VkShaderModule vs, fs;
 	VkShaderModule tcs, tes;	// null without tessellation
 	uint64 hash;
+	bool32 motion;	// hasShaderMotion
 	Shader *shader;
 };
 static ExtShader *extShaders;
 static int32 numExtShaders;
+
+static const uint32 SPIRV_HEADER_WORDS = 5;
+static const uint32 SPIRV_OP_DECORATE = 71;
+static const uint32 SPIRV_DECORATION_SPEC_ID = 1;
+
+// whether the spir-v has motion.glsl's specialization constant
+static bool32
+hasMotionSpec(const uint32 *code, size_t size)
+{
+	size_t n = size/4;
+	for(size_t i = SPIRV_HEADER_WORDS; i < n; ){
+		uint32 op = code[i] & 0xFFFF;
+		uint32 len = code[i] >> 16;
+		if(len == 0)
+			return 0;
+		if(op == SPIRV_OP_DECORATE && len == 4 && i+3 < n &&
+		   code[i+2] == SPIRV_DECORATION_SPEC_ID && code[i+3] == MOTION_SPEC_ID)
+			return 1;
+		i += len;
+	}
+	return 0;
+}
 
 static bool32
 createModule(const uint32 *code, size_t size, VkShaderModule *module)
@@ -167,6 +191,7 @@ openShaders(void)
 			closeShaders();
 			return 0;
 		}
+		moduleMotion[i] = hasMotionSpec(moduleCode[i].code, moduleCode[i].size);
 	}
 	return 1;
 }
@@ -211,6 +236,20 @@ isShaderValid(int shader)
 		return !isTessShader(shader) || vkGlobals.tessellation;
 	shader -= NUM_SHADERS;
 	return shader >= 0 && shader < numExtShaders && extShaders[shader].vs != VK_NULL_HANDLE;
+}
+
+bool32
+hasShaderMotion(int shader)
+{
+	if(shader >= 0 && shader < NUM_SHADERS){
+		bool32 motion = moduleMotion[shaderModules[shader][0]] && moduleMotion[shaderModules[shader][1]];
+		if(isTessShader(shader))
+			motion = motion && moduleMotion[TCS_SKIN] && moduleMotion[TES_SKIN];
+		return motion;
+	}
+	if(!isShaderValid(shader))
+		return 0;
+	return extShaders[shader-NUM_SHADERS].motion;
 }
 
 bool32
@@ -290,6 +329,8 @@ createShader(const uint32 *vsCode, uint32 vsSize, const uint32 *tcsCode, uint32 
 	if(tcsCode)
 		e.hash = hashCode(hashCode(e.hash, tcsCode, tcsSize), tesCode, tesSize);
 	e.hash |= 1ULL<<63;
+	e.motion = hasMotionSpec(vsCode, vsSize) && hasMotionSpec(fsCode, fsSize) &&
+		(tcsCode == nil || (hasMotionSpec(tcsCode, tcsSize) && hasMotionSpec(tesCode, tesSize)));
 	extShaders = rwResizeT(ExtShader, extShaders, numExtShaders+1, MEMDUR_EVENT | ID_DRIVER);
 	extShaders[numExtShaders++] = e;
 	warmUpShader(e.shader->id, e.hash);

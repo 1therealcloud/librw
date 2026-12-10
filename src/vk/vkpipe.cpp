@@ -17,6 +17,7 @@
 #include "vkstate.h"
 #include "vkpipe.h"
 #include "vkrt.h"
+#include "vkmotion.h"
 #include <tracy/Tracy.hpp>
 
 namespace rw {
@@ -151,8 +152,11 @@ render(rw::ObjPipeline *rwpipe, Atomic *atomic)
 	pipe->instance(atomic);
 	assert(geo->instData != nil);
 	assert(geo->instData->platform == PLATFORM_VULKAN);
-	if(pipe->renderCB)
+	if(pipe->renderCB){
+		motionBeginAtomic(atomic);
 		pipe->renderCB(atomic, (InstanceDataHeader*)geo->instData);
+		motionEndAtomic();
+	}
 }
 
 void

@@ -2,6 +2,8 @@
 // set 0: dynamic uniform buffers State, Scene, Object, Bones, User
 // set 1: tex0 and tex1 (env map)
 // sets 2 and 3: the ray traced reflections' and their textures, with ray queries (shaders/rtreflect.glsl)
+// the motion vectors: the shaders that include shaders/motion.glsl draw what moves into the motion attachment
+// (vkmotion.h), Motion and PrevBones are the moving atomic's last frame
 // gl clip space and texcoords are converted in the shaders as gl3 samples them
 //
 // application shaders
@@ -58,6 +60,9 @@ struct UniformScene
 {
 	float32 proj[16];
 	float32 view[16];
+	// the motion camera's unjittered view projection in this frame and the last (vkmotion.h)
+	float32 motionViewProj[16];
+	float32 motionPrevViewProj[16];
 };
 
 // changes with every draw
@@ -89,6 +94,13 @@ struct UniformBones
 	float32 boneMatrices[MAX_BONES][16];
 };
 
+// a moving atomic's last frame (shaders/motion.glsl)
+struct UniformMotion
+{
+	float32 prevWorld[16];
+	float32 params[4];	// the last frame's setMotionParams
+};
+
 // USER_UNIFORM_SIZE bytes, see registerUniform in rwvkpipe.h
 struct UniformUser
 {
@@ -106,7 +118,9 @@ enum {
 	BINDING_OBJECT = 2,
 	BINDING_BONES = 3,
 	BINDING_USER = 4,
-	NUM_UNIFORM_BINDINGS = 5,
+	BINDING_MOTION = 5,
+	BINDING_PREV_BONES = 6,	// UniformBones
+	NUM_UNIFORM_BINDINGS = 7,
 
 	BINDING_TEX0 = 0,
 	BINDING_TEX1 = 1,
@@ -121,6 +135,9 @@ bool32 getShaderModules(int shader, VkShaderModule *vs, VkShaderModule *fs);
 // false for a shader without tessellation stages
 bool32 getShaderTessModules(int shader, VkShaderModule *tcs, VkShaderModule *tes);
 bool32 isShaderValid(int shader);
+// all its stages include shaders/motion.glsl, its MOTION specialization constant has this id
+enum { MOTION_SPEC_ID = 7 };
+bool32 hasShaderMotion(int shader);
 // stable over runs: the id of a built-in shader, a hash of the spir-v with the top bit set otherwise
 uint64 getShaderHash(int shader);
 

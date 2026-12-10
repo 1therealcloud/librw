@@ -21,6 +21,7 @@
 #include "vkpipe.h"
 #include "vkmatfx.h"
 #include "vkskin.h"
+#include "vkmotion.h"
 
 namespace rw {
 namespace vk {
@@ -253,8 +254,10 @@ void
 uploadSkinMatrices(Atomic *a)
 {
 	uint32 offset;
-	computeSkinMatrices(a, (Matrix*)allocUniform(MAXBONES*16*sizeof(float), &offset));
+	Matrix *bones = (Matrix*)allocUniform(MAXBONES*16*sizeof(float), &offset);
+	int32 num = computeSkinMatrices(a, bones);
 	setBoneMatrices(offset);
+	motionSkinMatrices((float32*)bones, num);
 }
 
 void

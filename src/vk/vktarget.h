@@ -36,6 +36,22 @@ bool32 blitTargetColor(Raster *dst);
 bool32 blitTargetColorImage(VkImage dst, uint32 width, uint32 height);
 void closeTarget(void);
 
+// what a Raster::CAMERA draws into now: the swapchain, or the scene's image while it's begun (beginScene)
+VkImage getCameraImage(void);
+VkImageLayout *getCameraLayout(void);
+VkExtent2D getCameraExtent(void);
+// the z raster cam draws with now, the scene's in place of the main camera's
+Raster *getCameraZbuffer(Camera *cam);
+// the size cam's frame buffer is drawn at
+void getCameraRenderSize(Camera *cam, int32 *w, int32 *h);
+bool32 sceneActive(void);
+// shown this frame: the main camera draws at the display's size again
+bool32 sceneEnded(void);
+void sceneNewFrame(void);	// by beginFrame
+// src, of srcExtent, scaled into the swapchain in place of the scene's own colour
+void endSceneWith(VkImage src, VkImageLayout *srcLayout, VkExtent2D srcExtent);
+void closeScene(void);
+
 void layoutMasks(VkImageLayout layout, VkPipelineStageFlags2 *stage, VkAccessFlags2 *access);
 // image layout transition with synchronization2, coarse stage/access masks derived from the layouts
 void transitionImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,

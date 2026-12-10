@@ -1,6 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "header.vert"
+#define MOTION_VERT
+#include "motion.glsl"
 
 layout(location = ATTRIB_POS)	in vec3 in_pos;
 
@@ -31,6 +33,12 @@ main(void)
 	precise vec4 Vertex = u_world * vec4(SkinVertex, 1.0);
 	gl_Position = u_proj * u_view * Vertex;
 	precise vec3 Normal = mat3(u_world) * SkinNormal;
+	if(MOTION){
+		vec3 PrevSkinVertex = vec3(0.0, 0.0, 0.0);
+		for(int i = 0; i < 4; i++)
+			PrevSkinVertex += (u_prevBoneMatrices[int(in_indices[i])] * vec4(in_pos, 1.0)).xyz * in_weights[i];
+		DoMotion(Vertex, u_prevWorld * vec4(PrevSkinVertex, 1.0));
+	}
 #ifdef TESS
 	v_worldPos = Vertex.xyz;
 	v_worldNormal = Normal;

@@ -104,8 +104,18 @@ struct VkGlobals
 	bool32 tessellation;
 	// depthBounds, the occlusion's blend's test
 	bool32 depthBounds;
+	// independentBlend, the motion vectors (vkmotion.h)
+	bool32 independentBlend;
 	// VK_NV_low_latency2 with present ids, nvidia reflex
 	bool32 lowLatency;
+#ifdef USE_AMD_FSR
+	// frame generation's own present and image acquire queues beside queue, null without them
+	VkQueue fgPresentQueue;
+	uint32 fgPresentFamily;
+	VkQueue fgAcquireQueue;
+	uint32 fgAcquireFamily;
+	bool32 timelineSemaphore;	// ffx's swapchain needs it
+#endif
 
 	// window
 	SDL_Window **pWindow;
@@ -124,6 +134,7 @@ struct VkGlobals
 	int winWidth, winHeight;
 	const char *winTitle;
 	uint32 numSamples;
+	bool32 msaaBlocked;	// blockMultisampling, numSamples is kept
 };
 
 extern VkGlobals vkGlobals;
@@ -162,6 +173,27 @@ void deviceWaitIdle(void);
 
 // starts the frame's command buffer and gets a swapchain image if not done yet
 void beginFrame(void);
+// waits for the present thread's last job
+void waitPresentDone(void);
+// the gamma curve over image, of the swapchain's format and size. nothing with the curve off or the image undefined
+void applyGammaTo(VkCommandBuffer cmd, VkImage image, VkImageView view, VkImageLayout *layout);
+
+#ifdef USE_AMD_FSR
+// frame generation's swapchain (vkframegen.cpp). the present thread does acquire and present, the rest is done with it
+// idle and the queue locked
+bool32 frameGenWanted(void);
+// ffx makes it from ci. null if it can't, not tried again until setFrameGen changes
+VkSwapchainKHR frameGenCreateSwapchain(const VkSwapchainCreateInfoKHR *ci);
+void frameGenDestroySwapchain(void);
+VkResult frameGenGetImages(uint32 *count, VkImage *images);
+VkResult frameGenAcquire(VkSemaphore sem, uint32 *index);
+VkResult frameGenPresent(VkQueue queue, const VkPresentInfoKHR *pi);
+// before the device waits idle, ffx's threads use its queues
+void frameGenWaitPresents(void);
+// the frame about to be presented, after the last present
+void frameGenConfigure(void);
+void frameGenShutdown(void);
+#endif
 
 }
 }

@@ -1,6 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "header.vert"
+#define MOTION_VERT
+#include "motion.glsl"
 
 layout(location = ATTRIB_POS)	in vec3 in_pos;
 
@@ -15,6 +17,7 @@ main(void)
 {
 	vec4 Vertex = u_world * vec4(in_pos, 1.0);
 	gl_Position = u_proj * u_view * Vertex;
+	DoMotion(Vertex, u_prevWorld * vec4(in_pos, 1.0));
 	vec3 Normal = mat3(u_world) * in_normal;
 
 	v_tex0 = in_tex0;

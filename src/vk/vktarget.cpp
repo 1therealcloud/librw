@@ -17,6 +17,7 @@
 #include "vkstate.h"
 #include "vktarget.h"
 #ifdef RW_VULKAN
+#include "vkmotion.h"
 #include "vkprofile.h"
 #endif
 
@@ -41,10 +42,30 @@ struct Target
 	VkExtent2D extent;
 	Rect rect;		// viewport in the image's rows
 	bool bottomUp;	// camera textures keep gl's row order, row 0 is the bottom
+	bool32 motion;	// the motion camera's, with the motion attachment
+	Camera *cam;
 };
 
 static Target target;
 static bool rendering;
+
+// the main camera drawn at another size into images of its own (beginScene), shown by endScene
+struct Scene
+{
+	bool32 active;	// a Raster::CAMERA draws into it
+	bool32 ended;	// shown this frame
+	VkImage image;
+	VmaAllocation alloc;
+	VkImageView view;
+	VkImageLayout layout;
+	VkExtent2D extent;
+	Raster *zb;	// in place of the main camera's z raster
+	Raster *camZb;	// the main camera's, cleared when the scene's shown
+};
+
+static Scene scene;
+
+static void setFrameBuffer(Camera *cam);
 
 void
 layoutMasks(VkImageLayout layout, VkPipelineStageFlags2 *stage, VkAccessFlags2 *access)
@@ -118,13 +139,64 @@ transitionImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
 	vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-// color image of a camera raster, the swapchain for Raster::CAMERA
+VkImage
+getCameraImage(void)
+{
+	return scene.active ? scene.image : getSwapchainImage();
+}
+
+VkImageLayout*
+getCameraLayout(void)
+{
+	return scene.active ? &scene.layout : getSwapchainLayout();
+}
+
+VkExtent2D
+getCameraExtent(void)
+{
+	return scene.active ? scene.extent : vkGlobals.extent;
+}
+
+Raster*
+getCameraZbuffer(Camera *cam)
+{
+	Raster *zb = cam->zBuffer ? cam->zBuffer->parent : nil;
+	if(zb && scene.active && cam->frameBuffer->parent->type == Raster::CAMERA)
+		return scene.zb;
+	return zb;
+}
+
+// a subraster of the main camera's in the scene's pixels
+static void
+scaleToScene(Raster *frameBuffer, int32 *x, int32 *y, int32 *w, int32 *h)
+{
+	Raster *fb = frameBuffer->parent;
+	if(fb->type != Raster::CAMERA || !scene.active || fb->width <= 0 || fb->height <= 0)
+		return;
+	int32 x1 = (*x + *w)*(int32)scene.extent.width/fb->width;
+	int32 y1 = (*y + *h)*(int32)scene.extent.height/fb->height;
+	*x = *x*(int32)scene.extent.width/fb->width;
+	*y = *y*(int32)scene.extent.height/fb->height;
+	*w = x1 - *x;
+	*h = y1 - *y;
+}
+
+void
+getCameraRenderSize(Camera *cam, int32 *w, int32 *h)
+{
+	int32 x = 0, y = 0;
+	*w = cam->frameBuffer->width;
+	*h = cam->frameBuffer->height;
+	scaleToScene(cam->frameBuffer, &x, &y, w, h);
+}
+
+// color image of a camera raster, the swapchain or the scene for Raster::CAMERA
 static void
 transitionColor(VkCommandBuffer cmd, Raster *fb, VkImageLayout layout)
 {
 	if(fb->type == Raster::CAMERA){
-		VkImageLayout *l = getSwapchainLayout();
-		transitionImage(cmd, getSwapchainImage(), VK_IMAGE_ASPECT_COLOR_BIT, *l, layout);
+		VkImageLayout *l = getCameraLayout();
+		transitionImage(cmd, getCameraImage(), VK_IMAGE_ASPECT_COLOR_BIT, *l, layout);
 		*l = layout;
 	}else
 		transitionRaster(cmd, fb, layout);
@@ -144,6 +216,7 @@ getFramebufferRect(Raster *frameBuffer, VkExtent2D extent)
 		r.y = frameBuffer->offsetY;
 		r.w = frameBuffer->width;
 		r.h = frameBuffer->height;
+		scaleToScene(frameBuffer, &r.x, &r.y, &r.w, &r.h);
 	}
 	// gl's rows count from the bottom
 	if(frameBuffer->parent->type == Raster::CAMERATEXTURE)
@@ -158,19 +231,27 @@ setFrameBuffer(Camera *cam)
 	Raster *zb = cam->zBuffer ? cam->zBuffer->parent : nil;
 	assert(fb);
 	assert(fb->type == Raster::CAMERA || fb->type == Raster::CAMERATEXTURE);
+	if(zb && fb->type == Raster::CAMERA && scene.active){
+		scene.camZb = zb;
+		zb = scene.zb;
+	}
 
 	// the window was resized since the z raster's image was made
 	bool32 resized = zb && resizeZbuffer(zb);
-	if(rendering && (resized || target.fb == nil || target.fb->parent != fb || target.zb != zb))
+	bool32 motion = motionEligible(cam);
+	if(rendering && (resized || target.fb == nil || target.fb->parent != fb || target.zb != zb || target.motion != motion))
 		endRendering();
 
 	target.fb = cam->frameBuffer;
+	target.cam = cam;
+	target.motion = motion;
+	motionSetTarget(motion);
 	target.zb = zb;
 	if(fb->type == Raster::CAMERA){
-		target.colorImage = getSwapchainImage();
-		target.colorView = getSwapchainView();
+		target.colorImage = getCameraImage();
+		target.colorView = scene.active ? scene.view : getSwapchainView();
 		target.colorFormat = vkGlobals.colorFormat;
-		target.extent = vkGlobals.extent;
+		target.extent = getCameraExtent();
 		target.samples = vkGlobals.msaaSamples > 1 ? vkGlobals.msaaSamples : 1;
 	}else{
 		VkRaster *natfb = GETVKRASTEREXT(fb);
@@ -255,12 +336,24 @@ beginRendering(void)
 	depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 	depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
+	VkRenderingAttachmentInfo colors[2] = { color, { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO } };
+	bool32 motion = 0;
+	if(target.motion){
+		VkAttachmentLoadOp loadOp;
+		colors[1].imageView = motionBeginRendering(cmd, target.extent, &loadOp);
+		colors[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		colors[1].loadOp = loadOp;
+		colors[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		motion = colors[1].imageView != VK_NULL_HANDLE;
+	}
+	motionSetTarget(motion);
+
 	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
 	info.renderArea.extent = target.extent;
 	info.layerCount = 1;
-	info.colorAttachmentCount = 1;
-	setRenderTargetFormats(target.colorFormat, target.depthFormat, target.samples, target.bottomUp);
-	info.pColorAttachments = &color;
+	info.colorAttachmentCount = motion ? 2 : 1;
+	setRenderTargetFormats(target.colorFormat, target.depthFormat, target.samples, target.bottomUp, motion);
+	info.pColorAttachments = colors;
 	if(target.zb){
 		info.pDepthAttachment = &depth;
 		if(hasStencil(target.depthFormat))
@@ -725,6 +818,8 @@ beginUpdate(Camera *cam)
 		proj[14] = -(cam->farPlane+cam->nearPlane)*invz;
 		proj[15] = 1.0f;
 	}
+	if(motionEligible(cam))
+		motionCameraUpdate(cam, proj, view);
 	memcpy(&cam->devProj, &proj, sizeof(RawMatrix));
 	setProjectionMatrix(proj);
 
@@ -820,11 +915,14 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 			int32 h = src->height;
 			if(w > (int32)vkGlobals.extent.width) w = vkGlobals.extent.width;
 			if(h > (int32)vkGlobals.extent.height) h = vkGlobals.extent.height;
+			// the scene's at its own size
+			int32 sx = 0, sy = 0, sw = w, sh = h;
+			scaleToScene(src, &sx, &sy, &sw, &sh);
 			VkImageBlit blit = {};
 			blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 			blit.srcSubresource.layerCount = 1;
-			blit.srcOffsets[1].x = w;
-			blit.srcOffsets[1].y = h;
+			blit.srcOffsets[1].x = sw;
+			blit.srcOffsets[1].y = sh;
 			blit.srcOffsets[1].z = 1;
 			blit.dstSubresource = blit.srcSubresource;
 			// the swapchain is top down, the texture has gl's rows: flip into rows from the bottom
@@ -833,9 +931,10 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 			blit.dstOffsets[1].x = x + w;
 			blit.dstOffsets[1].y = dst->height - y - h;
 			blit.dstOffsets[1].z = 1;
-			VkImage srcImage = getSwapchainImage();
+			VkImage srcImage = getCameraImage();
 			vkCmdBlitImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				natdst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+				natdst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+				sw == w && sh == h ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
 
 			transitionColor(cmd, src, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 			transitionRaster(cmd, dst, dstLayout == VK_IMAGE_LAYOUT_UNDEFINED ?
@@ -953,6 +1052,201 @@ readbackRaster(Raster *raster, uint8 *out)
 	if(wasRendering)
 		beginRendering();
 	return 1;
+}
+
+/*
+ * the scene
+ */
+
+struct SceneImage
+{
+	VkImage image;
+	VmaAllocation alloc;
+	VkImageView view;
+};
+
+static void
+destroySceneImageCB(void *arg)
+{
+	SceneImage *s = (SceneImage*)arg;
+	if(s->view)
+		vkDestroyImageView(vkGlobals.device, s->view, nil);
+	vmaDestroyImage(vkGlobals.allocator, s->image, s->alloc);
+	rwFree(s);
+}
+
+// the frames in flight may still use it
+static void
+retireSceneImage(void)
+{
+	if(scene.image){
+		SceneImage *old = rwNewT(SceneImage, 1, MEMDUR_EVENT | ID_DRIVER);
+		old->image = scene.image;
+		old->alloc = scene.alloc;
+		old->view = scene.view;
+		deferDestroy(destroySceneImageCB, old);
+	}
+	scene.image = VK_NULL_HANDLE;
+	scene.alloc = nil;
+	scene.view = VK_NULL_HANDLE;
+}
+
+static bool32
+reserveScene(uint32 width, uint32 height)
+{
+	if(scene.image == VK_NULL_HANDLE || scene.extent.width != width || scene.extent.height != height){
+		retireSceneImage();
+		// as the swapchain's, the pipelines are the same
+		VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+		ici.imageType = VK_IMAGE_TYPE_2D;
+		ici.format = vkGlobals.colorFormat;
+		ici.extent.width = width;
+		ici.extent.height = height;
+		ici.extent.depth = 1;
+		ici.mipLevels = 1;
+		ici.arrayLayers = 1;
+		ici.samples = VK_SAMPLE_COUNT_1_BIT;
+		ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+		ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+			VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		VmaAllocationCreateInfo aci = {};
+		aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		aci.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+		if(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &scene.image, &scene.alloc, nil) != VK_SUCCESS){
+			scene.image = VK_NULL_HANDLE;
+			return 0;
+		}
+		VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+		vci.image = scene.image;
+		vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		vci.format = ici.format;
+		vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		vci.subresourceRange.levelCount = 1;
+		vci.subresourceRange.layerCount = 1;
+		if(vkCreateImageView(vkGlobals.device, &vci, nil, &scene.view) != VK_SUCCESS){
+			scene.view = VK_NULL_HANDLE;
+			retireSceneImage();
+			return 0;
+		}
+		scene.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+		scene.extent.width = width;
+		scene.extent.height = height;
+	}
+	if(scene.zb == nil)
+		scene.zb = Raster::create(width, height, 0, Raster::ZBUFFER);
+	else if((uint32)scene.zb->width != width || (uint32)scene.zb->height != height){
+		scene.zb->width = width;
+		scene.zb->height = height;
+		resizeZbuffer(scene.zb);
+	}
+	return scene.zb && GETVKRASTEREXT(scene.zb)->image;
+}
+
+bool32
+beginScene(uint32 width, uint32 height)
+{
+	beginFrame();
+	if(scene.active)
+		return scene.extent.width == width && scene.extent.height == height;
+	// once a frame, not multisampled
+	if(!vkGlobals.frameStarted || scene.ended || width == 0 || height == 0 || vkGlobals.msaaSamples > 1)
+		return 0;
+	if(target.fb && target.fb->parent->type == Raster::CAMERA)
+		endRendering();
+	if(!reserveScene(width, height))
+		return 0;
+	scene.active = 1;
+	scene.camZb = nil;
+	if(target.fb && target.fb->parent->type == Raster::CAMERA && target.cam)
+		setFrameBuffer(target.cam);
+	return 1;
+}
+
+bool32 sceneActive(void) { return scene.active; }
+bool32 sceneEnded(void) { return scene.ended; }
+
+void
+sceneNewFrame(void)
+{
+	scene.active = 0;
+	scene.ended = 0;
+}
+
+void
+endSceneWith(VkImage src, VkImageLayout *srcLayout, VkExtent2D srcExtent)
+{
+	if(!scene.active)
+		return;
+	endRendering();
+	VkCommandBuffer cmd = vkGlobals.cmd;
+	{
+		TracyVkZone(tracyCtx, cmd, "scene show");
+		transitionImage(cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, *srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		*srcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		VkImageLayout *l = getSwapchainLayout();
+		transitionImage(cmd, getSwapchainImage(), VK_IMAGE_ASPECT_COLOR_BIT, *l, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		VkImageBlit blit = {};
+		blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		blit.srcSubresource.layerCount = 1;
+		blit.dstSubresource = blit.srcSubresource;
+		blit.srcOffsets[1].x = srcExtent.width;
+		blit.srcOffsets[1].y = srcExtent.height;
+		blit.srcOffsets[1].z = 1;
+		blit.dstOffsets[1].x = vkGlobals.extent.width;
+		blit.dstOffsets[1].y = vkGlobals.extent.height;
+		blit.dstOffsets[1].z = 1;
+		bool32 same = srcExtent.width == vkGlobals.extent.width && srcExtent.height == vkGlobals.extent.height;
+		vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, getSwapchainImage(),
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+		transitionImage(cmd, getSwapchainImage(), VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		*l = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		// the camera's own z, nothing drew into it
+		if(scene.camZb){
+			resizeZbuffer(scene.camZb);
+			VkRaster *natzb = GETVKRASTEREXT(scene.camZb);
+			if(natzb->image){
+				transitionRaster(cmd, scene.camZb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+				VkClearDepthStencilValue clear = { 1.0f, 0 };
+				VkImageSubresourceRange range = {};
+				range.aspectMask = natzb->aspect;
+				range.levelCount = 1;
+				range.layerCount = 1;
+				vkCmdClearDepthStencilImage(cmd, natzb->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
+				transitionRaster(cmd, scene.camZb, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+			}
+		}
+	}
+	scene.active = 0;
+	scene.ended = 1;
+	scene.camZb = nil;
+	// the hud and the 2d at the display's size, as without a scene
+	setTextureLodBias(0.0f);
+	setMotionJitter(0);
+	if(target.fb && target.fb->parent->type == Raster::CAMERA && target.cam)
+		setFrameBuffer(target.cam);
+}
+
+void
+endScene(void)
+{
+	if(scene.active)
+		endSceneWith(scene.image, &scene.layout, scene.extent);
+}
+
+void
+closeScene(void)
+{
+	scene.active = 0;
+	scene.ended = 0;
+	scene.camZb = nil;
+	retireSceneImage();
+	if(scene.zb)
+		scene.zb->destroy();
+	scene.zb = nil;
 }
 
 #endif

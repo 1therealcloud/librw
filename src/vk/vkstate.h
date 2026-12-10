@@ -37,8 +37,8 @@ void *getRenderState(int32 state);
 void resetRenderState(void);
 
 // the formats of the attachments being rendered to, set by the targets on beginRendering
-// VK_FORMAT_UNDEFINED for none, bottomUp for images stored with gl's row order
-void setRenderTargetFormats(VkFormat color, VkFormat depth, uint32 samples, bool bottomUp);
+// VK_FORMAT_UNDEFINED for none, bottomUp for images stored with gl's row order, motion with the motion attachment
+void setRenderTargetFormats(VkFormat color, VkFormat depth, uint32 samples, bool bottomUp, bool32 motion);
 void setFogPlanes(float32 start, float32 end);
 
 // pipelines
@@ -62,6 +62,12 @@ void bindPipeline(int shader);	// builds key from rw render states + current tar
 
 // uniforms, the ones for render cbs are in rwvkpipe.h
 void setBoneMatrices(uint32 offset);	// from allocUniform, sizeof(UniformBones)
+uint32 getBoneMatrices(void);
+// the moving atomic's last frame (vkmotion.h)
+struct UniformMotion;
+void setPrevBoneMatrices(uint32 offset);	// as setBoneMatrices
+void setMotionUniforms(const UniformMotion *motion);
+void setMotionMatrices(const float32 *viewProj, const float32 *prevViewProj);
 void setTessParams(const float32 *params);	// u_tessParams, 4 floats
 uint8 *allocUniform(uint32 size, uint32 *offset);	// offset into the ring buffer of this frame
 void flushUniforms(void);	// object/scene/state uniforms into ring buffer, binds descriptor sets
@@ -74,7 +80,10 @@ void rasterReplaced(Raster *raster);	// image or view changed, rebind if bound
 // every submitAndWait. a raster whose useSerial is this was used by commands
 // that have not been submitted yet
 extern uint32 recordSerial;
-VkSampler getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 mipmaps);
+// lodBias in 1/16ths, only for mipmaps
+VkSampler getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 mipmaps, int32 lodBias = 0);
+// the render state's mipmapped textures sample with it, a scene drawn smaller than it's shown (setSceneSize)
+void setTextureLodBias(float32 bias);
 
 }
 }
