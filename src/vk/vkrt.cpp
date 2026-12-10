@@ -431,6 +431,10 @@ static VkShaderModule sceneDistFrags[2];
 static VkPipeline sceneDistPipes[2];
 // the scene copy, made on its first frame and resized with the camera
 static Raster *sceneRaster;
+// the scene's distance alone, sceneDistance's, and the frame and camera it's of
+static Raster *distRaster;
+static uint32 distSerial;
+static Camera *distCam;
 // the passes over the camera's depth, the ray traced ones too with ray queries
 static bool32 passesOpen;
 static RtShadowPipe shadowPipes[MAX_SHADOW_PIPES];
@@ -1435,6 +1439,10 @@ closeRt(void)
 	if(sceneRaster)
 		sceneRaster->destroy();
 	sceneRaster = nil;
+	if(distRaster)
+		distRaster->destroy();
+	distRaster = nil;
+	distCam = nil;
 	for(int32 i = 0; i < VK_MAX_FRAMES; i++){
 		RtFrame *f = &rtFrames[i];
 		destroyAs(&f->tlas.as);
@@ -3673,47 +3681,48 @@ sceneCopySupported(void)
 	return passesOpen;
 }
 
-Raster*
-sceneCopy(void)
+// the current camera's distance into the alpha of *raster, made or resized to its viewport,
+// with its colour blitted first when colour is set
+static bool32
+copySceneDist(Raster **raster, bool32 colour)
 {
-	ZoneScopedN("sceneCopy");
 	if(!passesOpen)
-		return nil;
+		return 0;
 	Camera *cam = (Camera*)engine->currentCamera;
 	RtShadowPush push;
 	if(cam == nil || !setShadowPush(&push, cam))
-		return nil;
+		return 0;
 	// the camera's pass ends, it resolves the multisampled colour, and its depth turns readable
 	DepthReadPass pass;
 	if(!beginDepthReadPass(&pass))
-		return nil;
+		return 0;
 	VkCommandBuffer cmd = vkGlobals.cmd;
 	TracyVkZone(tracyCtx, cmd, "scene copy");
 	setPassPush(&push, &pass);
 	int32 w = pass.rect.w;
 	int32 h = pass.rect.h;
 	bool32 ok;
-	if(sceneRaster == nil){
-		sceneRaster = createFloatCameraTexture(w, h);
-		ok = sceneRaster != nil;
+	if(*raster == nil){
+		*raster = createFloatCameraTexture(w, h);
+		ok = *raster != nil;
 	}else
-		ok = resizeFloatCameraTexture(sceneRaster, w, h);
+		ok = resizeFloatCameraTexture(*raster, w, h);
 	RtFrame *f = &rtFrames[vkGlobals.frame];
 	VkPipeline pipeline = getSceneDistPipeline(pass.samples > 1);
 	VkDescriptorSet set = VK_NULL_HANDLE;
-	if(ok && pipeline && blitTargetColor(sceneRaster))
+	if(ok && pipeline && (!colour || blitTargetColor(*raster)))
 		set = allocDepthSet(f, pass.depthView);
 	if(set == VK_NULL_HANDLE){
 		endDepthReadPass(0);
-		return nil;
+		return 0;
 	}
 
 	// the distance into the alpha, the blit's colour stays
-	transitionRaster(cmd, sceneRaster, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	transitionRaster(cmd, *raster, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-	color.imageView = GETVKRASTEREXT(sceneRaster)->view;
+	color.imageView = GETVKRASTEREXT(*raster)->view;
 	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	color.loadOp = colour ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	VkExtent2D extent = { (uint32)w, (uint32)h };
 	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
@@ -3731,12 +3740,34 @@ sceneCopy(void)
 	vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
 	vkCmdDraw(cmd, 3, 1, 0, 0);
 	vkCmdEndRendering(cmd);
-	transitionRaster(cmd, sceneRaster, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	transitionRaster(cmd, *raster, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
 	// the render state's pipeline, sets and push constants are bound again
 	dirtyCmdState();
 	endDepthReadPass(0);
-	return sceneRaster;
+	return 1;
+}
+
+Raster*
+sceneCopy(void)
+{
+	ZoneScopedN("sceneCopy");
+	return copySceneDist(&sceneRaster, 1) ? sceneRaster : nil;
+}
+
+Raster*
+sceneDistance(void)
+{
+	Camera *cam = (Camera*)engine->currentCamera;
+	if(distRaster && distSerial == frameSerial && distCam == cam)
+		return distRaster;
+	ZoneScopedN("sceneDistance");
+	distCam = nil;
+	if(!copySceneDist(&distRaster, 0))
+		return nil;
+	distSerial = frameSerial;
+	distCam = cam;
+	return distRaster;
 }
 
 /*

@@ -200,6 +200,11 @@ extern Shader *im2dOverrideShader;
 // used instead of the im3d shader for unlit im3d geometry, nil for none
 extern Shader *im3dOverrideShader;
 
+// a copy of the current camera's depth as it is now, for soft particles: a depth texture of the camera's
+// viewport, bottom row first. made by the first call of the camera's update, after the opaque scene, the
+// later ones return it. nil if it can't
+Raster *sceneDepth(void);
+
 // per Scene
 void setProjectionMatrix(float32*);
 void setViewMatrix(float32*);

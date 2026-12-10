@@ -15,6 +15,7 @@
 #include "rwgl3.h"
 #include "rwgl3shader.h"
 #include "rwgl3impl.h"
+#include <tracy/Tracy.hpp>
 
 #define PLUGIN_ID 0
 
@@ -249,6 +250,8 @@ static int32 activeTexture;
 static uint32 boundTexture[MAXNUMSTAGES];
 
 static uint32 currentFramebuffer;
+// counts the cameras' updates, for what's kept for one of them
+static uint32 cameraUpdateSerial;
 
 static uint32 blendMap[] = {
 	GL_ZERO,	// actually invalid
@@ -1312,6 +1315,7 @@ static void
 beginUpdate(Camera *cam)
 {
 	float view[16], proj[16];
+	cameraUpdateSerial++;
 	// View Matrix
 	Matrix inv;
 	Matrix::invert(&inv, cam->getFrame()->getLTM());
@@ -1488,6 +1492,165 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 		break;
 	}
 	return 0;
+}
+
+/*
+ * the scene's depth, for soft particles
+ */
+
+static Raster *depthRaster;
+static uint32 depthFbo;
+static uint32 depthSrcFbo;	// the framebuffer depthRaster's format was taken from
+static bool32 depthFailed;	// the copy doesn't work here, not tried again
+static Camera *depthCam;
+static uint32 depthSerial;
+
+static void
+destroySceneDepth(void)
+{
+	if(depthFbo){
+		glDeleteFramebuffers(1, &depthFbo);
+		depthFbo = 0;
+	}
+	if(depthRaster){
+		depthRaster->destroy();
+		depthRaster = nil;
+	}
+	depthCam = nil;
+}
+
+// the format of the bound read framebuffer's depth, as glBlitFramebuffer wants the same on both sides. 0 if none
+static int32
+readDepthFormat(uint32 fbo, GLenum *attachment, GLenum *format, GLenum *type)
+{
+	GLenum depthAtt = fbo ? GL_DEPTH_ATTACHMENT : GL_DEPTH;
+	GLenum stencilAtt = fbo ? GL_STENCIL_ATTACHMENT : GL_STENCIL;
+	GLint obj = GL_NONE, depthBits = 0, stencilBits = 0, comp = GL_NONE;
+	glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, depthAtt, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &obj);
+	if(obj == GL_NONE)
+		return 0;
+	glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, depthAtt, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &depthBits);
+	glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, depthAtt, GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &comp);
+	obj = GL_NONE;
+	glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, stencilAtt, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &obj);
+	if(obj != GL_NONE)
+		glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, stencilAtt, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencilBits);
+
+	*attachment = stencilBits ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
+	*format = stencilBits ? GL_DEPTH_STENCIL : GL_DEPTH_COMPONENT;
+	if(comp == GL_FLOAT && depthBits == 32){
+		*type = stencilBits ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : GL_FLOAT;
+		return stencilBits == 8 ? GL_DEPTH32F_STENCIL8 : stencilBits == 0 ? GL_DEPTH_COMPONENT32F : 0;
+	}
+	if(stencilBits == 8){
+		*type = GL_UNSIGNED_INT_24_8;
+		return depthBits == 24 ? GL_DEPTH24_STENCIL8 : 0;
+	}
+	if(stencilBits != 0)
+		return 0;
+	switch(depthBits){
+	case 16:
+		*type = GL_UNSIGNED_SHORT;
+		return GL_DEPTH_COMPONENT16;
+	case 24:
+		*type = GL_UNSIGNED_INT;
+		return GL_DEPTH_COMPONENT24;
+	case 32:
+		*type = GL_UNSIGNED_INT;
+		return gl3Caps.gles ? 0 : GL_DEPTH_COMPONENT32;
+	}
+	return 0;
+}
+
+// depthRaster and its fbo, of the format of srcFbo's depth (bound for reading)
+static bool32
+makeSceneDepth(uint32 srcFbo, int32 w, int32 h)
+{
+	destroySceneDepth();
+
+	GLenum attachment, format, type;
+	int32 internalFormat = readDepthFormat(srcFbo, &attachment, &format, &type);
+	if(internalFormat == 0)
+		return 0;
+
+	depthRaster = Raster::create(w, h, 32, Raster::TEXTURE | Raster::DONTALLOCATE, PLATFORM_GL3);
+	if(depthRaster == nil)
+		return 0;
+	Gl3Raster *natras = GETGL3RASTEREXT(depthRaster);
+	natras->internalFormat = internalFormat;
+	natras->format = format;
+	natras->type = type;
+	natras->bpp = 4;
+	natras->hasAlpha = 0;
+	natras->autogenMipmap = 0;
+	natras->numLevels = 1;
+	glGenTextures(1, &natras->texid);
+	uint32 prev = bindTexture(natras->texid);
+	glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, w, h, 0, format, type, nil);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	natras->filterMode = Texture::NEAREST;
+	natras->addressU = Texture::CLAMP;
+	natras->addressV = Texture::CLAMP;
+	natras->maxAnisotropy = 1;
+	bindTexture(prev);
+
+	glGenFramebuffers(1, &depthFbo);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, depthFbo);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment, GL_TEXTURE_2D, natras->texid, 0);
+	GLenum none = GL_NONE;
+	glDrawBuffers(1, &none);
+	if(glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE){
+		destroySceneDepth();
+		return 0;
+	}
+	depthSrcFbo = srcFbo;
+	return 1;
+}
+
+Raster*
+sceneDepth(void)
+{
+	Camera *cam = (Camera*)engine->currentCamera;
+	if(cam == nil || cam->projection != Camera::PERSPECTIVE || depthFailed || gl3Caps.glversion < 30)
+		return nil;
+	if(depthRaster && depthCam == cam && depthSerial == cameraUpdateSerial)
+		return depthRaster;
+	ZoneScopedN("sceneDepth");
+	depthCam = nil;
+
+	Gl3Raster *natfb = GETGL3RASTEREXT(cam->frameBuffer->parent);
+	Rect r = getFramebufferRect(cam->frameBuffer);
+	if(r.w <= 0 || r.h <= 0)
+		return nil;
+
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, natfb->fbo);
+	bool32 fresh = 0;
+	if(depthRaster == nil || depthRaster->width != r.w || depthRaster->height != r.h || depthSrcFbo != natfb->fbo){
+		if(!makeSceneDepth(natfb->fbo, r.w, r.h)){
+			depthFailed = 1;
+			glBindFramebuffer(GL_FRAMEBUFFER, currentFramebuffer);
+			return nil;
+		}
+		fresh = 1;
+		// what's left from before, not to be taken for the copy's
+		for(int32 i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++);
+	}
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, depthFbo);
+	// a multisampled depth is resolved to one of its samples
+	glBlitFramebuffer(r.x, r.y, r.x+r.w, r.y+r.h, 0, 0, r.w, r.h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+	bool32 failed = fresh && glGetError() != GL_NO_ERROR;
+	glBindFramebuffer(GL_FRAMEBUFFER, currentFramebuffer);
+	if(failed){
+		destroySceneDepth();
+		depthFailed = 1;
+		return nil;
+	}
+	depthSerial = cameraUpdateSerial;
+	depthCam = cam;
+	return depthRaster;
 }
 
 #ifdef LIBRW_SDL2
@@ -2164,6 +2327,7 @@ termOpenGL(void)
 {
 	closeIm3D();
 	closeIm2D();
+	destroySceneDepth();
 
 	defaultShader->destroy();
 	defaultShader = nil;

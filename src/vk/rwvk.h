@@ -165,6 +165,9 @@ float32 cloudsTransmittance(V3d dir);
 // before the 2d. nil if it can't, it works without ray queries
 bool32 sceneCopySupported(void);
 Raster *sceneCopy(void);
+// the same distance alone (no colour), of the current camera as it is now, for soft particles: made by the
+// frame's first call, after the opaque scene, the later ones of the frame return it. nil if it can't
+Raster *sceneDistance(void);
 
 // the current camera's depth set aside and put back, so that what's drawn in between
 // can write depth that what's drawn after doesn't see
