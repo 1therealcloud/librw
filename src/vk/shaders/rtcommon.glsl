@@ -18,7 +18,7 @@ layout(push_constant) uniform Push
 #ifdef ACCUMULATE
 	mat4 u_reproject;	// relative to the camera's last position to its gl clip space then
 	vec4 u_camDelta;	// the camera's position relative to its last one, w 0 without a history
-	vec4 u_accum;	// how much of this frame goes in: x the sun's, the occlusion's and the clouds', y the lights'
+	vec4 u_accum;	// how much of this frame goes in: x the sun's and the clouds', y the lights', z the occlusion's
 #else
 	vec4 u_ao;	// the occlusion's strength, its rays' length, the range it fades out to, pixels per unit at a distance of 1
 	uvec2 u_lights;	// the RtLights' address

@@ -48,6 +48,9 @@ const uint MASK_RIGID = 0x01u;
 const uint MASK_SKINNED = 0x02u;
 // how far the peds occlude, less than the rest: their thin legs, a ray each way, streaked a star round their feet
 const float PED_AO_RADIUS = 0.6;
+// their rays a texel, round them only: a ped moves all the time, its occlusion of what's round it never settles
+// in the frames' history, with one it was a grainy halo round it
+const int PED_AO_RAYS = 4;
 // what a light adds at least for its shadow ray to be traced, less it adds unshadowed. optimisation: the rays at
 // the end of its range, where its shadow is too faint to see
 const float LIGHT_SHADOW_MIN = 4.0/255.0;
@@ -226,8 +229,9 @@ main(void)
 
 	// the occlusion of short rays, nearer hits occlude more. the texel's place in its 4x4 block picks its
 	// directions, turned each frame. the places swap each frame too, all of a block's at once so it keeps them
-	// all: a texel kept to its own, nearly flat for some, stayed darker than its block, a grid the frames
-	// couldn't gather away. optimisation: alpha tested casters, mostly see-through leaves and fences, don't occlude
+	// all: a texel kept to its own, nearly flat for some, stayed darker than its block, a grid where rtshadow.frag's
+	// weights are uneven. the directions staying put left that grid too. optimisation: alpha tested casters, mostly
+	// see-through leaves and fences, don't occlude
 	float open = 1.0;
 	float aoAmount = u_ao.x > 0.0 ? 1.0 - smoothstep(0.75*u_ao.z, u_ao.z, dist) : 0.0;
 	Lights ls = Lights(u_lights);
@@ -243,11 +247,20 @@ main(void)
 			vec3 dir = AoDirection(first + i*16, n, turn);
 			float t = TraceMask(origin, dir, u_ao.y,
 				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_RIGID)/u_ao.y;
-			float tp = skins ? TraceMask(origin, dir, r,
-				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_SKINNED)/r : 1.0;
-			occlusion += max(1.0 - t*t, 1.0 - tp*tp);
+			occlusion += 1.0 - t*t;
 		}
-		open = 1.0 - occlusion/float(AO_RAYS)*aoAmount;
+		occlusion /= float(AO_RAYS);
+		if(skins){
+			float peds = 0.0;
+			for(int i = 0; i < PED_AO_RAYS; i++){
+				vec3 dir = HemisphereDirection(first + i*16, 16*PED_AO_RAYS, n, turn);
+				float t = TraceMask(origin, dir, r,
+					gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_SKINNED)/r;
+				peds += 1.0 - t*t;
+			}
+			occlusion = max(occlusion, peds/float(PED_AO_RAYS));
+		}
+		open = 1.0 - occlusion*aoAmount;
 
 		// how much of the sky it sees: a longer ray up, between the normal and straight up, a wall's looks out from
 		// it. under bridges, in tunnels and alleys it's darker, in the open as it was. it goes with the occlusion,

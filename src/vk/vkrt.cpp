@@ -322,7 +322,7 @@ struct RtAccumPush
 	int32 rect[4];
 	float32 reproject[16];	// relative to the camera's last position to its gl clip space then
 	float32 camDelta[4];	// the camera's position relative to its last one, 0 without a history
-	float32 accum[4];	// how much of this frame goes in: the sun's, the occlusion's and the clouds', the lights'
+	float32 accum[4];	// how much of this frame goes in: the sun's and the clouds', the lights', the occlusion's
 };
 
 // what the rays read where they hit, keep in sync with rtgeometry.glsl
@@ -492,6 +492,7 @@ static int32 histCur;	// the last frame's
 static uint32 histSerial;	// frameSerial of the last frame's
 static double histViewProj[16];	// the last frame's camera, without its position
 static float32 histCamPos[3];
+static uint32 histStillFrames;	// the camera's frames in the same place and view
 static int32 histRect[4];
 static bool32 histValid;
 // the camera's this frame, setShadowPush's
@@ -3321,10 +3322,14 @@ allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays, VkImageView trace
 	return set;
 }
 
-// how much of a frame goes into the history: the sun's shadow, the occlusion and the clouds', the lights' and the
-// scattered light's, they change faster
+// how much of a frame goes into the history: the sun's shadow and the clouds', the lights' and the scattered light's,
+// they change faster, and the occlusion's: its texels go through all 16 of their block's directions in 16 frames
 static const float32 ACCUM_SHADOW = 0.15f;
 static const float32 ACCUM_LIGHTS = 0.3f;
+static const float32 ACCUM_AO = 1.0f/16.0f;
+// the occlusion's while the camera stays: the mean of all its frames since, so it settles instead of staying alive,
+// down to this, so what moves still shows
+static const float32 ACCUM_AO_STILL = 1.0f/64.0f;
 // a camera that jumped further has no history
 static const float32 ACCUM_MAX_MOVE = 20.0f;
 
@@ -3447,7 +3452,11 @@ accumulate(VkCommandBuffer cmd, RtShadowPush *push, VkExtent2D half)
 	ap.camDelta[3] = valid ? 1.0f : 0.0f;
 	ap.accum[0] = ACCUM_SHADOW;
 	ap.accum[1] = ACCUM_LIGHTS;
-	ap.accum[2] = ap.accum[3] = 0.0f;
+	bool32 still = valid && move == 0.0f && memcmp(histViewProj, shadowViewProj, sizeof(histViewProj)) == 0;
+	histStillFrames = still ? histStillFrames + 1 : 0;
+	float32 ao = 1.0f/(1.0f/ACCUM_AO + histStillFrames);
+	ap.accum[2] = ao > ACCUM_AO_STILL ? ao : ACCUM_AO_STILL;
+	ap.accum[3] = 0.0f;
 
 	// the trace's targets and the last history's writes, and this one's last readers, the blends and the last
 	// accumulation. fragment too, the transitions below go on from there

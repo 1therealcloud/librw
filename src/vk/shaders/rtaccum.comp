@@ -23,9 +23,10 @@ layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D u_outTrace;
 layout(set = 0, binding = 12, rgba16f) uniform writeonly image2D u_outLight;
 
 const float SKY = 60000.0;
-// the group's texels and the ring round them
+// the group's texels and the two rings round them: the occlusion's 5x5 round a texel holds all 16 of its directions
 const int GROUP = 8;
-const int TILE = GROUP + 2;
+const int RING = 2;
+const int TILE = GROUP + 2*RING;
 shared vec4 s_trace[TILE*TILE];
 shared vec4 s_light[TILE*TILE];
 
@@ -33,7 +34,7 @@ void
 main(void)
 {
 	ivec2 last = (u_rect.zw + 1)/2 - 1;
-	ivec2 corner = ivec2(gl_WorkGroupID.xy)*GROUP - 1;
+	ivec2 corner = ivec2(gl_WorkGroupID.xy)*GROUP - RING;
 	for(int i = int(gl_LocalInvocationIndex); i < TILE*TILE; i += GROUP*GROUP){
 		ivec2 t = clamp(corner + ivec2(i % TILE, i / TILE), ivec2(0), last);
 		s_trace[i] = texelFetch(u_trace, t, 0);
@@ -43,7 +44,7 @@ main(void)
 	ivec2 block = ivec2(gl_GlobalInvocationID.xy);
 	if(any(greaterThan(block, last)))
 		return;
-	ivec2 local = ivec2(gl_LocalInvocationID.xy) + 1;
+	ivec2 local = ivec2(gl_LocalInvocationID.xy) + RING;
 	vec4 cur = s_trace[local.x + local.y*TILE];
 	vec4 curLight = s_light[local.x + local.y*TILE];
 	vec4 outTrace = cur;
@@ -58,6 +59,14 @@ main(void)
 			hi = max(hi, s_trace[t]);
 			loLight = min(loLight, s_light[t]);
 			hiLight = max(hiLight, s_light[t]);
+		}
+		// the occlusion's over all its directions: a ray a texel, 3x3 holds only 9 of them, which can all miss where
+		// others hit, the history dropped all the time, grainy
+		float loAo = cur.b, hiAo = cur.b;
+		for(int i = 0; i < 25; i++){
+			float v = s_trace[local.x + i % 5 - 2 + (local.y + i / 5 - 2)*TILE].b;
+			loAo = min(loAo, v);
+			hiAo = max(hiAo, v);
 		}
 
 		// where it was, the sky far off
@@ -92,9 +101,11 @@ main(void)
 				sum += w;
 			}
 			if(sum > 0.0){
-				hist = clamp(hist/sum, lo, hi);
+				hist /= sum;
+				hist = vec4(clamp(hist.rg, lo.rg, hi.rg), clamp(hist.b, loAo, hiAo), clamp(hist.a, lo.a, hi.a));
 				histLight = clamp(histLight/sum, loLight, hiLight);
-				outTrace = vec4(mix(hist.r, cur.r, u_accum.x), cur.g, mix(hist.ba, cur.ba, u_accum.x));
+				outTrace = vec4(mix(hist.r, cur.r, u_accum.x), cur.g, mix(hist.b, cur.b, u_accum.z),
+					mix(hist.a, cur.a, u_accum.x));
 				outLight = mix(histLight, curLight, u_accum.y);
 			}
 		}
