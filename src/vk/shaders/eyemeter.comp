@@ -1,23 +1,23 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
-// meters the frame and moves the exposure (in EV) towards what it wants by dt. one group: the centre weighted log
-// average of the linear luminance over a grid of pixels
+// meters the frame, the centre weighted log average of the linear luminance over a grid of pixels, one group. the
+// eye's adapted to a level (log2) that follows it by dt, eyeadapt.frag shows what's far off it
 
 #include "eye.glsl"
 
 // keep in sync with EYE_GROUP_SIZE in vkrt.cpp
 layout(local_size_x = 16, local_size_y = 16) in;
 
-layout(set = 0, binding = 1) buffer Exposure { float u_ev; };
+layout(set = 0, binding = 1) buffer Exposure { float u_adapted; };
 
 // keep in sync with EyeMeterPush in vkrt.cpp
 layout(push_constant) uniform Push {
 	ivec2 u_size;	// the viewport's
 	float u_dt;	// seconds since the last frame
-	int u_reset;	// starts from 0, no change
-	vec4 u_range;	// log2 of the dark and the bright luminance, the strength
-	vec4 u_limits;	// the most it brightens and darkens, the dark's and the bright's time constants
+	int u_reset;	// starts adapted
+	vec2 u_range;	// log2 of the least and the most luminance the eye follows
+	vec2 u_time;	// the time constants going darker and going brighter
 };
 
 const int GROUP = 16;
@@ -64,18 +64,13 @@ main(void)
 	if(id != 0)
 		return;
 
-	// left as it is between the dark and the bright, past them part of the difference is made up
-	float key = s_log[0]/s_weight[0];
-	float target = 0.0;
-	if(key < u_range.x)
-		target = min((u_range.x - key)*u_range.z, u_limits.x);
-	else if(key > u_range.y)
-		target = -min((key - u_range.y)*u_range.z, u_limits.y);
-	float ev = u_reset != 0 ? 0.0 : u_ev;
-	// brightening is slow, darkening quick
-	float t = target > ev ? u_limits.z : u_limits.w;
-	ev = mix(target, ev, exp(-u_dt/t));
-	if(abs(ev - target) < SNAP)
-		ev = target;
-	u_ev = ev;
+	// a fade to black doesn't make it glare after
+	float key = clamp(s_log[0]/s_weight[0], u_range.x, u_range.y);
+	float adapted = u_reset != 0 ? key : u_adapted;
+	// used to the dark slowly, to bright light quickly
+	float t = key < adapted ? u_time.x : u_time.y;
+	adapted = mix(key, adapted, exp(-u_dt/t));
+	if(abs(adapted - key) < SNAP)
+		adapted = key;
+	u_adapted = adapted;
 }

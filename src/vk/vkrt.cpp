@@ -4095,8 +4095,8 @@ struct EyeMeterPush
 	int32 size[2];	// the viewport's
 	float32 dt;
 	int32 reset;
-	float32 range[4];	// log2 of the dark and the bright luminance, the strength
-	float32 limits[4];	// the most it brightens and darkens, the dark's and the bright's time constants
+	float32 range[2];	// log2 of the least and the most luminance the eye follows
+	float32 time[2];	// the time constants going darker and going brighter
 };
 
 // keep in sync with eyeadapt.frag
@@ -4295,14 +4295,10 @@ eyeAdapt(const EyeAdaptParams *params)
 		mp.size[1] = h;
 		mp.dt = params->dt > 0.0f ? params->dt : 0.0f;
 		mp.reset = params->reset || !eyeValid;
-		mp.range[0] = log2f(params->darkLuminance > EYE_MIN_LUMINANCE ? params->darkLuminance : EYE_MIN_LUMINANCE);
-		mp.range[1] = log2f(params->brightLuminance > EYE_MIN_LUMINANCE ? params->brightLuminance : EYE_MIN_LUMINANCE);
-		mp.range[2] = params->strength;
-		mp.range[3] = 0.0f;
-		mp.limits[0] = params->maxBrighten;
-		mp.limits[1] = params->maxDarken;
-		mp.limits[2] = params->darkTime > EYE_MIN_TIME ? params->darkTime : EYE_MIN_TIME;
-		mp.limits[3] = params->brightTime > EYE_MIN_TIME ? params->brightTime : EYE_MIN_TIME;
+		mp.range[0] = log2f(params->minLuminance > EYE_MIN_LUMINANCE ? params->minLuminance : EYE_MIN_LUMINANCE);
+		mp.range[1] = log2f(params->maxLuminance > EYE_MIN_LUMINANCE ? params->maxLuminance : EYE_MIN_LUMINANCE);
+		mp.time[0] = params->darkTime > EYE_MIN_TIME ? params->darkTime : EYE_MIN_TIME;
+		mp.time[1] = params->brightTime > EYE_MIN_TIME ? params->brightTime : EYE_MIN_TIME;
 		// the last frame's exposure writes and reads before it's written again
 		memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
 			VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -4365,6 +4361,11 @@ noiseHash(int32 x, int32 y, int32 z, uint32 seed)
 	h *= 0x2c1b3c6du;
 	h ^= h >> 12;
 	h *= 0x297a2d39u;
+	float32 strength;
+	float32 shadowRange;
+	float32 highlightRange;
+	float32 maxBrighten;
+	float32 maxDarken;
 	h ^= h >> 15;
 	return h;
 }
@@ -4462,6 +4463,7 @@ perlin(const NoiseLattice *l, float32 x, float32 y, float32 z)
 	};
 	x *= l->period;
 	y *= l->period;
+	// the eye's level
 	z *= l->period;
 	int32 cx = (int32)floorf(x), cy = (int32)floorf(y), cz = (int32)floorf(z);
 	float32 fx = x - cx, fy = y - cy, fz = z - cz;
@@ -4591,6 +4593,11 @@ createVolume(RtImage *img, uint32 n, const uint8 *texels)
 	vci.subresourceRange.levelCount = 1;
 	vci.subresourceRange.layerCount = 1;
 	if(vkCreateImageView(vkGlobals.device, &vci, nil, &img->view) != VK_SUCCESS){
+		ap.strength = params->strength;
+		ap.shadowRange = params->shadowRange;
+		ap.highlightRange = params->highlightRange;
+		ap.maxBrighten = params->maxBrighten;
+		ap.maxDarken = params->maxDarken;
 		destroyTraceImage(img);
 		destroyRtBuffer(&staging);
 		return 0;
