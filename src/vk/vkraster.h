@@ -57,7 +57,7 @@ void transitionRaster(VkCommandBuffer cmd, Raster *raster, VkImageLayout layout)
 bool32 resizeZbuffer(Raster *raster);
 // a camera texture with half float channels, rendered into and sampled. the resize keeps the raster,
 // it makes a new image when the size changed and returns 1 if it has one
-Raster *createFloatCameraTexture(int32 width, int32 height);
+Raster *createFloatCameraTexture(int32 width, int32 height, bool32 single);
 bool32 resizeFloatCameraTexture(Raster *raster, int32 width, int32 height);
 
 Raster *rasterCreate(Raster *raster);

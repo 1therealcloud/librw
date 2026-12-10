@@ -1696,6 +1696,7 @@ reflexSleep(void)
 	if(!vkGlobals.lowLatency || latencyMode == REFLEX_OFF || latencySem == VK_NULL_HANDLE ||
 	   vkGlobals.swapchain == VK_NULL_HANDLE || vkGlobals.minimized)
 		return 0;
+	ZoneScopedN("vk reflex sleep");
 	VkLatencySleepInfoNV si = { VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV };
 	si.signalSemaphore = latencySem;
 	si.value = latencySemValue+1;
@@ -2043,6 +2044,13 @@ startVulkan(void)
 		phys.enable_features_if_present(f10);
 	}
 	vkCaps.dxtSupported = avail.textureCompressionBC;
+	// the pn triangles where we have it
+	vkGlobals.tessellation = 0;
+	if(avail.tessellationShader){
+		VkPhysicalDeviceFeatures tf = {};
+		tf.tessellationShader = VK_TRUE;
+		vkGlobals.tessellation = phys.enable_features_if_present(tf);
+	}
 	// vertex layouts out of the pipeline key where we have it
 	VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT };
 	vi.vertexInputDynamicState = VK_TRUE;

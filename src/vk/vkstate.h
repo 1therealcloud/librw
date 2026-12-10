@@ -62,6 +62,7 @@ void bindPipeline(int shader);	// builds key from rw render states + current tar
 
 // uniforms, the ones for render cbs are in rwvkpipe.h
 void setBoneMatrices(uint32 offset);	// from allocUniform, sizeof(UniformBones)
+void setTessParams(const float32 *params);	// u_tessParams, 4 floats
 uint8 *allocUniform(uint32 size, uint32 *offset);	// offset into the ring buffer of this frame
 void flushUniforms(void);	// object/scene/state uniforms into ring buffer, binds descriptor sets
 

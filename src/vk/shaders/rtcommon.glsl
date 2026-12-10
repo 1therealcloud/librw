@@ -7,7 +7,7 @@ layout(set = 0, binding = 1) uniform sampler2DMS u_depth;
 layout(set = 0, binding = 1) uniform sampler2D u_depth;
 #endif
 
-// keep in sync with RtShadowPush, and RtAccumPush for ACCUMULATE, rtaccum.frag's
+// keep in sync with RtShadowPush, and RtAccumPush for ACCUMULATE, rtaccum.comp's
 layout(push_constant) uniform Push
 {
 	mat4 u_invViewProj;	// gl's clip space to the world, relative to the camera
@@ -23,7 +23,7 @@ layout(push_constant) uniform Push
 	vec4 u_ao;	// the occlusion's strength, its rays' length, the range it fades out to, pixels per unit at a distance of 1
 	uvec2 u_lights;	// the RtLights' address
 	uint u_numLights;
-	uint u_stage;	// the lights' blend's, rtshadow.frag
+	uint u_stage;	// the lights' blend's, rtshadow.frag. rtscatter.frag's what it adds
 	vec4 u_clouds;	// the cloud layer's drift, its bottom, its thickness
 	vec4 u_cloudCover;	// x its coverage, 0 without it, y how dark its shadow
 	vec4 u_sky;	// how dark where the sky's hidden, 0 for none, how far its rays look for what hides it
@@ -66,16 +66,45 @@ Tangent(ivec2 px, vec3 pos, float depth, ivec2 axis)
 	return pos - Position(px - axis, b);
 }
 
-// facing the camera, zero where there's none
+// the normal of the tangents, facing the camera, zero where there's none
 vec3
-Normal(ivec2 px, vec3 pos, float depth)
+FacingNormal(vec3 pos, vec3 tx, vec3 ty)
 {
-	vec3 n = cross(Tangent(px, pos, depth, ivec2(1, 0)), Tangent(px, pos, depth, ivec2(0, 1)));
+	vec3 n = cross(tx, ty);
 	float len = length(n);
 	if(len == 0.0)
 		return vec3(0.0);
 	n /= len;
 	return dot(n, pos) > 0.0 ? -n : n;
+}
+
+// facing the camera, zero where there's none
+vec3
+Normal(ivec2 px, vec3 pos, float depth)
+{
+	return FacingNormal(pos, Tangent(px, pos, depth, ivec2(1, 0)), Tangent(px, pos, depth, ivec2(0, 1)));
+}
+
+// optimisation: the four neighbours fetched once, for the passes that read them more than once.
+// +x, -x, +y, -y, depth 2 outside the viewport
+void
+Neighbours(ivec2 px, out vec4 depths, out vec3 pos[4])
+{
+	const ivec2 axes[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+	for(int i = 0; i < 4; i++){
+		ivec2 p = px + axes[i];
+		depths[i] = Inside(p) ? Depth(p) : 2.0;
+		pos[i] = Position(p, depths[i]);
+	}
+}
+
+// Normal from the neighbours
+vec3
+NeighbourNormal(vec3 pos, float depth, vec4 depths, vec3 npos[4])
+{
+	vec3 tx = abs(depths[0] - depth) <= abs(depths[1] - depth) ? npos[0] - pos : pos - npos[1];
+	vec3 ty = abs(depths[2] - depth) <= abs(depths[3] - depth) ? npos[2] - pos : pos - npos[3];
+	return FacingNormal(pos, tx, ty);
 }
 
 // the half resolution passes' pixel of a 2x2 block: its nearest or, in a checkerboard, its farthest, so both

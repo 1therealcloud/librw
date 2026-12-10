@@ -38,6 +38,11 @@ enum ShaderId {
 	SHADER_SKIN_UV_NOAT,
 	SHADER_SKIN_UV_FULLLIGHT,
 	SHADER_SKIN_UV_FULLLIGHT_NOAT,
+	// skin as pn triangles, drawn by drawInstTess, valid with tessellationSupported only
+	SHADER_SKIN_TESS,
+	SHADER_SKIN_TESS_NOAT,
+	SHADER_SKIN_TESS_FULLLIGHT,
+	SHADER_SKIN_TESS_FULLLIGHT_NOAT,
 	NUM_SHADERS
 };
 
@@ -66,6 +71,9 @@ struct Shader
 	int32 id;	// >= NUM_SHADERS, for setCurrentShader and bindPipeline
 
 	static Shader *create(const uint32 *vsCode, uint32 vsSize, const uint32 *fsCode, uint32 fsSize);
+	// with tessellation control and evaluation stages, for drawInstTess. nil without tessellationSupported
+	static Shader *createTess(const uint32 *vsCode, uint32 vsSize, const uint32 *tcsCode, uint32 tcsSize,
+		const uint32 *tesCode, uint32 tesSize, const uint32 *fsCode, uint32 fsSize);
 	void use(void);
 	// ids aren't reused, pipelines made with it stay until the engine closes
 	void destroy(void);
@@ -155,6 +163,10 @@ void teardownVertexInput(InstanceDataHeader *header);
 void setCurrentShader(int shader);
 void drawInst_simple(InstanceDataHeader *header, InstanceData *inst);
 void drawInst(InstanceDataHeader *header, InstanceData *inst);
+// pn triangles (shaders/pntess.glsl): true if the atomic is tessellated, near setTessellation's camera,
+// its patches are made and its u_tessParams set. a shader of createTess then draws it with drawInstTess
+bool32 setupTessellation(Atomic *atomic, InstanceDataHeader *header);
+void drawInstTess(InstanceDataHeader *header, InstanceData *inst);
 
 int32 lightingCB(Atomic *atomic);
 int32 lightingCB(void);

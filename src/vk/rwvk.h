@@ -94,10 +94,14 @@ struct RtLight
 {
 	V3d pos;
 	float32 range;
-	V3d dir;	// spot lights
+	V3d dir;	// spot lights. point lights: where their haze is centred, from pos
 	float32 spotCos;
 	float32 color[3];	// what's lit is scaled by 1 plus this
 	float32 clear;	// how far short of it its shadow rays stop, what's nearer doesn't shadow it. 0 for the least
+	// how bright the air round it glows towards the camera, its light scattered, 0 for none: the inverse square
+	// of the distance from it, but within the core's radius, up to its range
+	float32 haze[3];
+	float32 hazeCore;
 };
 enum { RT_MAX_LIGHTS = 32 };
 // the frame's lights, at most RT_MAX_LIGHTS, before rtBuild
@@ -127,15 +131,25 @@ struct RtReflectParams
 void rtSetReflections(const RtReflectParams *params);
 // this frame's rtBuild made them, a shader can trace them
 bool32 rtReflectionsReady(void);
-// the current camera's ground that faces up mirrors what's round it, by how wet it is (0 to 1). traced from the
-// depth at half resolution, the near ground only, where something's over it it stays dry
-void rtRenderWet(float32 wetness);
+// what the current camera drew gets wet, by how wet it is (0 to 1): what faces up mirrors what's round it, the flat
+// ground most with puddles, the walls are only darker. traced from the depth at half resolution, the near surfaces
+// only, where something's over them they stay dry. after the opaque scene, what's drawn after stays dry.
+// ripples (0 to 1, 0 for none) is how strong the rain's rings on the flat ground are, time their time in seconds,
+// wrapped at a whole number of rtwetblend.frag's RIPPLE_PERIOD
+void rtRenderWet(float32 wetness, float32 ripples, float32 time);
 
 // screen space ambient occlusion, for when there are no ray traced shadows: darkens what the
 // current camera drew where its depth shows it occluded, after the opaque scene. how dark the
 // fully occluded is, how far round it looks, and how far from the camera it fades out to
 bool32 ssaoSupported(void);
 void ssaoRender(float32 strength, float32 radius, float32 range);
+
+// pn triangles with adjacent edge normals: what render cbs draw with setupTessellation (rwvkpipe.h), the skin's
+// included, gets round silhouettes near the camera. only with the device's tessellation shaders
+bool32 tessellationSupported(void);
+// what camera draws tessellated, nil for none: up to maxFactor segments an edge, about edgePixels long on
+// the screen, fading out to the flat triangles between fadeStart and fadeEnd from it
+void setTessellation(Camera *camera, float32 maxFactor, float32 edgePixels, float32 fadeStart, float32 fadeEnd);
 
 // a layer of clouds over the sky, marched through at half resolution and blended over what the
 // current camera drew
@@ -165,8 +179,9 @@ float32 cloudsTransmittance(V3d dir);
 // before the 2d. nil if it can't, it works without ray queries
 bool32 sceneCopySupported(void);
 Raster *sceneCopy(void);
-// the same distance alone (no colour), of the current camera as it is now, for soft particles: made by the
-// frame's first call, after the opaque scene, the later ones of the frame return it. nil if it can't
+// the same distance alone (no colour) in its only channel, red, of the current camera as it is now, for soft
+// particles: made by the frame's first call, after the opaque scene, the later ones of the frame return it. nil if
+// it can't
 Raster *sceneDistance(void);
 
 // the current camera's depth set aside and put back, so that what's drawn in between

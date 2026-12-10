@@ -53,10 +53,11 @@ namespace vk {
 #include "shaders/spv/clouds_high_msaa_frag.spv.inc"
 #include "shaders/spv/cloudsblend_frag.spv.inc"
 #include "shaders/spv/cloudshadow_frag.spv.inc"
-#include "shaders/spv/rtaccum_frag.spv.inc"
-#include "shaders/spv/rtaccum_msaa_frag.spv.inc"
+#include "shaders/spv/rtaccum_comp.spv.inc"
 #include "shaders/spv/rtscatter_frag.spv.inc"
 #include "shaders/spv/rtscatter_msaa_frag.spv.inc"
+#include "shaders/spv/rtlightscatter_frag.spv.inc"
+#include "shaders/spv/rtlightscatter_msaa_frag.spv.inc"
 #include "shaders/spv/rtwet_frag.spv.inc"
 #include "shaders/spv/rtwet_msaa_frag.spv.inc"
 #include "shaders/spv/rtwetblend_frag.spv.inc"
@@ -71,6 +72,7 @@ enum {
 	HOST_ALIGN = 256,
 	SKIN_GROUP_SIZE = 64,	// local_size_x of rtskin.comp
 	WIND_GROUP_SIZE = 64,	// local_size_x of rtwind.comp
+	ACCUM_GROUP_SIZE = 8,	// local_size_x and y of rtaccum.comp
 	// a wind atomic's blas outlives its last add by this many frames
 	WIND_KEEP_FRAMES = 300,
 	// sets of the shadow passes of a frame, a few per camera
@@ -97,10 +99,18 @@ enum {
 	SHADOW_BINDING_SAMPLER = 4,
 	SHADOW_BINDING_LIGHT = 5,
 	SHADOW_BINDING_NOISE = 6,
-	SHADOW_BINDING_HIST_TRACE = 7,	// rtaccum.frag's last frame
+	SHADOW_BINDING_HIST_TRACE = 7,	// rtaccum.comp's last frame
 	SHADOW_BINDING_HIST_LIGHT = 8,
 	SHADOW_BINDING_CLOUD_SHADOW = 9,	// cloudshadow.frag's
-	NUM_SHADOW_BINDINGS = 10,
+	SHADOW_BINDING_HAZE = 10,	// rtlightscatter.frag's
+	NUM_SHADOW_BINDINGS = 11,
+	// what rtscatter.frag adds, its RtShadowPush stage
+	SCATTER_SUN = 1,
+	SCATTER_LIGHTS = 2,
+	// rtaccum.comp's set: the SHADOW_BINDING_ it reads and the history it writes
+	ACCUM_BINDING_OUT_TRACE = 11,
+	ACCUM_BINDING_OUT_LIGHT = 12,
+	NUM_ACCUM_BINDINGS = 6,
 
 	// the reflections' set of the render state's pipeline layout and the wet pass's, keep in sync with rtreflect.glsl
 	REFLECT_BINDING_TLAS = 0,
@@ -145,7 +155,7 @@ enum ShadowPipeKind
 	PIPE_SHADOW,
 	PIPE_LIGHTS,	// with the ray traced lights' image
 	PIPE_CLOUDS,
-	PIPE_SCATTER,	// the sun's light the air scatters, added
+	PIPE_SCATTER,	// the light the air scatters, the sun's and the lights', added
 	PIPE_WET	// the wet ground's reflection, over what's there
 };
 
@@ -153,8 +163,11 @@ enum ShadowPipeKind
 static const VkFormat TRACE_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 // the lights' colour that reaches them
 static const VkFormat LIGHT_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
-// the scene copy's, its colour and its distance. createFloatCameraTexture's
+// the light the air round the lights scatters, before it saturates
+static const VkFormat HAZE_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
+// the scene copy's, its colour and its distance, and the distance alone's. createFloatCameraTexture's
 static const VkFormat SCENE_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
+static const VkFormat DIST_FORMAT = VK_FORMAT_R16_SFLOAT;
 
 static const uint32 ID_RTSKIN = MAKEPLUGINID(VEND_DRIVER, PLATFORM_VULKAN);
 
@@ -290,7 +303,7 @@ struct RtShadowPush
 	float32 ao[4];	// strength, radius, range, pixels per unit at a distance of 1
 	uint32 lights[2];	// the RtLights' address
 	uint32 numLights;
-	uint32 stage;	// the lights' blend's
+	uint32 stage;	// the lights' blend's, rtscatter.frag's SCATTER_ bits
 	float32 clouds[4];	// the cloud layer's drift, its bottom, its thickness
 	float32 cloudCover[4];	// its coverage, 0 without it, how dark its shadow
 	float32 sky[4];	// how dark where the sky's hidden, how far its rays look
@@ -299,7 +312,7 @@ struct RtShadowPush
 	float32 scatter[4];	// the sun's colour the air scatters, how dense the air is
 };
 
-// rtaccum.frag's, the same as RtShadowPush up to rect. keep in sync with rtcommon.glsl
+// rtaccum.comp's, the same as RtShadowPush up to rect. keep in sync with rtcommon.glsl
 struct RtAccumPush
 {
 	float32 invViewProj[16];
@@ -383,7 +396,7 @@ struct RtFrame
 	VkDeviceAddress lightAddress;
 	VkDeviceSize lightPos;
 	int32 numLights;
-	float32 lightBound;	// the most any colour of the lights can add up to
+	bool32 haze;	// any of them makes the air glow
 	// rtRenderShadows's copies of them, with only the bounds near its camera
 	VkDeviceSize viewBoundsPos;
 	int32 numViewBounds;
@@ -423,12 +436,15 @@ static VkShaderModule cloudBlendFrag;
 static VkPipeline cloudPipes[2][2];
 static VkShaderModule cloudShadowFrag;
 static VkPipeline cloudShadowPipe;
-static VkShaderModule accumFrags[2];	// single sampled and multisampled depth
+static VkDescriptorSetLayout accumSetLayout;
+static VkPipelineLayout accumLayout;
+static VkPipeline accumPipeline;
 static VkShaderModule scatterFrags[2];
-static VkPipeline accumPipes[2];
+static VkShaderModule lightScatterFrags[2];	// single sampled and multisampled depth
+static VkPipeline hazePipes[2];
 // the scene copy's distance, single sampled and multisampled depth
 static VkShaderModule sceneDistFrags[2];
-static VkPipeline sceneDistPipes[2];
+static VkPipeline sceneDistPipes[2][2];	// into the copy's alpha and alone
 // the scene copy, made on its first frame and resized with the camera
 static Raster *sceneRaster;
 // the scene's distance alone, sceneDistance's, and the frame and camera it's of
@@ -464,7 +480,10 @@ static VkImageLayout traceLayout;
 // the ray traced pass's second target
 static RtImage lightImage;
 static VkImageLayout lightLayout;
-// rtaccum.frag's, the ray traced pass gathered over the frames: this frame's and the last's, they take turns
+// rtlightscatter.frag's, the lights' haze at half resolution that rtscatter.frag upsamples
+static RtImage hazeImage;
+static VkImageLayout hazeLayout;
+// rtaccum.comp's, the ray traced pass gathered over the frames: this frame's and the last's, they take turns
 static RtImage histTrace[2];
 static RtImage histLight[2];
 static VkImageLayout histTraceLayout[2];
@@ -550,6 +569,12 @@ static VkDeviceSize lightBlockSize(void);
 // of a build
 static InstanceDataHeader **newHeaders;
 static int32 maxNewHeaders;
+// optimisation: a build's instances and geometry table are put together in cached memory and copied to the host
+// buffer at once, that one is write combined and the table's sharing reads its rows back
+static VkAccelerationStructureInstanceKHR *buildInstances;
+static int32 maxBuildInstances;
+static RtHitGeometry *buildTable;
+static uint32 maxBuildTable;
 
 static VkDeviceSize
 alignSize(VkDeviceSize size, VkDeviceSize align)
@@ -1160,8 +1185,10 @@ destroyTraceImageCB(void *arg)
 	rwFree(arg);
 }
 
+// usage: what it's used for besides a colour attachment that's sampled
 static bool32
-reserveImage(RtImage *t, VkImageLayout *layout, VkFormat format, uint32 width, uint32 height)
+reserveImageUsage(RtImage *t, VkImageLayout *layout, VkFormat format, uint32 width, uint32 height,
+	VkImageUsageFlags usage)
 {
 	if(t->image && t->extent.width >= width && t->extent.height >= height)
 		return 1;
@@ -1188,7 +1215,7 @@ reserveImage(RtImage *t, VkImageLayout *layout, VkFormat format, uint32 width, u
 	ici.arrayLayers = 1;
 	ici.samples = VK_SAMPLE_COUNT_1_BIT;
 	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-	ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | usage;
 	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	VmaAllocationCreateInfo aci = {};
@@ -1212,6 +1239,12 @@ reserveImage(RtImage *t, VkImageLayout *layout, VkFormat format, uint32 width, u
 	t->extent.width = width;
 	t->extent.height = height;
 	return 1;
+}
+
+static bool32
+reserveImage(RtImage *t, VkImageLayout *layout, VkFormat format, uint32 width, uint32 height)
+{
+	return reserveImageUsage(t, layout, format, width, height, 0);
 }
 
 /*
@@ -1249,6 +1282,7 @@ textureSlot(Material *m)
 		return natras->rtSlot - 1;
 	if(natras->view == VK_NULL_HANDLE || natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
 		return NO_TEXTURE;
+	ZoneScopedN("rt texture slot");
 	uint32 slot;
 	if(numFreeSlots)
 		slot = freeSlots[--numFreeSlots];
@@ -1462,6 +1496,7 @@ closeRt(void)
 	}
 	destroyTraceImage(&traceImage);
 	destroyTraceImage(&lightImage);
+	destroyTraceImage(&hazeImage);
 	for(int32 i = 0; i < 2; i++){
 		destroyTraceImage(&histTrace[i]);
 		destroyTraceImage(&histLight[i]);
@@ -1484,12 +1519,14 @@ closeRt(void)
 				vkDestroyPipeline(dev, cloudPipes[i][j], nil);
 			cloudPipes[i][j] = VK_NULL_HANDLE;
 		}
-		if(accumPipes[i])
-			vkDestroyPipeline(dev, accumPipes[i], nil);
-		if(sceneDistPipes[i])
-			vkDestroyPipeline(dev, sceneDistPipes[i], nil);
-		accumPipes[i] = VK_NULL_HANDLE;
-		sceneDistPipes[i] = VK_NULL_HANDLE;
+		if(hazePipes[i])
+			vkDestroyPipeline(dev, hazePipes[i], nil);
+		for(int32 j = 0; j < 2; j++){
+			if(sceneDistPipes[i][j])
+				vkDestroyPipeline(dev, sceneDistPipes[i][j], nil);
+			sceneDistPipes[i][j] = VK_NULL_HANDLE;
+		}
+		hazePipes[i] = VK_NULL_HANDLE;
 		tracePipes[i] = VK_NULL_HANDLE;
 		ssaoPipes[i] = VK_NULL_HANDLE;
 	}
@@ -1530,16 +1567,30 @@ closeRt(void)
 	for(int32 i = 0; i < numShadowPipes; i++)
 		vkDestroyPipeline(dev, shadowPipes[i].pipeline, nil);
 	numShadowPipes = 0;
-	VkShaderModule *mods[25] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa,
+	VkShaderModule *mods[23] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa,
 		&shadowFragLights, &shadowFragLightsMsaa, &ssaoFrag, &ssaoFragMsaa, &cloudFrags[0][0], &cloudFrags[0][1],
-		&cloudFrags[1][0], &cloudFrags[1][1], &cloudBlendFrag, &cloudShadowFrag, &accumFrags[0], &accumFrags[1],
+		&cloudFrags[1][0], &cloudFrags[1][1], &cloudBlendFrag, &cloudShadowFrag,
 		&scatterFrags[0], &scatterFrags[1], &sceneDistFrags[0], &sceneDistFrags[1], &wetFrags[0], &wetFrags[1],
 		&wetBlendFrags[0], &wetBlendFrags[1] };
-	for(int32 i = 0; i < 25; i++){
+	for(int32 i = 0; i < 23; i++){
 		if(*mods[i])
 			vkDestroyShaderModule(dev, *mods[i], nil);
 		*mods[i] = VK_NULL_HANDLE;
 	}
+	for(int32 i = 0; i < 2; i++){
+		if(lightScatterFrags[i])
+			vkDestroyShaderModule(dev, lightScatterFrags[i], nil);
+		lightScatterFrags[i] = VK_NULL_HANDLE;
+	}
+	if(accumPipeline)
+		vkDestroyPipeline(dev, accumPipeline, nil);
+	if(accumLayout)
+		vkDestroyPipelineLayout(dev, accumLayout, nil);
+	if(accumSetLayout)
+		vkDestroyDescriptorSetLayout(dev, accumSetLayout, nil);
+	accumPipeline = VK_NULL_HANDLE;
+	accumLayout = VK_NULL_HANDLE;
+	accumSetLayout = VK_NULL_HANDLE;
 	if(shadowLayout)
 		vkDestroyPipelineLayout(dev, shadowLayout, nil);
 	if(shadowSetLayout)
@@ -1577,6 +1628,12 @@ closeRt(void)
 	rwFree(skinBounds);
 	rwFree(newHeaders);
 	rwFree(meshInfos);
+	rwFree(buildInstances);
+	rwFree(buildTable);
+	buildInstances = nil;
+	buildTable = nil;
+	maxBuildInstances = 0;
+	maxBuildTable = 0;
 	meshInfos = nil;
 	numMeshInfos = maxMeshInfos = 0;
 	instances = nil;
@@ -1592,10 +1649,13 @@ closeRt(void)
 }
 
 static bool32
-createComputePipeline(const uint32 *code, size_t size, uint32 pushSize, VkPipelineLayout *layout, VkPipeline *pipeline)
+createComputePipeline(const uint32 *code, size_t size, uint32 pushSize, VkDescriptorSetLayout set,
+	VkPipelineLayout *layout, VkPipeline *pipeline)
 {
 	VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize };
 	VkPipelineLayoutCreateInfo linfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	linfo.setLayoutCount = set ? 1 : 0;
+	linfo.pSetLayouts = &set;
 	linfo.pushConstantRangeCount = 1;
 	linfo.pPushConstantRanges = &push;
 	if(vkCreatePipelineLayout(vkGlobals.device, &linfo, nil, layout) != VK_SUCCESS){
@@ -1676,7 +1736,8 @@ createShadowLayout(void)
 		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_NOISE
 		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_HIST_TRACE
 		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_HIST_LIGHT
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER	// SHADOW_BINDING_CLOUD_SHADOW
+		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_CLOUD_SHADOW
+		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER	// SHADOW_BINDING_HAZE
 	};
 	VkDescriptorSetLayoutBinding binds[NUM_SHADOW_BINDINGS] = {};
 	uint32 numBinds = 0;
@@ -1712,6 +1773,30 @@ createShadowLayout(void)
 		shadowLayout = VK_NULL_HANDLE;
 		return 0;
 	}
+	// rtaccum.comp's, what it reads and writes
+	if(rays){
+		static const uint32 accumBindings[NUM_ACCUM_BINDINGS] = {
+			SHADOW_BINDING_TRACE, SHADOW_BINDING_LIGHT, SHADOW_BINDING_HIST_TRACE, SHADOW_BINDING_HIST_LIGHT,
+			ACCUM_BINDING_OUT_TRACE, ACCUM_BINDING_OUT_LIGHT
+		};
+		VkDescriptorSetLayoutBinding abinds[NUM_ACCUM_BINDINGS] = {};
+		for(int32 i = 0; i < NUM_ACCUM_BINDINGS; i++){
+			abinds[i].binding = accumBindings[i];
+			abinds[i].descriptorType = i < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			abinds[i].descriptorCount = 1;
+			abinds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		}
+		VkDescriptorSetLayoutCreateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+		ainfo.bindingCount = NUM_ACCUM_BINDINGS;
+		ainfo.pBindings = abinds;
+		if(vkCreateDescriptorSetLayout(vkGlobals.device, &ainfo, nil, &accumSetLayout) != VK_SUCCESS){
+			accumSetLayout = VK_NULL_HANDLE;
+			return 0;
+		}
+		if(!createComputePipeline(rtaccum_comp_spv, sizeof(rtaccum_comp_spv), sizeof(RtAccumPush), accumSetLayout,
+		                          &accumLayout, &accumPipeline))
+			return 0;
+	}
 	// the wet ground's, with the reflections' set
 	if(rays){
 		VkDescriptorSetLayout wetSets[3] = { shadowSetLayout, textureSetLayout, reflectSetLayout };
@@ -1728,10 +1813,10 @@ createShadowLayout(void)
 	    !createModule(rttrace_msaa_frag_spv, sizeof(rttrace_msaa_frag_spv), &traceFragMsaa) ||
 	    !createModule(rtshadow_lights_frag_spv, sizeof(rtshadow_lights_frag_spv), &shadowFragLights) ||
 	    !createModule(rtshadow_lights_msaa_frag_spv, sizeof(rtshadow_lights_msaa_frag_spv), &shadowFragLightsMsaa) ||
-	    !createModule(rtaccum_frag_spv, sizeof(rtaccum_frag_spv), &accumFrags[0]) ||
-	    !createModule(rtaccum_msaa_frag_spv, sizeof(rtaccum_msaa_frag_spv), &accumFrags[1]) ||
 	    !createModule(rtscatter_frag_spv, sizeof(rtscatter_frag_spv), &scatterFrags[0]) ||
 	    !createModule(rtscatter_msaa_frag_spv, sizeof(rtscatter_msaa_frag_spv), &scatterFrags[1]) ||
+	    !createModule(rtlightscatter_frag_spv, sizeof(rtlightscatter_frag_spv), &lightScatterFrags[0]) ||
+	    !createModule(rtlightscatter_msaa_frag_spv, sizeof(rtlightscatter_msaa_frag_spv), &lightScatterFrags[1]) ||
 	    !createModule(cloudshadow_frag_spv, sizeof(cloudshadow_frag_spv), &cloudShadowFrag) ||
 	    !createModule(rtwet_frag_spv, sizeof(rtwet_frag_spv), &wetFrags[0]) ||
 	    !createModule(rtwet_msaa_frag_spv, sizeof(rtwet_msaa_frag_spv), &wetFrags[1]) ||
@@ -1849,13 +1934,12 @@ getTracePipeline(bool32 msaa)
 }
 
 static VkPipeline
-getAccumPipeline(bool32 msaa)
+getHazePipeline(bool32 msaa)
 {
-	if(accumPipes[msaa] == VK_NULL_HANDLE){
-		static const VkFormat formats[2] = { TRACE_FORMAT, LIGHT_FORMAT };
-		accumPipes[msaa] = createPassPipeline(accumFrags[msaa], formats, 2, VK_FORMAT_UNDEFINED, 1, BLEND_NONE, shadowLayout);
-	}
-	return accumPipes[msaa];
+	if(hazePipes[msaa] == VK_NULL_HANDLE)
+		hazePipes[msaa] = createPassPipeline(lightScatterFrags[msaa], &HAZE_FORMAT, 1, VK_FORMAT_UNDEFINED, 1, BLEND_NONE,
+			shadowLayout);
+	return hazePipes[msaa];
 }
 
 static VkPipeline
@@ -1867,13 +1951,14 @@ getSsaoPipeline(bool32 msaa)
 	return ssaoPipes[msaa];
 }
 
+// alone: the distance alone's single channel, else the copy's alpha
 static VkPipeline
-getSceneDistPipeline(bool32 msaa)
+getSceneDistPipeline(bool32 msaa, bool32 alone)
 {
-	if(sceneDistPipes[msaa] == VK_NULL_HANDLE)
-		sceneDistPipes[msaa] = createPassPipeline(sceneDistFrags[msaa], &SCENE_FORMAT, 1, VK_FORMAT_UNDEFINED, 1, BLEND_ALPHA,
-			shadowLayout);
-	return sceneDistPipes[msaa];
+	if(sceneDistPipes[msaa][alone] == VK_NULL_HANDLE)
+		sceneDistPipes[msaa][alone] = createPassPipeline(sceneDistFrags[msaa], alone ? &DIST_FORMAT : &SCENE_FORMAT, 1,
+			VK_FORMAT_UNDEFINED, 1, alone ? BLEND_NONE : BLEND_ALPHA, shadowLayout);
+	return sceneDistPipes[msaa][alone];
 }
 
 static VkPipeline
@@ -1948,15 +2033,17 @@ startPasses(void)
 	bool32 rays = vkGlobals.rayQuery;
 	for(int32 i = 0; i < vkGlobals.numFrames; i++){
 		RtFrame *f = &rtFrames[i];
-		VkDescriptorPoolSize sizes[4] = {
-			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 7*MAX_SHADOW_SETS },
+		// rtaccum.comp's sets come out of it too
+		VkDescriptorPoolSize sizes[5] = {
+			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8*MAX_SHADOW_SETS },
 			{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, MAX_SHADOW_SETS },
 			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2*MAX_SHADOW_SETS },
-			{ VK_DESCRIPTOR_TYPE_SAMPLER, MAX_SHADOW_SETS }
+			{ VK_DESCRIPTOR_TYPE_SAMPLER, MAX_SHADOW_SETS },
+			{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2*MAX_SHADOW_SETS }
 		};
 		VkDescriptorPoolCreateInfo pinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 		pinfo.maxSets = MAX_SHADOW_SETS;
-		pinfo.poolSizeCount = rays ? 4 : 1;
+		pinfo.poolSizeCount = rays ? 5 : 1;
 		pinfo.pPoolSizes = sizes;
 		if(vkCreateDescriptorPool(vkGlobals.device, &pinfo, nil, &f->shadowPool) != VK_SUCCESS){
 			f->shadowPool = VK_NULL_HANDLE;
@@ -1977,8 +2064,10 @@ startRt(void)
 	if(scratchAlign < 1)
 		scratchAlign = 1;
 
-	if(!createComputePipeline(rtskin_comp_spv, sizeof(rtskin_comp_spv), sizeof(RtSkinPush), &skinLayout, &skinPipeline) ||
-	   !createComputePipeline(rtwind_comp_spv, sizeof(rtwind_comp_spv), sizeof(RtWindPush), &windLayout, &windPipeline))
+	if(!createComputePipeline(rtskin_comp_spv, sizeof(rtskin_comp_spv), sizeof(RtSkinPush), VK_NULL_HANDLE,
+	                          &skinLayout, &skinPipeline) ||
+	   !createComputePipeline(rtwind_comp_spv, sizeof(rtwind_comp_spv), sizeof(RtWindPush), VK_NULL_HANDLE,
+	                          &windLayout, &windPipeline))
 		return 0;
 
 	for(int32 i = 0; i < vkGlobals.numFrames; i++){
@@ -2335,6 +2424,7 @@ skinBound(RtInstance *inst, float32 *out)
 static void
 findSkinBounds(void)
 {
+	ZoneScopedN("rt skin bounds");
 	numSkinBounds = 0;
 	for(int32 i = 0; i < numInstances; i++){
 		if(instances[i].skin == nil)
@@ -2364,6 +2454,7 @@ static void
 addRigidBuilds(RtFrame *f, RtBuild *b, int32 numNew, VkAccelerationStructureGeometryKHR *geoms,
 	VkAccelerationStructureBuildRangeInfoKHR *ranges, uint32 *counts, VkDeviceSize *scratch)
 {
+	ZoneScopedN("rt rigid builds");
 	int32 g = 0;
 	for(int32 i = 0; i < numNew; i++){
 		InstanceDataHeader *header = newHeaders[i];
@@ -2431,6 +2522,7 @@ static void
 addSkinBuilds(RtBuild *b, VkAccelerationStructureGeometryKHR *geoms,
 	VkAccelerationStructureBuildRangeInfoKHR *ranges, VkDeviceSize *scratch)
 {
+	ZoneScopedN("rt skin builds");
 	for(int32 i = 0; i < numSkins; i++){
 		RtSkin *skin = skins[i];
 		VkAccelerationStructureGeometryKHR *g = geoms;
@@ -2465,6 +2557,7 @@ compactBlases(VkCommandBuffer cmd, RtFrame *f)
 {
 	if(f->numQueries == 0)
 		return;
+	ZoneScopedN("rt compact");
 	uint64 *sizes = rwNewT(uint64, f->numQueries, MEMDUR_FUNCTION | ID_DRIVER);
 	VkResult res = vkGetQueryPoolResults(vkGlobals.device, f->queries, 0, f->numQueries,
 		f->numQueries*sizeof(uint64), sizes, sizeof(uint64), VK_QUERY_RESULT_64_BIT);
@@ -2560,6 +2653,7 @@ writeHitGeometries(RtHitGeometry *out, RtInstance *inst, InstanceDataHeader *hea
 static void
 writeReflectSet(RtFrame *f, VkDeviceSize paramsPos)
 {
+	ZoneScopedN("rt reflect set");
 	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	ainfo.descriptorPool = f->reflectPool;
 	ainfo.descriptorSetCount = 1;
@@ -2617,10 +2711,11 @@ rtBuild(void)
 {
 	if(!vkGlobals.rayQuery)
 		return;
-	ZoneScopedN("rtBuild");
+	// the acquire's wait isn't the build's
 	beginFrame();
 	if(!vkGlobals.frameStarted)
 		return;
+	ZoneScopedN("rtBuild");
 	RtFrame *f = &rtFrames[vkGlobals.frame];
 	bool32 first = f->serial != frameSerial;
 	if(first)
@@ -2631,60 +2726,63 @@ rtBuild(void)
 	int32 numNew = 0;
 	int32 numGeoms = 0;
 	VkDeviceSize numIndices = 0;
-	for(int32 i = 0; i < numInstances; i++){
-		InstanceDataHeader *header = instances[i].header;
-		if(header == nil)
-			continue;
-		// the reflections read every blas's triangles, one built without them is built again
-		RtBlas *old = getVkHeader(header)->blas;
-		if(old && reflectOn && old->state == BLAS_BUILT && old->geometries == nil){
-			destroyBlas(old);
-			getVkHeader(header)->blas = nil;
-		}
-		if(getVkHeader(header)->blas)
-			continue;
-		RtBlas *blas = rwNewT(RtBlas, 1, MEMDUR_EVENT | ID_DRIVER);
-		memset(blas, 0, sizeof(*blas));
-		blas->state = BLAS_BUILT;
-		blas->queryFrame = -1;
-		getVkHeader(header)->blas = blas;
-		int32 ng = 0;
-		uint32 ni = 0;
-		bool32 alpha = 0;
-		InstanceData *inst = header->inst;
-		// each mesh starts 4 aligned, the shadow pass reads words
-		for(uint32 j = 0; j < header->numMeshes; j++, inst++){
-			int32 type = casterType(header, inst->material);
-			if(type != CAST_NONE){
-				ni += alignSize(maxMeshIndices(header, inst), 2);
-				ng++;
+	{
+		ZoneScopedN("rt blas setup");
+		for(int32 i = 0; i < numInstances; i++){
+			InstanceDataHeader *header = instances[i].header;
+			if(header == nil)
+				continue;
+			// the reflections read every blas's triangles, one built without them is built again
+			RtBlas *old = getVkHeader(header)->blas;
+			if(old && reflectOn && old->state == BLAS_BUILT && old->geometries == nil){
+				destroyBlas(old);
+				getVkHeader(header)->blas = nil;
 			}
-			if(type == CAST_ALPHA)
-				alpha = 1;
-		}
-		if(ng == 0 || ni == 0){
-			blas->state = BLAS_EMPTY;
-			continue;
-		}
-		// the shadow pass reads alpha tested triangles and the reflections all of them, they get their own indices
-		blas->alpha = alpha;
-		if(alpha || reflectOn){
-			if(!createRtBuffer(&blas->indices, ni*2,
-			                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, BUFFER_MAPPED, 4)){
+			if(getVkHeader(header)->blas)
+				continue;
+			RtBlas *blas = rwNewT(RtBlas, 1, MEMDUR_EVENT | ID_DRIVER);
+			memset(blas, 0, sizeof(*blas));
+			blas->state = BLAS_BUILT;
+			blas->queryFrame = -1;
+			getVkHeader(header)->blas = blas;
+			int32 ng = 0;
+			uint32 ni = 0;
+			bool32 alpha = 0;
+			InstanceData *inst = header->inst;
+			// each mesh starts 4 aligned, the shadow pass reads words
+			for(uint32 j = 0; j < header->numMeshes; j++, inst++){
+				int32 type = casterType(header, inst->material);
+				if(type != CAST_NONE){
+					ni += alignSize(maxMeshIndices(header, inst), 2);
+					ng++;
+				}
+				if(type == CAST_ALPHA)
+					alpha = 1;
+			}
+			if(ng == 0 || ni == 0){
 				blas->state = BLAS_EMPTY;
 				continue;
 			}
-			blas->geometries = rwNewT(RtGeometry, ng, MEMDUR_EVENT | ID_DRIVER);
-			blas->numGeometries = ng;
-			ni = 0;
+			// the shadow pass reads alpha tested triangles and the reflections all of them, they get their own indices
+			blas->alpha = alpha;
+			if(alpha || reflectOn){
+				if(!createRtBuffer(&blas->indices, ni*2,
+				                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, BUFFER_MAPPED, 4)){
+					blas->state = BLAS_EMPTY;
+					continue;
+				}
+				blas->geometries = rwNewT(RtGeometry, ng, MEMDUR_EVENT | ID_DRIVER);
+				blas->numGeometries = ng;
+				ni = 0;
+			}
+			if(numNew >= maxNewHeaders){
+				maxNewHeaders = maxNewHeaders ? maxNewHeaders*2 : 256;
+				newHeaders = rwResizeT(InstanceDataHeader*, newHeaders, maxNewHeaders, MEMDUR_EVENT | ID_DRIVER);
+			}
+			newHeaders[numNew++] = header;
+			numGeoms += ng;
+			numIndices += ni;
 		}
-		if(numNew >= maxNewHeaders){
-			maxNewHeaders = maxNewHeaders ? maxNewHeaders*2 : 256;
-			newHeaders = rwResizeT(InstanceDataHeader*, newHeaders, maxNewHeaders, MEMDUR_EVENT | ID_DRIVER);
-		}
-		newHeaders[numNew++] = header;
-		numGeoms += ng;
-		numIndices += ni;
 	}
 	int32 numSkinGeoms = 0;
 	for(int32 i = 0; i < numSkins; i++)
@@ -2742,14 +2840,13 @@ rtBuild(void)
 	f->lightPos = lightPos;
 	f->numLights = numLights;
 	writeLightBlock(f, lightPos, nil);
-	f->lightBound = 0.0f;
-	for(int32 i = 0; i < numLights; i++){
-		float32 c = lights[i].color[0];
-		if(lights[i].color[1] > c) c = lights[i].color[1];
-		if(lights[i].color[2] > c) c = lights[i].color[2];
-		if(c > 0.0f)
-			f->lightBound += c;
-	}
+	int32 numHazy = 0;
+	for(int32 i = 0; i < numLights; i++)
+		if(lights[i].haze[0] > 0.0f || lights[i].haze[1] > 0.0f || lights[i].haze[2] > 0.0f)
+			numHazy++;
+	f->haze = numHazy > 0;
+	TracyPlot("rt lights", (int64)numLights);
+	TracyPlot("rt hazy lights", (int64)numHazy);
 
 	VkCommandBuffer cmd = vkGlobals.cmd;
 	bool wasRendering = inRendering();
@@ -2770,8 +2867,6 @@ rtBuild(void)
 		TracyVkZone(tracyCtx, cmd, "rt compact");
 		compactBlases(cmd, f);
 		reserveQueries(f, numNew);
-		if(f->queries)
-			vkCmdResetQueryPool(cmd, f->queries, 0, f->maxQueries);
 		f->serial = frameSerial;
 	}
 
@@ -2910,6 +3005,8 @@ rtBuild(void)
 				blas->query = f->numQueries + i;
 				f->queried[blas->query] = blas;
 			}
+			// optimisation: only the queries written, not the pool every frame
+			vkCmdResetQueryPool(cmd, f->queries, f->numQueries, nq);
 			vkCmdWriteAccelerationStructuresPropertiesKHR(cmd, nq, ases,
 				VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, f->queries, f->numQueries);
 			f->numQueries += nq;
@@ -2924,66 +3021,80 @@ rtBuild(void)
 
 	// the instances of everything that has a blas.
 	// alpha tested ones have their geometries in the table from the custom index on, with reflections all of them
-	VkAccelerationStructureInstanceKHR *out = (VkAccelerationStructureInstanceKHR*)(f->host.data + instPos);
-	RtHitGeometry *table = (RtHitGeometry*)(f->host.data + alphaPos);
-	memset(&table[0], 0xFF, sizeof(table[0]));
 	uint32 numTable = 1;
 	uint32 n = 0;
-	tableSerial++;
-	for(int32 i = 0; ok && i < numInstances; i++){
-		RtInstance *inst = &instances[i];
-		VkDeviceAddress address;
-		InstanceDataHeader *header;
-		RtBlas *blas = nil;
-		RtGeometry *geometries;
-		int32 numGeometries;
-		VkDeviceAddress indices;
-		bool32 alpha;
-		if(inst->skin){
-			RtSkin *skin = inst->skin;
-			address = skin->as.address;
-			header = skin->header;
-			geometries = skin->geometries;
-			numGeometries = skin->numGeometries;
-			indices = skin->indices.address;
-			alpha = skin->alpha;
-		}else{
-			blas = getVkHeader(inst->header)->blas;
-			address = blas->state == BLAS_BUILT ? blas->as.address : 0;
-			header = inst->header;
-			geometries = blas->geometries;
-			numGeometries = geometries ? blas->numGeometries : 0;
-			indices = blas->indices.address;
-			alpha = blas->alpha;
+	{
+		ZoneScopedN("rt instances");
+		if(numInstances > maxBuildInstances){
+			maxBuildInstances = maxInstances;
+			buildInstances = rwResizeT(VkAccelerationStructureInstanceKHR, buildInstances, maxBuildInstances,
+				MEMDUR_EVENT | ID_DRIVER);
 		}
-		if(address == 0)
-			continue;
-		if(!alpha && !reflectOn)
-			numGeometries = 0;
-		uint32 index = 0;
-		if(numGeometries){
-			index = numTable;
-			writeHitGeometries(&table[numTable], inst, header, geometries, numGeometries, indices);
-			numTable += numGeometries;
-			// optimisation: instances of a blas whose materials are the same share its rows
-			if(blas && blas->tableSerial == tableSerial &&
-			   memcmp(&table[blas->tableIndex], &table[index], numGeometries*sizeof(RtHitGeometry)) == 0){
-				numTable = index;
-				index = blas->tableIndex;
-			}else if(blas){
-				blas->tableSerial = tableSerial;
-				blas->tableIndex = index;
+		if(numAlpha > maxBuildTable){
+			maxBuildTable = maxBuildTable*2 > numAlpha ? maxBuildTable*2 : numAlpha;
+			buildTable = rwResizeT(RtHitGeometry, buildTable, maxBuildTable, MEMDUR_EVENT | ID_DRIVER);
+		}
+		VkAccelerationStructureInstanceKHR *out = buildInstances;
+		RtHitGeometry *table = buildTable;
+		memset(&table[0], 0xFF, sizeof(table[0]));
+		tableSerial++;
+		for(int32 i = 0; ok && i < numInstances; i++){
+			RtInstance *inst = &instances[i];
+			VkDeviceAddress address;
+			InstanceDataHeader *header;
+			RtBlas *blas = nil;
+			RtGeometry *geometries;
+			int32 numGeometries;
+			VkDeviceAddress indices;
+			bool32 alpha;
+			if(inst->skin){
+				RtSkin *skin = inst->skin;
+				address = skin->as.address;
+				header = skin->header;
+				geometries = skin->geometries;
+				numGeometries = skin->numGeometries;
+				indices = skin->indices.address;
+				alpha = skin->alpha;
+			}else{
+				blas = getVkHeader(inst->header)->blas;
+				address = blas->state == BLAS_BUILT ? blas->as.address : 0;
+				header = inst->header;
+				geometries = blas->geometries;
+				numGeometries = geometries ? blas->numGeometries : 0;
+				indices = blas->indices.address;
+				alpha = blas->alpha;
 			}
+			if(address == 0)
+				continue;
+			if(!alpha && !reflectOn)
+				numGeometries = 0;
+			uint32 index = 0;
+			if(numGeometries){
+				index = numTable;
+				writeHitGeometries(&table[numTable], inst, header, geometries, numGeometries, indices);
+				numTable += numGeometries;
+				// optimisation: instances of a blas whose materials are the same share its rows
+				if(blas && blas->tableSerial == tableSerial &&
+				   memcmp(&table[blas->tableIndex], &table[index], numGeometries*sizeof(RtHitGeometry)) == 0){
+					numTable = index;
+					index = blas->tableIndex;
+				}else if(blas){
+					blas->tableSerial = tableSerial;
+					blas->tableIndex = index;
+				}
+			}
+			out[n].transform = inst->transform;
+			out[n].instanceCustomIndex = index;
+			// keep in sync with rttrace.frag's MASK_
+			out[n].mask = inst->skin ? 0x02 : 0x01;
+			out[n].instanceShaderBindingTableRecordOffset = 0;
+			out[n].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
+				(alpha ? 0 : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
+			out[n].accelerationStructureReference = address;
+			n++;
 		}
-		out[n].transform = inst->transform;
-		out[n].instanceCustomIndex = index;
-		// keep in sync with rttrace.frag's MASK_
-		out[n].mask = inst->skin ? 0x02 : 0x01;
-		out[n].instanceShaderBindingTableRecordOffset = 0;
-		out[n].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
-			(alpha ? 0 : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
-		out[n].accelerationStructureReference = address;
-		n++;
+		memcpy(f->host.data + instPos, out, n*sizeof(VkAccelerationStructureInstanceKHR));
+		memcpy(f->host.data + alphaPos, table, numTable*sizeof(RtHitGeometry));
 	}
 	f->geometryBuf = f->host.buf;
 	f->geometryPos = alphaPos;
@@ -3119,10 +3230,10 @@ setPassPush(RtShadowPush *push, DepthReadPass *pass)
 	}
 }
 
-// rays: the ray traced passes' bindings too. what's read as the trace and the lights, and the history
+// rays: the ray traced passes' bindings too. what's read as the trace and the lights, the history and the haze
 static VkDescriptorSet
 allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays, VkImageView traceView, VkImageView lightView,
-	VkImageView histTraceView, VkImageView histLightView)
+	VkImageView histTraceView, VkImageView histLightView, VkImageView hazeView)
 {
 	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	ainfo.descriptorPool = f->shadowPool;
@@ -3156,6 +3267,8 @@ allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays, VkImageView trace
 	hist[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	hist[1] = hist[0];
 	hist[1].imageView = histLightView;
+	VkDescriptorImageInfo haze = hist[0];
+	haze.imageView = hazeView;
 	// the clouds' shadows, a blank volume before they have their noise
 	if(rays && noiseImage.view == VK_NULL_HANDLE && blankVolume.view == VK_NULL_HANDLE){
 		static const uint8 blank[2] = { 0, 0 };
@@ -3172,13 +3285,13 @@ allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays, VkImageView trace
 	cloudShadow.imageView = cloudShadowImage.view;
 	cloudShadow.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	// all but the sampler, the depth and the trace first
-	VkWriteDescriptorSet w[9] = {};
-	static const uint32 bindings[9] = {
+	VkWriteDescriptorSet w[10] = {};
+	static const uint32 bindings[10] = {
 		SHADOW_BINDING_DEPTH, SHADOW_BINDING_TRACE, SHADOW_BINDING_TLAS, SHADOW_BINDING_GEOMETRIES,
 		SHADOW_BINDING_LIGHT, SHADOW_BINDING_NOISE, SHADOW_BINDING_HIST_TRACE, SHADOW_BINDING_HIST_LIGHT,
-		SHADOW_BINDING_CLOUD_SHADOW
+		SHADOW_BINDING_CLOUD_SHADOW, SHADOW_BINDING_HAZE
 	};
-	for(int32 i = 0; i < 9; i++){
+	for(int32 i = 0; i < 10; i++){
 		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		w[i].dstSet = set;
 		w[i].dstBinding = bindings[i];
@@ -3202,7 +3315,9 @@ allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays, VkImageView trace
 	w[7].pImageInfo = &hist[1];
 	w[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	w[8].pImageInfo = &cloudShadow;
-	vkUpdateDescriptorSets(vkGlobals.device, rays ? 9 : 2, w, 0, nil);
+	w[9].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w[9].pImageInfo = &haze;
+	vkUpdateDescriptorSets(vkGlobals.device, rays ? 10 : 2, w, 0, nil);
 	return set;
 }
 
@@ -3218,8 +3333,9 @@ static bool32
 reserveHistory(VkCommandBuffer cmd, uint32 width, uint32 height)
 {
 	for(int32 i = 0; i < 2; i++){
-		if(!reserveImage(&histTrace[i], &histTraceLayout[i], TRACE_FORMAT, width, height) ||
-		   !reserveImage(&histLight[i], &histLightLayout[i], LIGHT_FORMAT, width, height))
+		// rtaccum.comp writes them
+		if(!reserveImageUsage(&histTrace[i], &histTraceLayout[i], TRACE_FORMAT, width, height, VK_IMAGE_USAGE_STORAGE_BIT) ||
+		   !reserveImageUsage(&histLight[i], &histLightLayout[i], LIGHT_FORMAT, width, height, VK_IMAGE_USAGE_STORAGE_BIT))
 			return 0;
 		// they're bound before they're written
 		if(histTraceLayout[i] == VK_IMAGE_LAYOUT_UNDEFINED || histLightLayout[i] == VK_IMAGE_LAYOUT_UNDEFINED){
@@ -3271,12 +3387,52 @@ endHalfPass(VkCommandBuffer cmd, RtImage **images, VkImageLayout **layouts, uint
 	}
 }
 
-// this frame's trace into the history, where the last frame's was: the blend reads it
-static void
-accumulate(VkCommandBuffer cmd, RtShadowPush *push, VkExtent2D half, VkPipeline pipeline)
+// rtaccum.comp's set: this frame's trace and the last frame's history read, this frame's history written
+static VkDescriptorSet
+allocAccumSet(RtFrame *f, int32 cur)
 {
-	TracyVkZone(tracyCtx, cmd, "rt accumulate");
+	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	ainfo.descriptorPool = f->shadowPool;
+	ainfo.descriptorSetCount = 1;
+	ainfo.pSetLayouts = &accumSetLayout;
+	VkDescriptorSet set;
+	if(vkAllocateDescriptorSets(vkGlobals.device, &ainfo, &set) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	static const uint32 bindings[NUM_ACCUM_BINDINGS] = {
+		SHADOW_BINDING_TRACE, SHADOW_BINDING_LIGHT, SHADOW_BINDING_HIST_TRACE, SHADOW_BINDING_HIST_LIGHT,
+		ACCUM_BINDING_OUT_TRACE, ACCUM_BINDING_OUT_LIGHT
+	};
+	VkImageView views[NUM_ACCUM_BINDINGS] = {
+		traceImage.view, lightImage.view, histTrace[histCur].view, histLight[histCur].view,
+		histTrace[cur].view, histLight[cur].view
+	};
+	VkDescriptorImageInfo images[NUM_ACCUM_BINDINGS];
+	VkWriteDescriptorSet w[NUM_ACCUM_BINDINGS] = {};
+	for(int32 i = 0; i < NUM_ACCUM_BINDINGS; i++){
+		bool32 out = i >= 4;
+		images[i].sampler = out ? VK_NULL_HANDLE : shadowSampler;
+		images[i].imageView = views[i];
+		images[i].imageLayout = out ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		w[i].dstSet = set;
+		w[i].dstBinding = bindings[i];
+		w[i].descriptorCount = 1;
+		w[i].descriptorType = out ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		w[i].pImageInfo = &images[i];
+	}
+	vkUpdateDescriptorSets(vkGlobals.device, NUM_ACCUM_BINDINGS, w, 0, nil);
+	return set;
+}
+
+// this frame's trace into the history, where the last frame's was: the blend reads it
+static bool32
+accumulate(VkCommandBuffer cmd, RtShadowPush *push, VkExtent2D half)
+{
 	int32 cur = histCur ^ 1;
+	VkDescriptorSet set = allocAccumSet(&rtFrames[vkGlobals.frame], cur);
+	if(set == VK_NULL_HANDLE)
+		return 0;
+	TracyVkZone(tracyCtx, cmd, "rt accumulate");
 	RtAccumPush ap;
 	memcpy(&ap, push, offsetof(RtAccumPush, reproject));
 	for(int32 i = 0; i < 16; i++)
@@ -3293,13 +3449,27 @@ accumulate(VkCommandBuffer cmd, RtShadowPush *push, VkExtent2D half, VkPipeline 
 	ap.accum[1] = ACCUM_LIGHTS;
 	ap.accum[2] = ap.accum[3] = 0.0f;
 
+	// the trace's targets and the last history's writes, and this one's last readers, the blends and the last
+	// accumulation. fragment too, the transitions below go on from there
+	memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+		VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 	RtImage *images[2] = { &histTrace[cur], &histLight[cur] };
 	VkImageLayout *layouts[2] = { &histTraceLayout[cur], &histLightLayout[cur] };
-	beginHalfPass(cmd, half, images, layouts, 2);
-	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-	vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ap), &ap);
-	vkCmdDraw(cmd, 3, 1, 0, 0);
-	endHalfPass(cmd, images, layouts, 2);
+	for(int32 i = 0; i < 2; i++){
+		transitionImage(cmd, images[i]->image, VK_IMAGE_ASPECT_COLOR_BIT, *layouts[i], VK_IMAGE_LAYOUT_GENERAL);
+		*layouts[i] = VK_IMAGE_LAYOUT_GENERAL;
+	}
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, accumPipeline);
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, accumLayout, 0, 1, &set, 0, nil);
+	vkCmdPushConstants(cmd, accumLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ap), &ap);
+	vkCmdDispatch(cmd, (half.width + ACCUM_GROUP_SIZE-1)/ACCUM_GROUP_SIZE, (half.height + ACCUM_GROUP_SIZE-1)/ACCUM_GROUP_SIZE, 1);
+	for(int32 i = 0; i < 2; i++){
+		transitionImage(cmd, images[i]->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		*layouts[i] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}
 
 	histCur = cur;
 	histSerial = frameSerial;
@@ -3307,6 +3477,7 @@ accumulate(VkCommandBuffer cmd, RtShadowPush *push, VkExtent2D half, VkPipeline 
 	memcpy(histCamPos, push->camPos, sizeof(histCamPos));
 	memcpy(histRect, push->rect, sizeof(histRect));
 	histValid = 1;
+	return 1;
 }
 
 // the clouds' shadow below them for the trace. optimisation: marched again only when they or the sun change, the
@@ -3345,6 +3516,28 @@ renderCloudShadow(VkCommandBuffer cmd, RtShadowPush *push, VkDescriptorSet set)
 	return 1;
 }
 
+// the most any colour of the lights the camera sees can add up to, those of rtSetLights as rtBuild has them
+static float32
+viewLightBound(RtFrame *f, Camera *cam)
+{
+	float32 bound = 0.0f;
+	for(int32 i = 0; i < f->numLights; i++){
+		RtLight *l = &lights[i];
+		float32 c = l->color[0];
+		if(l->color[1] > c) c = l->color[1];
+		if(l->color[2] > c) c = l->color[2];
+		if(c <= 0.0f)
+			continue;
+		// what it lights is within its range
+		Sphere s;
+		s.center = l->pos;
+		s.radius = l->range;
+		if(cam->frustumTestSphere(&s) != Camera::SPHEREOUTSIDE)
+			bound += c;
+	}
+	return bound;
+}
+
 // the half resolution pass, traced with rays or not, then its blend onto the camera's pixels. the traced one is
 // gathered over the frames first, the blend reads that, and the air's scattered light is added after
 static void
@@ -3353,6 +3546,8 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 	VkCommandBuffer cmd = vkGlobals.cmd;
 	VkPipeline shadow;
 	VkPipeline scatter = VK_NULL_HANDLE;
+	VkPipeline haze = VK_NULL_HANDLE;
+	uint32 scatterBits = 0;
 	VkDescriptorSet blendSet;
 	{
 		// the camera's pass ends for its depth to be read, then the half resolution one
@@ -3368,28 +3563,37 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 		VkExtent2D half = { (uint32)(pass.rect.w+1)/2, (uint32)(pass.rect.h+1)/2 };
 		bool32 msaa = pass.samples > 1;
 		VkPipeline trace = rays ? getTracePipeline(msaa) : getSsaoPipeline(msaa);
-		VkPipeline accum = rays ? getAccumPipeline(msaa) : VK_NULL_HANDLE;
 		shadow = getShadowPipeline(pass.colorFormat, pass.depthFormat, pass.samples,
 			push->numLights > 0 ? PIPE_LIGHTS : PIPE_SHADOW);
+		// optimisation: the lights' haze at half resolution, added with the sun's in one pass
 		if(rays && push->scatter[3] > 0.0f && push->sun[3] > 0.0f)
+			scatterBits |= SCATTER_SUN;
+		if(rays && push->numLights > 0 && rtFrames[vkGlobals.frame].haze){
+			haze = getHazePipeline(msaa);
+			if(haze && reserveImage(&hazeImage, &hazeLayout, HAZE_FORMAT, half.width, half.height))
+				scatterBits |= SCATTER_LIGHTS;
+		}
+		if(scatterBits)
 			scatter = getShadowPipeline(pass.colorFormat, pass.depthFormat, pass.samples, PIPE_SCATTER);
 		VkDescriptorSet set = VK_NULL_HANDLE;
 		blendSet = VK_NULL_HANDLE;
-		if(trace && shadow && (!rays || accum) &&
+		if(trace && shadow &&
 		   reserveImage(&traceImage, &traceLayout, TRACE_FORMAT, half.width, half.height)){
 			if(!rays)
 				set = blendSet = allocShadowSet(f, pass.depthView, 0, traceImage.view, VK_NULL_HANDLE,
-					VK_NULL_HANDLE, VK_NULL_HANDLE);
+					VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
 			else if(reserveImage(&lightImage, &lightLayout, LIGHT_FORMAT, half.width, half.height) &&
 			        reserveHistory(cmd, half.width, half.height) &&
 			        reserveImage(&cloudShadowImage, &cloudShadowLayout, CLOUD_SHADOW_FORMAT,
 			                     CLOUD_SHADOW_SIZE, CLOUD_SHADOW_SIZE)){
 				int32 cur = histCur ^ 1;
-				// the trace and the accumulation read this frame's trace and the last frame's history
+				// the trace and the accumulation read this frame's trace and the last frame's history, the blend
+				// the haze. what's bound for no haze isn't read
 				set = allocShadowSet(f, pass.depthView, 1, traceImage.view, lightImage.view,
-					histTrace[histCur].view, histLight[histCur].view);
+					histTrace[histCur].view, histLight[histCur].view, lightImage.view);
 				blendSet = allocShadowSet(f, pass.depthView, 1, histTrace[cur].view, histLight[cur].view,
-					histTrace[histCur].view, histLight[histCur].view);
+					histTrace[histCur].view, histLight[histCur].view,
+					scatterBits & SCATTER_LIGHTS ? hazeImage.view : lightImage.view);
 			}
 		}
 		if(set == VK_NULL_HANDLE || blendSet == VK_NULL_HANDLE || (rays && !renderCloudShadow(cmd, push, set))){
@@ -3397,17 +3601,33 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 			return;
 		}
 
-		RtImage *images[2] = { &traceImage, &lightImage };
-		VkImageLayout *layouts[2] = { &traceLayout, &lightLayout };
-		beginHalfPass(cmd, half, images, layouts, rays ? 2 : 1);
-		VkDescriptorSet sets[2] = { set, textureSet };
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, trace);
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowLayout, 0, rays ? 2 : 1, sets, 0, nil);
-		vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*push), push);
-		vkCmdDraw(cmd, 3, 1, 0, 0);
-		endHalfPass(cmd, images, layouts, rays ? 2 : 1);
+		{
+			TracyVkZone(tracyCtx, cmd, "half res trace");
+			RtImage *images[2] = { &traceImage, &lightImage };
+			VkImageLayout *layouts[2] = { &traceLayout, &lightLayout };
+			beginHalfPass(cmd, half, images, layouts, rays ? 2 : 1);
+			VkDescriptorSet sets[2] = { set, textureSet };
+			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, trace);
+			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowLayout, 0, rays ? 2 : 1, sets, 0, nil);
+			vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*push), push);
+			vkCmdDraw(cmd, 3, 1, 0, 0);
+			endHalfPass(cmd, images, layouts, rays ? 2 : 1);
+		}
+		if(scatterBits & SCATTER_LIGHTS){
+			TracyVkZone(tracyCtx, cmd, "light scatter");
+			RtImage *images[1] = { &hazeImage };
+			VkImageLayout *layouts[1] = { &hazeLayout };
+			beginHalfPass(cmd, half, images, layouts, 1);
+			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, haze);
+			vkCmdDraw(cmd, 3, 1, 0, 0);
+			endHalfPass(cmd, images, layouts, 1);
+		}
 		if(rays){
-			accumulate(cmd, push, half, accum);
+			if(!accumulate(cmd, push, half)){
+				endDepthReadPass(0);
+				return;
+			}
+			// the compute pass's push constants replaced them
 			vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*push), push);
 		}
 	}
@@ -3419,16 +3639,24 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowLayout, 0, rays ? 2 : 1, sets, 0, nil);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow);
 		vkCmdDraw(cmd, 3, 1, 0, 0);
-		// the blend at most doubles what's there, the lights brighten it further in more.
-		// optimisation: not when all of them together can't add more than the first does
-		if(push->numLights > 0 && rtFrames[vkGlobals.frame].lightBound > 1.0f)
-			for(uint32 stage = 1; stage < NUM_LIGHT_STAGES; stage++){
+		// the blend at most doubles what's there, the lights brighten it further in more. a stage at least doubles
+		// what the ones before it could add, 1, 2, 4, the least where nothing else lights it.
+		// optimisation: one only when the lights in view together can add more than those before it
+		float32 bound = push->numLights > 0 ? viewLightBound(&rtFrames[vkGlobals.frame], cam) : 0.0f;
+		if(bound > 1.0f){
+			TracyVkZone(tracyCtx, cmd, "light stages");
+			for(uint32 stage = 1; stage < NUM_LIGHT_STAGES && bound > (float32)(1 << (stage-1)); stage++){
 				push->stage = stage;
 				vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
 					offsetof(RtShadowPush, stage), sizeof(push->stage), &push->stage);
 				vkCmdDraw(cmd, 3, 1, 0, 0);
 			}
+		}
 		if(scatter){
+			TracyVkZone(tracyCtx, cmd, "scatter");
+			push->stage = scatterBits;
+			vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
+				offsetof(RtShadowPush, stage), sizeof(push->stage), &push->stage);
 			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scatter);
 			vkCmdDraw(cmd, 3, 1, 0, 0);
 		}
@@ -3467,8 +3695,9 @@ writeLightBlock(RtFrame *f, VkDeviceSize pos, const float32 *cam)
 	}
 	memset(&out[n*4], 0, 4*sizeof(float32));
 	VkDeviceSize boundsSize = (MAX_SKIN_BOUNDS+1)*4*sizeof(float32);
+	// optimisation: from rtSetLights's, the host buffer is write combined
 	if(pos != f->lightPos)
-		memcpy(f->host.data + pos + boundsSize, f->host.data + f->lightPos + boundsSize, f->numLights*sizeof(RtLight));
+		memcpy(f->host.data + pos + boundsSize, lights, f->numLights*sizeof(RtLight));
 	vmaFlushAllocation(vkGlobals.allocator, f->host.alloc, pos, boundsSize + f->numLights*sizeof(RtLight));
 }
 
@@ -3568,7 +3797,7 @@ allocWetSet(RtFrame *f, VkImageView depthView, VkImageView traceView)
 }
 
 void
-rtRenderWet(float32 wetness)
+rtRenderWet(float32 wetness, float32 ripples, float32 time)
 {
 	ZoneScopedN("rtRenderWet");
 	if(wetness <= 0.0f || !rtReflectionsReady())
@@ -3581,6 +3810,10 @@ rtRenderWet(float32 wetness)
 	push.ao[1] = WET_FADE_START;
 	push.ao[2] = WET_RANGE;
 	push.ao[3] = 0.0f;
+	// the wet passes have no clouds, rtwetblend.frag's ripples go in their place
+	memset(push.clouds, 0, sizeof(push.clouds));
+	push.clouds[0] = ripples > 1.0f ? 1.0f : ripples < 0.0f ? 0.0f : ripples;
+	push.clouds[1] = time;
 	VkCommandBuffer cmd = vkGlobals.cmd;
 	RtFrame *f = &rtFrames[vkGlobals.frame];
 	TracyVkZone(tracyCtx, cmd, "rt wet");
@@ -3602,21 +3835,27 @@ rtRenderWet(float32 wetness)
 		return;
 	}
 
-	RtImage *images[1] = { &traceImage };
-	VkImageLayout *layouts[1] = { &traceLayout };
-	beginHalfPass(cmd, half, images, layouts, 1);
 	VkDescriptorSet sets[3] = { set, textureSet, f->reflectSet };
-	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, trace);
-	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wetLayout, 0, 3, sets, 0, nil);
-	vkCmdPushConstants(cmd, wetLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-	vkCmdDraw(cmd, 3, 1, 0, 0);
-	endHalfPass(cmd, images, layouts, 1);
+	{
+		TracyVkZone(tracyCtx, cmd, "rt wet trace");
+		RtImage *images[1] = { &traceImage };
+		VkImageLayout *layouts[1] = { &traceLayout };
+		beginHalfPass(cmd, half, images, layouts, 1);
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, trace);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wetLayout, 0, 3, sets, 0, nil);
+		vkCmdPushConstants(cmd, wetLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+		vkCmdDraw(cmd, 3, 1, 0, 0);
+		endHalfPass(cmd, images, layouts, 1);
+	}
 
 	beginDepthReadColor(0);
-	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blend);
-	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wetLayout, 0, 3, sets, 0, nil);
-	vkCmdPushConstants(cmd, wetLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-	vkCmdDraw(cmd, 3, 1, 0, 0);
+	{
+		TracyVkZone(tracyCtx, cmd, "rt wet blend");
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blend);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wetLayout, 0, 3, sets, 0, nil);
+		vkCmdPushConstants(cmd, wetLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+		vkCmdDraw(cmd, 3, 1, 0, 0);
+	}
 	// the render state's pipeline, sets and push constants are bound again
 	dirtyCmdState();
 	endDepthReadPass(1);
@@ -3682,7 +3921,7 @@ sceneCopySupported(void)
 }
 
 // the current camera's distance into the alpha of *raster, made or resized to its viewport,
-// with its colour blitted first when colour is set
+// with its colour blitted first when colour is set. without, optimisation: *raster has only the distance
 static bool32
 copySceneDist(Raster **raster, bool32 colour)
 {
@@ -3703,12 +3942,12 @@ copySceneDist(Raster **raster, bool32 colour)
 	int32 h = pass.rect.h;
 	bool32 ok;
 	if(*raster == nil){
-		*raster = createFloatCameraTexture(w, h);
+		*raster = createFloatCameraTexture(w, h, !colour);
 		ok = *raster != nil;
 	}else
 		ok = resizeFloatCameraTexture(*raster, w, h);
 	RtFrame *f = &rtFrames[vkGlobals.frame];
-	VkPipeline pipeline = getSceneDistPipeline(pass.samples > 1);
+	VkPipeline pipeline = getSceneDistPipeline(pass.samples > 1, !colour);
 	VkDescriptorSet set = VK_NULL_HANDLE;
 	if(ok && pipeline && (!colour || blitTargetColor(*raster)))
 		set = allocDepthSet(f, pass.depthView);
@@ -3717,7 +3956,7 @@ copySceneDist(Raster **raster, bool32 colour)
 		return 0;
 	}
 
-	// the distance into the alpha, the blit's colour stays
+	// the distance into the alpha, the blit's colour stays, or into the only channel
 	transitionRaster(cmd, *raster, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 	color.imageView = GETVKRASTEREXT(*raster)->view;

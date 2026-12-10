@@ -12,7 +12,7 @@
 // ssaoRender has the same passes without the rays, on any device (ssao.frag)
 // with reflections (rtSetReflections) the table has every geometry, its texture and material colour, and the render
 // state's pipeline layout has the reflections' set and the textures' as sets 2 and 3 (rtreflect.glsl). rtRenderWet
-// traces the wet ground's from the depth (rtwet.frag) and blends them on (rtwetblend.frag)
+// traces the wet surfaces' from the depth (rtwet.frag) and blends them on (rtwetblend.frag)
 
 namespace rw {
 namespace vk {

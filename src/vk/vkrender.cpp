@@ -27,6 +27,9 @@ static int curShader;
 
 void setCurrentShader(int shader) { curShader = shader; }
 
+// drawInstTess sets it, the draws are the header's patches
+static bool32 patchDraw;
+
 /*
  * buffers
  */
@@ -308,6 +311,17 @@ drawInst_simple(InstanceDataHeader *header, InstanceData *inst)
 	flushUniforms();
 	if(bindSerial != recordSerial)
 		bindVertexInput();
+	if(patchDraw){
+		// the patches' indices for this draw, the mesh's after it
+		InstanceDataHeaderVk *h = getVkHeader(header);
+		uint32 m = inst - header->inst;
+		VkCommandBuffer cmd = vkGlobals.cmd;
+		vkCmdBindIndexBuffer(cmd, h->pnIbo.buffer, 0, VK_INDEX_TYPE_UINT16);
+		vkCmdDrawIndexed(cmd, h->pnOffsets[m+1] - h->pnOffsets[m], 1,
+			h->pnIbo.offset/2 + h->pnOffsets[m], vertexBase, 0);
+		vkCmdBindIndexBuffer(cmd, bindIbo, 0, VK_INDEX_TYPE_UINT16);
+		return;
+	}
 	vkCmdDrawIndexed(vkGlobals.cmd, inst->numIndex, 1, indexBase + inst->offset/2, vertexBase, 0);
 }
 
@@ -351,6 +365,68 @@ drawInst(InstanceDataHeader *header, InstanceData *inst)
 		drawInst_GSemu(header, inst);
 	else
 		drawInst_simple(header, inst);
+}
+
+/*
+ * pn triangles
+ */
+
+static Camera *tessCamera;
+static float32 tessMaxFactor;
+static float32 tessEdgePixels;
+static float32 tessFadeStart;
+static float32 tessFadeEnd;
+
+bool32
+tessellationSupported(void)
+{
+	return vkGlobals.tessellation;
+}
+
+void
+setTessellation(Camera *camera, float32 maxFactor, float32 edgePixels, float32 fadeStart, float32 fadeEnd)
+{
+	tessCamera = vkGlobals.tessellation && maxFactor > 1.0f && fadeEnd > fadeStart ? camera : nil;
+	tessMaxFactor = maxFactor;
+	tessEdgePixels = edgePixels > 1.0f ? edgePixels : 1.0f;
+	tessFadeStart = fadeStart;
+	tessFadeEnd = fadeEnd;
+}
+
+bool32
+setupTessellation(Atomic *atomic, InstanceDataHeader *header)
+{
+	Camera *cam = engine->currentCamera;
+	if(tessCamera == nil || cam != tessCamera || cam->frameBuffer == nil)
+		return 0;
+	// optimisation: what's further away is drawn as it is
+	Sphere *s = atomic->getWorldBoundingSphere();
+	V3d d = sub(s->center, cam->getFrame()->getLTM()->pos);
+	float32 dist = length(d) - s->radius;
+	float32 t = (tessFadeEnd - dist)/(tessFadeEnd - tessFadeStart);
+	if(t <= 0.0f || !getPatches(header))
+		return 0;
+	if(t > 1.0f)
+		t = 1.0f;
+	// fades to flat triangles of factor 1, which the plain pipeline draws past the end
+	float32 params[4];
+	params[0] = 1.0f + (tessMaxFactor - 1.0f)*t;
+	// an edge's length over its distance to segments about tessEdgePixels long
+	params[1] = fabsf(cam->devProj.up.y) * 0.5f * cam->frameBuffer->height / tessEdgePixels;
+	params[2] = t;
+	params[3] = 0.0f;
+	setTessParams(params);
+	return 1;
+}
+
+void
+drawInstTess(InstanceDataHeader *header, InstanceData *inst)
+{
+	setPrimitiveTopology(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
+	patchDraw = 1;
+	drawInst(header, inst);
+	patchDraw = 0;
+	setPrimitiveTopology((VkPrimitiveTopology)header->primType);
 }
 
 /*

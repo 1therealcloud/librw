@@ -21,6 +21,11 @@ variants = [
 	("skin_uv_fullLight_vert", "skin.vert", ["-DTEX0_TRANSFORM"] + FULLLIGHT),
 	("skin_env_vert", "skin.vert", ["-DENVMAP"]),
 	("skin_env_fullLight_vert", "skin.vert", ["-DENVMAP"] + FULLLIGHT),
+	# skin as pn triangles
+	("skin_tess_vert", "skin.vert", ["-DTESS"]),
+	("skin_tess_fullLight_vert", "skin.vert", ["-DTESS"] + FULLLIGHT),
+	("skin_tesc", "skin.tesc", []),
+	("skin_tese", "skin.tese", []),
 	("matfx_env_vert", "matfx_env.vert", []),
 	("matfx_env_fullLight_vert", "matfx_env.vert", FULLLIGHT),
 	("simple_frag", "simple.frag", []),
@@ -37,10 +42,12 @@ variants = [
 	("rtshadow_msaa_frag", "rtshadow.frag", ["-DMSAA"]),
 	("rtshadow_lights_frag", "rtshadow.frag", ["-DLIGHTS"]),
 	("rtshadow_lights_msaa_frag", "rtshadow.frag", ["-DLIGHTS", "-DMSAA"]),
-	("rtaccum_frag", "rtaccum.frag", []),
-	("rtaccum_msaa_frag", "rtaccum.frag", ["-DMSAA"]),
+	("rtaccum_comp", "rtaccum.comp", []),
 	("rtscatter_frag", "rtscatter.frag", []),
 	("rtscatter_msaa_frag", "rtscatter.frag", ["-DMSAA"]),
+	# the lights' light the air scatters
+	("rtlightscatter_frag", "rtlightscatter.frag", []),
+	("rtlightscatter_msaa_frag", "rtlightscatter.frag", ["-DMSAA"]),
 	# the wet ground's reflections
 	("rtwet_frag", "rtwet.frag", []),
 	("rtwet_msaa_frag", "rtwet.frag", ["-DMSAA"]),

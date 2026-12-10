@@ -41,6 +41,10 @@ namespace vk {
 #include "shaders/spv/simple_noAT_frag.spv.inc"
 #include "shaders/spv/matfx_env_frag.spv.inc"
 #include "shaders/spv/matfx_env_noAT_frag.spv.inc"
+#include "shaders/spv/skin_tess_vert.spv.inc"
+#include "shaders/spv/skin_tess_fullLight_vert.spv.inc"
+#include "shaders/spv/skin_tesc.spv.inc"
+#include "shaders/spv/skin_tese.spv.inc"
 
 enum {
 	VS_IM2D, VS_IM3D,
@@ -52,6 +56,9 @@ enum {
 	VS_SKIN_ENV, VS_SKIN_ENV_FULLLIGHT,
 	FS_SIMPLE, FS_SIMPLE_NOAT,
 	FS_ENV, FS_ENV_NOAT,
+	// the pn triangles', only made with the device's tessellation
+	VS_SKIN_TESS, VS_SKIN_TESS_FULLLIGHT,
+	TCS_SKIN, TES_SKIN,
 	NUM_MODULES
 };
 
@@ -66,6 +73,8 @@ static struct { const uint32 *code; size_t size; } moduleCode[NUM_MODULES] = {
 	CODE(skin_env_vert_spv), CODE(skin_env_fullLight_vert_spv),
 	CODE(simple_frag_spv), CODE(simple_noAT_frag_spv),
 	CODE(matfx_env_frag_spv), CODE(matfx_env_noAT_frag_spv),
+	CODE(skin_tess_vert_spv), CODE(skin_tess_fullLight_vert_spv),
+	CODE(skin_tesc_spv), CODE(skin_tese_spv),
 };
 #undef CODE
 
@@ -98,7 +107,24 @@ static int shaderModules[NUM_SHADERS][2] = {
 	{ VS_SKIN_UV, FS_SIMPLE_NOAT },
 	{ VS_SKIN_UV_FULLLIGHT, FS_SIMPLE },
 	{ VS_SKIN_UV_FULLLIGHT, FS_SIMPLE_NOAT },
+	// skin as pn triangles, with TCS_SKIN and TES_SKIN
+	{ VS_SKIN_TESS, FS_SIMPLE },
+	{ VS_SKIN_TESS, FS_SIMPLE_NOAT },
+	{ VS_SKIN_TESS_FULLLIGHT, FS_SIMPLE },
+	{ VS_SKIN_TESS_FULLLIGHT, FS_SIMPLE_NOAT },
 };
+
+static bool32
+isTessShader(int shader)
+{
+	return shader >= SHADER_SKIN_TESS && shader <= SHADER_SKIN_TESS_FULLLIGHT_NOAT;
+}
+
+static bool32
+isTessModule(int module)
+{
+	return module >= VS_SKIN_TESS;
+}
 
 static VkShaderModule modules[NUM_MODULES];
 
@@ -106,6 +132,7 @@ static VkShaderModule modules[NUM_MODULES];
 struct ExtShader
 {
 	VkShaderModule vs, fs;
+	VkShaderModule tcs, tes;	// null without tessellation
 	uint64 hash;
 	Shader *shader;
 };
@@ -130,11 +157,17 @@ createModule(const uint32 *code, size_t size, VkShaderModule *module)
 bool32
 openShaders(void)
 {
-	for(int i = 0; i < NUM_MODULES; i++)
+	for(int i = 0; i < NUM_MODULES; i++){
+		// their capability needs the feature
+		if(isTessModule(i) && !vkGlobals.tessellation){
+			modules[i] = VK_NULL_HANDLE;
+			continue;
+		}
 		if(!createModule(moduleCode[i].code, moduleCode[i].size, &modules[i])){
 			closeShaders();
 			return 0;
 		}
+	}
 	return 1;
 }
 
@@ -145,8 +178,14 @@ destroyExtModules(ExtShader *e)
 		vkDestroyShaderModule(vkGlobals.device, e->vs, nil);
 	if(e->fs != VK_NULL_HANDLE)
 		vkDestroyShaderModule(vkGlobals.device, e->fs, nil);
+	if(e->tcs != VK_NULL_HANDLE)
+		vkDestroyShaderModule(vkGlobals.device, e->tcs, nil);
+	if(e->tes != VK_NULL_HANDLE)
+		vkDestroyShaderModule(vkGlobals.device, e->tes, nil);
 	e->vs = VK_NULL_HANDLE;
 	e->fs = VK_NULL_HANDLE;
+	e->tcs = VK_NULL_HANDLE;
+	e->tes = VK_NULL_HANDLE;
 }
 
 void
@@ -169,7 +208,7 @@ bool32
 isShaderValid(int shader)
 {
 	if(shader >= 0 && shader < NUM_SHADERS)
-		return 1;
+		return !isTessShader(shader) || vkGlobals.tessellation;
 	shader -= NUM_SHADERS;
 	return shader >= 0 && shader < numExtShaders && extShaders[shader].vs != VK_NULL_HANDLE;
 }
@@ -186,6 +225,26 @@ getShaderModules(int shader, VkShaderModule *vs, VkShaderModule *fs)
 		return 0;
 	*vs = extShaders[shader-NUM_SHADERS].vs;
 	*fs = extShaders[shader-NUM_SHADERS].fs;
+	return 1;
+}
+
+bool32
+getShaderTessModules(int shader, VkShaderModule *tcs, VkShaderModule *tes)
+{
+	if(!isShaderValid(shader))
+		return 0;
+	if(shader < NUM_SHADERS){
+		if(!isTessShader(shader))
+			return 0;
+		*tcs = modules[TCS_SKIN];
+		*tes = modules[TES_SKIN];
+		return 1;
+	}
+	ExtShader *e = &extShaders[shader-NUM_SHADERS];
+	if(e->tcs == VK_NULL_HANDLE)
+		return 0;
+	*tcs = e->tcs;
+	*tes = e->tes;
 	return 1;
 }
 
@@ -212,24 +271,44 @@ hashCode(uint64 h, const uint32 *code, uint32 size)
 	return h;
 }
 
-Shader*
-Shader::create(const uint32 *vsCode, uint32 vsSize, const uint32 *fsCode, uint32 fsSize)
+static Shader*
+createShader(const uint32 *vsCode, uint32 vsSize, const uint32 *tcsCode, uint32 tcsSize,
+	const uint32 *tesCode, uint32 tesSize, const uint32 *fsCode, uint32 fsSize)
 {
-	ExtShader e;
+	ExtShader e = {};
 	if(!createModule(vsCode, vsSize, &e.vs))
 		return nil;
-	if(!createModule(fsCode, fsSize, &e.fs)){
+	if(!createModule(fsCode, fsSize, &e.fs) ||
+	   (tcsCode && !createModule(tcsCode, tcsSize, &e.tcs)) ||
+	   (tesCode && !createModule(tesCode, tesSize, &e.tes))){
 		destroyExtModules(&e);
 		return nil;
 	}
 	e.shader = rwNewT(Shader, 1, MEMDUR_EVENT | ID_DRIVER);
 	e.shader->id = NUM_SHADERS + numExtShaders;
 	e.hash = hashCode(hashCode(0xCBF29CE484222325ULL, vsCode, vsSize), fsCode, fsSize);
+	if(tcsCode)
+		e.hash = hashCode(hashCode(e.hash, tcsCode, tcsSize), tesCode, tesSize);
 	e.hash |= 1ULL<<63;
 	extShaders = rwResizeT(ExtShader, extShaders, numExtShaders+1, MEMDUR_EVENT | ID_DRIVER);
 	extShaders[numExtShaders++] = e;
 	warmUpShader(e.shader->id, e.hash);
 	return e.shader;
+}
+
+Shader*
+Shader::create(const uint32 *vsCode, uint32 vsSize, const uint32 *fsCode, uint32 fsSize)
+{
+	return createShader(vsCode, vsSize, nil, 0, nil, 0, fsCode, fsSize);
+}
+
+Shader*
+Shader::createTess(const uint32 *vsCode, uint32 vsSize, const uint32 *tcsCode, uint32 tcsSize,
+	const uint32 *tesCode, uint32 tesSize, const uint32 *fsCode, uint32 fsSize)
+{
+	if(!vkGlobals.tessellation)
+		return nil;
+	return createShader(vsCode, vsSize, tcsCode, tcsSize, tesCode, tesSize, fsCode, fsSize);
 }
 
 void

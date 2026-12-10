@@ -279,6 +279,9 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 
 	uploadSkinMatrices(atomic);
 
+	// pn triangles near the camera
+	bool32 tess = setupTessellation(atomic, header);
+
 	while(n--){
 		m = inst->material;
 
@@ -290,18 +293,21 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 
 		if((vsBits & VSLIGHT_MASK) == 0){
 			if(getAlphaTest())
-				setCurrentShader(SHADER_SKIN);
+				setCurrentShader(tess ? SHADER_SKIN_TESS : SHADER_SKIN);
 			else
-				setCurrentShader(SHADER_SKIN_NOAT);
+				setCurrentShader(tess ? SHADER_SKIN_TESS_NOAT : SHADER_SKIN_NOAT);
 		}else{
 			if(getAlphaTest())
-				setCurrentShader(SHADER_SKIN_FULLLIGHT);
+				setCurrentShader(tess ? SHADER_SKIN_TESS_FULLLIGHT : SHADER_SKIN_FULLLIGHT);
 			else
-				setCurrentShader(SHADER_SKIN_FULLLIGHT_NOAT);
+				setCurrentShader(tess ? SHADER_SKIN_TESS_FULLLIGHT_NOAT : SHADER_SKIN_FULLLIGHT_NOAT);
 		}
 		flushUniforms();
 
-		drawInst(header, inst);
+		if(tess)
+			drawInstTess(header, inst);
+		else
+			drawInst(header, inst);
 		inst++;
 	}
 	teardownVertexInput(header);

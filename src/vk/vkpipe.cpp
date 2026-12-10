@@ -17,6 +17,7 @@
 #include "vkstate.h"
 #include "vkpipe.h"
 #include "vkrt.h"
+#include <tracy/Tracy.hpp>
 
 namespace rw {
 namespace vk {
@@ -36,6 +37,8 @@ freeInstanceData(Geometry *geometry)
 	rtReleaseHeader(header, 1);
 	deleteBuffer(&getVkHeader(header)->ibo);
 	deleteBuffer(&getVkHeader(header)->vbo);
+	deleteBuffer(&getVkHeader(header)->pnIbo);
+	rwFree(getVkHeader(header)->pnOffsets);
 	rwFree(header->indexBuffer);
 	rwFree(header->vertexBuffer);
 	rwFree(header->attribDesc);
@@ -91,6 +94,9 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	memset(&getVkHeader(header)->ibo, 0, sizeof(VkBuf));
 	memset(&getVkHeader(header)->vbo, 0, sizeof(VkBuf));
 	memset(&getVkHeader(header)->layout, 0, sizeof(VertexLayout));
+	memset(&getVkHeader(header)->pnIbo, 0, sizeof(VkBuf));
+	getVkHeader(header)->pnOffsets = nil;
+	getVkHeader(header)->pnState = 0;
 	rtInitHeader(header);
 
 	if(header->totalNumIndex){
@@ -309,6 +315,250 @@ uploadVertexBuffer(InstanceDataHeader *header, bool32 moved)
 	deleteBuffer(&getVkHeader(header)->vbo);
 	createBuffer(&getVkHeader(header)->vbo, size, header->attribDesc[0].stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
 	uploadBuffer(&getVkHeader(header)->vbo, header->vertexBuffer, size);
+	// the patches' neighbours go by the positions
+	if(moved){
+		InstanceDataHeaderVk *h = getVkHeader(header);
+		deleteBuffer(&h->pnIbo);
+		rwFree(h->pnOffsets);
+		h->pnOffsets = nil;
+		h->pnState = 0;
+	}
+}
+
+/*
+ * pn triangle patches
+ */
+
+static uint32
+hashKey(uint64 k)
+{
+	k ^= k >> 33;
+	k *= 0xFF51AFD7ED558CCDULL;
+	k ^= k >> 33;
+	return (uint32)k;
+}
+
+// 0 and -0 are the same position
+static uint32
+floatBits(float32 f)
+{
+	uint32 u;
+	if(f == 0.0f)
+		return 0;
+	memcpy(&u, &f, 4);
+	return u;
+}
+
+static uint32
+tableSize(uint32 n)
+{
+	uint32 size = 16;
+	while(size < n*2)
+		size *= 2;
+	return size;
+}
+
+// for every vertex the first one at its position
+static void
+findPositions(InstanceDataHeader *header, AttribDesc *a, uint16 *pos)
+{
+	uint32 n = header->totalNumVertex;
+	uint32 size = tableSize(n);
+	int32 *table = rwNewT(int32, size, MEMDUR_FUNCTION | ID_DRIVER);
+	memset(table, 0xFF, size*sizeof(int32));
+	for(uint32 i = 0; i < n; i++){
+		float32 *p = (float32*)(header->vertexBuffer + a->offset + i*a->stride);
+		uint32 x = floatBits(p[0]), y = floatBits(p[1]), z = floatBits(p[2]);
+		uint32 h = hashKey(((uint64)x<<32 | y) ^ (uint64)z*0x9E3779B97F4A7C15ULL) & (size-1);
+		for(;;){
+			int32 j = table[h];
+			if(j < 0){
+				table[h] = i;
+				pos[i] = i;
+				break;
+			}
+			float32 *q = (float32*)(header->vertexBuffer + a->offset + j*a->stride);
+			if(floatBits(q[0]) == x && floatBits(q[1]) == y && floatBits(q[2]) == z){
+				pos[i] = j;
+				break;
+			}
+			h = (h+1) & (size-1);
+		}
+	}
+	rwFree(table);
+}
+
+// the triangles of all meshes with their winding, without degenerates.
+// first gets the first triangle of every mesh and the total after them
+static uint32
+collectTriangles(InstanceDataHeader *header, uint16 *tris, uint32 *first)
+{
+	bool32 strip = header->primType == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+	uint32 n = 0;
+	for(uint32 m = 0; m < header->numMeshes; m++){
+		InstanceData *inst = &header->inst[m];
+		uint16 *idx = (uint16*)((uint8*)header->indexBuffer + inst->offset);
+		uint32 num = strip ? (inst->numIndex > 2 ? inst->numIndex-2 : 0) : inst->numIndex/3;
+		first[m] = n;
+		for(uint32 i = 0; i < num; i++){
+			uint16 t[3];
+			if(strip){
+				// every other one of a strip is turned around
+				t[0] = idx[i + (i&1)];
+				t[1] = idx[i + 1-(i&1)];
+				t[2] = idx[i+2];
+			}else{
+				t[0] = idx[i*3];
+				t[1] = idx[i*3+1];
+				t[2] = idx[i*3+2];
+			}
+			if(t[0] == t[1] || t[1] == t[2] || t[0] == t[2])
+				continue;
+			if(t[0] >= header->totalNumVertex || t[1] >= header->totalNumVertex || t[2] >= header->totalNumVertex)
+				continue;
+			tris[n*3] = t[0];
+			tris[n*3+1] = t[1];
+			tris[n*3+2] = t[2];
+			n++;
+		}
+	}
+	first[header->numMeshes] = n;
+	return n;
+}
+
+// an edge between two positions, the first two triangle edges on it (tri*3+edge) and how many
+struct PnEdge
+{
+	uint32 a, b;
+	int32 first, second;
+	uint32 num;
+};
+
+static PnEdge*
+findEdge(PnEdge *table, uint32 size, uint32 a, uint32 b)
+{
+	if(a > b){
+		uint32 t = a;
+		a = b;
+		b = t;
+	}
+	uint32 h = hashKey((uint64)a<<32 | b) & (size-1);
+	for(;;){
+		PnEdge *e = &table[h];
+		if(e->first < 0){
+			e->a = a;
+			e->b = b;
+			return e;
+		}
+		if(e->a == a && e->b == b)
+			return e;
+		h = (h+1) & (size-1);
+	}
+}
+
+// pn-aen's index buffer (mcdonald and kilgard 2010): the neighbour across an edge is the triangle
+// with an edge between the same two positions, its vertices there may have other normals.
+// only an edge of exactly two triangles has one, the rest (the borders, where other atomics may
+// go on, and edges of three and more) get the triangle's own two vertices the other way round,
+// which pntess.glsl keeps straight
+static void
+buildPatches(InstanceDataHeader *header)
+{
+	ZoneScopedN("buildPatches");
+	InstanceDataHeaderVk *h = getVkHeader(header);
+	h->pnState = -1;
+	if(header->vertexBuffer == nil || header->indexBuffer == nil || header->numMeshes == 0)
+		return;
+	AttribDesc *a;
+	for(a = header->attribDesc; a != &header->attribDesc[header->numAttribs]; a++)
+		if(a->index == ATTRIB_POS)
+			break;
+	if(a == &header->attribDesc[header->numAttribs] || a->format != VK_FORMAT_R32G32B32_SFLOAT)
+		return;
+
+	uint32 maxTris = 0;
+	for(uint32 m = 0; m < header->numMeshes; m++)
+		maxTris += header->inst[m].numIndex;	// enough for strips and lists
+	uint16 *pos = rwNewT(uint16, header->totalNumVertex, MEMDUR_FUNCTION | ID_DRIVER);
+	uint16 *tris = rwNewT(uint16, maxTris*3, MEMDUR_FUNCTION | ID_DRIVER);
+	uint32 *first = rwNewT(uint32, header->numMeshes+1, MEMDUR_EVENT | ID_GEOMETRY);
+	findPositions(header, a, pos);
+	uint32 numTris = collectTriangles(header, tris, first);
+	if(numTris == 0){
+		rwFree(pos);
+		rwFree(tris);
+		rwFree(first);
+		return;
+	}
+
+	uint32 size = tableSize(numTris*3);
+	PnEdge *edges = rwNewT(PnEdge, size, MEMDUR_FUNCTION | ID_DRIVER);
+	for(uint32 i = 0; i < size; i++){
+		edges[i].first = edges[i].second = -1;
+		edges[i].num = 0;
+	}
+	for(uint32 i = 0; i < numTris*3; i++){
+		uint32 t = i/3, e = i%3;
+		PnEdge *edge = findEdge(edges, size, pos[tris[i]], pos[tris[t*3 + (e+1)%3]]);
+		if(edge->first < 0)
+			edge->first = i;
+		else if(edge->second < 0)
+			edge->second = i;
+		edge->num++;
+	}
+
+	uint16 *patches = rwNewT(uint16, numTris*TESS_PATCH_SIZE, MEMDUR_FUNCTION | ID_DRIVER);
+	for(uint32 t = 0; t < numTris; t++){
+		uint16 *p = &patches[t*TESS_PATCH_SIZE];
+		p[0] = tris[t*3];
+		p[1] = tris[t*3+1];
+		p[2] = tris[t*3+2];
+		for(uint32 e = 0; e < 3; e++){
+			uint16 va = tris[t*3+e];
+			uint16 vb = tris[t*3 + (e+1)%3];
+			PnEdge *edge = findEdge(edges, size, pos[va], pos[vb]);
+			p[3+e*2] = vb;
+			p[4+e*2] = va;
+			p[9+e] = tris[t*3 + (e+2)%3];
+			if(edge->num != 2)
+				continue;
+			int32 other = edge->first == (int32)(t*3+e) ? edge->second : edge->first;
+			uint16 vc = tris[other];
+			uint16 vd = tris[other/3*3 + (other%3+1)%3];
+			p[9+e] = tris[other/3*3 + (other%3+2)%3];
+			if(pos[vc] == pos[va]){
+				p[3+e*2] = vc;
+				p[4+e*2] = vd;
+			}else{
+				p[3+e*2] = vd;
+				p[4+e*2] = vc;
+			}
+		}
+	}
+
+	uint32 bytes = numTris*TESS_PATCH_SIZE*2;
+	createBuffer(&h->pnIbo, bytes, 2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+	if(h->pnIbo.buffer != VK_NULL_HANDLE){
+		uploadBuffer(&h->pnIbo, patches, bytes);
+		for(uint32 m = 0; m <= header->numMeshes; m++)
+			first[m] *= TESS_PATCH_SIZE;
+		h->pnOffsets = first;
+		h->pnState = 1;
+	}else
+		rwFree(first);
+	rwFree(patches);
+	rwFree(edges);
+	rwFree(tris);
+	rwFree(pos);
+}
+
+bool32
+getPatches(InstanceDataHeader *header)
+{
+	InstanceDataHeaderVk *h = getVkHeader(header);
+	if(h->pnState == 0)
+		buildPatches(header);
+	return h->pnState > 0;
 }
 
 void

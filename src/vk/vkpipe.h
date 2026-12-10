@@ -28,7 +28,16 @@ struct InstanceDataHeaderVk : InstanceDataHeader
 	RtBlas     *blas;	// nil until an atomic is added to a frame
 	uint32      rtSerial;	// new for every vertex buffer
 	uint32      rtId;	// new for every header, reinstancing keeps it
+	// the pn triangles' patches (getPatches), made on their first draw
+	VkBuf       pnIbo;
+	uint32     *pnOffsets;	// numMeshes+1, a mesh's patches in indices into pnIbo
+	int32       pnState;	// 0 not made yet, 1 made, -1 none
 };
+
+// a pn triangle's control points: the triangle, then for each edge i to i+1 the vertices of
+// the triangle across it at the same two positions, or its own at i+1 and i where there's none,
+// then for each edge the third vertex of the triangle across it, or its own
+enum { TESS_PATCH_SIZE = 12 };
 
 inline InstanceDataHeaderVk *getVkHeader(InstanceDataHeader *header) { return (InstanceDataHeaderVk*)header; }
 
@@ -41,6 +50,8 @@ void uploadBuffer(VkBuf *buf, void *data, uint32 size);
 void deleteBuffer(VkBuf *buf);	// deferred until the frame retires
 // with ray queries, buffers are acceleration structure build inputs
 VkDeviceAddress getBufferAddress(VkBuf *buf);
+// makes the header's patches if they aren't yet, false if it has none
+bool32 getPatches(InstanceDataHeader *header);
 
 #endif
 

@@ -8,7 +8,7 @@
 // the sun's shadow, the ambient occlusion and the lights at half resolution, for one pixel of each 2x2 block of the
 // camera's depth (BlockPixel). r is how lit it is by the sun, g the distance from the camera that rtshadow.frag
 // upsamples by, b how unoccluded it is, a how much sun gets through the clouds. the second target is the colour of
-// the lights that reach it, a how far along the view the air in the sun was. the rays turn every frame, rtaccum.frag
+// the lights that reach it, a how far along the view the air in the sun was. the rays turn every frame, rtaccum.comp
 // gathers the frames: the sun and the lights have a size, their shadows soften away from what casts them
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
@@ -25,29 +25,15 @@ layout(set = 0, binding = 4) uniform sampler u_alphaSampler;
 // cloudshadow.frag's, below the layer
 layout(set = 0, binding = 9) uniform sampler2D u_cloudShadow;
 
-// keep in sync with RtLight
-struct Light
-{
-	vec4 posRange;
-	vec4 dirSpotCos;
-	vec4 color;
-};
-// keep in sync with MAX_SKIN_BOUNDS in vkrt.cpp
-const int MAX_SKIN_BOUNDS = 32;
-// the skinned instances' bounds, spheres in the world, a radius of 0 ends them. then the lights
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Lights
-{
-	vec4 skins[MAX_SKIN_BOUNDS + 1];
-	Light l[];
-};
+#include "rtlights.glsl"
 
 layout(location = 0) out vec4 fragData;
 layout(location = 1) out vec4 lightData;
 
 const float SKY = 60000.0;
 // the occlusion's rays of a texel. a 4x4 block of texels takes 16 times as many directions, which
-// rtshadow.frag averages
-const int AO_RAYS = 2;
+// rtshadow.frag averages. optimisation: one, rtaccum.comp gathers the frames' turned ones
+const int AO_RAYS = 1;
 const int AO_DIRECTIONS = 16*AO_RAYS;
 // the air the sun shines through: its samples along the view of a texel, a frame. optimisation: one, the frames
 // gather them
@@ -60,6 +46,9 @@ const uint MASK_RIGID = 0x01u;
 const uint MASK_SKINNED = 0x02u;
 // how far the peds occlude, less than the rest: their thin legs, a ray each way, streaked a star round their feet
 const float PED_AO_RADIUS = 0.6;
+// what a light adds at least for its shadow ray to be traced, less it adds unshadowed. optimisation: the rays at
+// the end of its range, where its shadow is too faint to see
+const float LIGHT_SHADOW_MIN = 4.0/255.0;
 
 // opaque ones commit by themselves. only the instances in mask
 float
@@ -291,14 +280,17 @@ main(void)
 			float s = clamp((dot(-to, l.dirSpotCos.xyz) - l.dirSpotCos.w)/(1.0 - l.dirSpotCos.w), 0.0, 1.0);
 			amount *= s*s;
 		}
-		if(amount*max(l.color.r, max(l.color.g, l.color.b)) < 1.0/255.0)
+		float adds = amount*max(l.color.r, max(l.color.g, l.color.b));
+		if(adds < 1.0/255.0)
 			continue;
-		vec3 at = l.posRange.xyz - u_camPos.xyz +
-			DiscPoint(to, vec2(Noise(block, 4.0 + float(i)), Noise(block, 6.0 + float(i))))*u_frame.z - pos;
-		float da = length(at);
-		float tmax = da - max(0.5, l.color.w);
-		if(tmax > 0.0 && Trace(lightOrigin, at/da, tmax, gl_RayFlagsTerminateOnFirstHitEXT) < tmax)
-			continue;
+		if(adds >= LIGHT_SHADOW_MIN){
+			vec3 at = l.posRange.xyz - u_camPos.xyz +
+				DiscPoint(to, vec2(Noise(block, 4.0 + float(i)), Noise(block, 6.0 + float(i))))*u_frame.z - pos;
+			float da = length(at);
+			float tmax = da - max(0.5, l.color.w);
+			if(tmax > 0.0 && Trace(lightOrigin, at/da, tmax, gl_RayFlagsTerminateOnFirstHitEXT) < tmax)
+				continue;
+		}
 		light += l.color.rgb*amount;
 	}
 	lightData = vec4(light, scatter);

@@ -2,7 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 
 // the scene copy's alpha, see sceneCopy in vkrt.cpp: how far each of its pixels is from the camera, SKY where
-// there's nothing. the copy has the camera's viewport's pixels, top row first
+// there's nothing. the copy has the camera's viewport's pixels, top row first. in every channel, sceneDistance's
+// has only red
 
 #include "rtcommon.glsl"
 
@@ -19,5 +20,5 @@ main(void)
 	ivec2 px = ivec2(floor((ndc - u_pixelToNdc.zw)/u_pixelToNdc.xy));
 	px = clamp(px, u_rect.xy, u_rect.xy + u_rect.zw - 1);
 	float depth = Depth(px);
-	fragData = vec4(0.0, 0.0, 0.0, depth >= 1.0 ? SKY : length(Position(px, depth)));
+	fragData = vec4(depth >= 1.0 ? SKY : length(Position(px, depth)));
 }

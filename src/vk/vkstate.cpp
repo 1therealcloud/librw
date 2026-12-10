@@ -24,6 +24,7 @@
 #include "vkraster.h"
 #include "vkshader.h"
 #include "vkstate.h"
+#include "vkpipe.h"
 #include "vktarget.h"
 #include "vkrt.h"
 
@@ -202,6 +203,16 @@ struct PipelineKey {
 static VkFormat curColorFormat, curDepthFormat;
 static uint32 curSamples;
 
+// what reads the uniforms and push constants, the pn triangles' stages with tessellation
+static VkShaderStageFlags
+uniformStages(void)
+{
+	VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	if(vkGlobals.tessellation)
+		stages |= VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+	return stages;
+}
+
 // current vertex layout
 #define MAX_VTX_BINDINGS 5
 // shaders read all of pos..tex1, attributes a layout doesn't have come from a stride 0 buffer of zeroes
@@ -351,11 +362,15 @@ static VkResult
 createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipeline *pipeline)
 {
 	const PipelineKey *key = &rec->key;
-	VkShaderModule vs, fs;
+	VkShaderModule vs, fs, tcs, tes;
 	if(!getShaderModules(key->shader, &vs, &fs))
 		return VK_ERROR_INITIALIZATION_FAILED;
+	// the pn triangles' patches
+	bool32 tess = getShaderTessModules(key->shader, &tcs, &tes);
+	if(tess != (key->topologyClass == 3))
+		return VK_ERROR_INITIALIZATION_FAILED;
 
-	VkPipelineShaderStageCreateInfo stages[2] = {};
+	VkPipelineShaderStageCreateInfo stages[4] = {};
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
 	stages[0].module = vs;
@@ -364,6 +379,23 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 	stages[1].module = fs;
 	stages[1].pName = "main";
+	stages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[2].stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+	stages[2].module = tess ? tcs : VK_NULL_HANDLE;
+	stages[2].pName = "main";
+	stages[3].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[3].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+	stages[3].module = tess ? tes : VK_NULL_HANDLE;
+	stages[3].pName = "main";
+
+	// gl's domain, so the shaders' ccw keeps the triangles' winding
+	VkPipelineTessellationDomainOriginStateCreateInfo domain = {};
+	domain.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO;
+	domain.domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
+	VkPipelineTessellationStateCreateInfo tessState = {};
+	tessState.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+	tessState.pNext = &domain;
+	tessState.patchControlPoints = TESS_PATCH_SIZE;
 
 	VkPipelineVertexInputStateCreateInfo vertexInput = {};
 	vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -376,7 +408,8 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	static VkPrimitiveTopology classTopology[] = {
 		VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
 		VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-		VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+		VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+		VK_PRIMITIVE_TOPOLOGY_PATCH_LIST
 	};
 	VkPipelineInputAssemblyStateCreateInfo inputAssembly = {};
 	inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -450,8 +483,9 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
 	info.pNext = &rendering;
 	info.flags = flags;
-	info.stageCount = 2;
+	info.stageCount = tess ? 4 : 2;
 	info.pStages = stages;
+	info.pTessellationState = tess ? &tessState : nil;
 	info.pVertexInputState = vkGlobals.vertexInputDynamic ? nil : &vertexInput;
 	info.pInputAssemblyState = &inputAssembly;
 	info.pViewportState = &viewport;
@@ -537,7 +571,7 @@ static bool32
 validRecord(const PipelineRecord *rec)
 {
 	const PipelineKey *k = &rec->key;
-	if(!isShaderValid(k->shader) || k->topologyClass > 2 ||
+	if(!isShaderValid(k->shader) || k->topologyClass > 3 ||
 	   ((k->blend>>1) & 0xF) >= nelem(blendMap) || ((k->blend>>5) & 0xF) >= nelem(blendMap))
 		return 0;
 	if(vkGlobals.vertexInputDynamic)
@@ -1381,6 +1415,7 @@ topologyClass(VkPrimitiveTopology t)
 	case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return 0;
 	case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
 	case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return 1;
+	case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: return 3;
 	default: return 2;
 	}
 }
@@ -1535,6 +1570,15 @@ bindPipeline(int shader)
 /*
  * uniforms
  */
+
+void
+setTessParams(const float32 *params)
+{
+	if(memcmp(uniformPush.tessParams, params, sizeof(uniformPush.tessParams)) == 0)
+		return;
+	memcpy(uniformPush.tessParams, params, sizeof(uniformPush.tessParams));
+	pushDirty = 1;
+}
 
 void
 setWorldMatrix(Matrix *mat)
@@ -2135,7 +2179,7 @@ flushUniforms(void)
 		uniformSetDirty = 1;
 	}
 	if(pushDirty){
-		vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		vkCmdPushConstants(cmd, pipelineLayout, uniformStages(),
 			0, sizeof(UniformPush), &uniformPush);
 		pushDirty = 0;
 	}
@@ -2183,7 +2227,7 @@ createLayouts(void)
 		ubinds[i].binding = i;
 		ubinds[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		ubinds[i].descriptorCount = 1;
-		ubinds[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+		ubinds[i].stageFlags = uniformStages();
 	}
 	VkDescriptorSetLayoutCreateInfo linfo = {};
 	linfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -2208,7 +2252,7 @@ createLayouts(void)
 	pinfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	pinfo.setLayoutCount = 2 + rtMainSetLayouts(&setLayouts[2]);
 	pinfo.pSetLayouts = setLayouts;
-	VkPushConstantRange push = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(UniformPush) };
+	VkPushConstantRange push = { uniformStages(), 0, sizeof(UniformPush) };
 	pinfo.pushConstantRangeCount = 1;
 	pinfo.pPushConstantRanges = &push;
 	vkCreatePipelineLayout(vkGlobals.device, &pinfo, nil, &pipelineLayout);
