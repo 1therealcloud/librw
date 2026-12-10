@@ -1,39 +1,206 @@
 #version 450
 
-// a level of the scene copy's hierarchical depth, see sceneCopy in vkrt.cpp: each texel the nearest and the farthest
-// view depth (r, g) under it in the level below, the copy's alpha for the first. the last column and row also take
-// the odd one left over, so every level covers the whole viewport
+// the scene copy's hierarchical depth in one dispatch, see sceneCopy in vkrt.cpp. the first level each pixel's depth
+// along the camera's view (gl's clip w) in r and g, SKY where there's nothing, each texel above the nearest and the
+// farthest (r, g) under it. the last column and row also take the odd one left over, so every level covers the whole
+// viewport. a group makes its tile's levels up to TILE_LEVELS, the last tiles take the pixels left over, the last
+// group done the levels above
 
-// keep in sync with LEVELS_GROUP_SIZE in vkrt.cpp
-layout(local_size_x = 8, local_size_y = 8) in;
+// keep in sync with vkrt.cpp
+layout(local_size_x = 256) in;
+const int SCENE_LEVELS = 8;
+const int TILE_LEVELS = 6;
+// keep in sync with rwvk.h's sceneCopy
+const float SKY = 10000.0;
+// a tile's second and third levels: up to 31 and 15 texels wide
+const int SHARED_LEVEL2 = 31*31;
+const int SHARED_LEVEL3 = 15*15;
 
-layout(set = 0, binding = 0, rgba16f) uniform readonly image2D u_src;
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_dst;
+#ifdef MSAA
+layout(set = 0, binding = 0) uniform sampler2DMS u_depth;
+#else
+layout(set = 0, binding = 0) uniform sampler2D u_depth;
+#endif
+// the last group reads what the others wrote
+layout(set = 0, binding = 1, rg16f) uniform coherent image2D u_levels[SCENE_LEVELS];
+layout(set = 0, binding = 2, std430) coherent buffer Counter {
+	uint u_done;	// groups done, back to 0 by the last
+};
 
 layout(push_constant) uniform Push {
-	int u_first;	// the source is the copy itself
+	mat4 u_invViewProj;	// as rtcommon.glsl's
+	vec4 u_pixelToNdc;
+	ivec4 u_rect;
+	int u_numLevels;
 };
+
+// the levels in turn, level 2 in the first part, 3 in the second, 4 in the first...
+shared vec2 s_ranges[SHARED_LEVEL2 + SHARED_LEVEL3];
+shared bool s_last;
+
+// the depth of the copy's pixel, as scenedist.frag's
+float
+ViewDepth(ivec2 p)
+{
+	// the copy's pixel centre to gl's ndc, then to the camera's pixel
+	vec2 fc = vec2(p) + 0.5;
+	vec2 ndc = vec2(fc.x/float(u_rect.z)*2.0 - 1.0, 1.0 - fc.y/float(u_rect.w)*2.0);
+	ivec2 px = ivec2(floor((ndc - u_pixelToNdc.zw)/u_pixelToNdc.xy));
+	px = clamp(px, u_rect.xy, u_rect.xy + u_rect.zw - 1);
+	float depth = texelFetch(u_depth, px, 0).r;
+	// the inverse's w is 1 over the clip w
+	vec2 pndc = (vec2(px) + 0.5)*u_pixelToNdc.xy + u_pixelToNdc.zw;
+	float w = (u_invViewProj * vec4(pndc, depth*2.0 - 1.0, 1.0)).w;
+	return depth >= 1.0 ? SKY : 1.0/w;
+}
+
+ivec2
+LevelSize(int level)
+{
+	return max(u_rect.zw >> level, ivec2(1));
+}
+
+// the texels of the level below under p
+void
+Under(ivec2 p, int level, out ivec2 lo, out ivec2 hi)
+{
+	ivec2 size = LevelSize(level);
+	ivec2 last = LevelSize(level - 1) - 1;
+	lo = p*2;
+	hi = min(lo + 1, last);
+	if(p.x == size.x - 1)
+		hi.x = last.x;
+	if(p.y == size.y - 1)
+		hi.y = last.y;
+}
+
+// the group's tile's texels of the level, the first and how many
+void
+TileTexels(int level, out ivec2 first, out ivec2 count)
+{
+	ivec2 tiles = LevelSize(TILE_LEVELS);
+	ivec2 tile = ivec2(gl_WorkGroupID.xy);
+	first = tile << (TILE_LEVELS - level);
+	count = mix((tile + 1) << (TILE_LEVELS - level), LevelSize(level), equal(tile, tiles - 1)) - first;
+}
+
+vec2
+Merge(vec2 a, vec2 b)
+{
+	return vec2(min(a.x, b.x), max(a.y, b.y));
+}
+
+// constant indices, without the dynamic indexing feature
+void
+Store(int level, ivec2 p, vec2 range)
+{
+	vec4 v = vec4(range, 0.0, 0.0);
+	switch(level){
+	case 0: imageStore(u_levels[0], p, v); break;
+	case 1: imageStore(u_levels[1], p, v); break;
+	case 2: imageStore(u_levels[2], p, v); break;
+	case 3: imageStore(u_levels[3], p, v); break;
+	case 4: imageStore(u_levels[4], p, v); break;
+	case 5: imageStore(u_levels[5], p, v); break;
+	case 6: imageStore(u_levels[6], p, v); break;
+	case 7: imageStore(u_levels[7], p, v); break;
+	}
+}
+
+// what the last group reads, the levels from TILE_LEVELS up
+vec2
+Load(int level, ivec2 p)
+{
+	if(level == 6)
+		return imageLoad(u_levels[6], p).rg;
+	return imageLoad(u_levels[7], p).rg;
+}
 
 void
 main(void)
 {
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 dstSize = imageSize(u_dst);
-	if(any(greaterThanEqual(p, dstSize)))
-		return;
-	ivec2 last = imageSize(u_src) - 1;
-	ivec2 lo = p*2;
-	ivec2 hi = min(lo + 1, last);
-	if(p.x == dstSize.x - 1)
-		hi.x = last.x;
-	if(p.y == dstSize.y - 1)
-		hi.y = last.y;
-	vec2 range = vec2(3.0e38, 0.0);
-	for(int y = lo.y; y <= hi.y; y++)
-		for(int x = lo.x; x <= hi.x; x++){
-			vec4 t = imageLoad(u_src, ivec2(x, y));
-			vec2 r = u_first != 0 ? t.aa : t.rg;
-			range = vec2(min(range.x, r.x), max(range.y, r.y));
+	const vec2 EMPTY = vec2(3.0e38, 0.0);
+	int t = int(gl_LocalInvocationIndex);
+
+	// the first three levels: a thread a texel of the third
+	ivec2 first, count;
+	TileTexels(2, first, count);
+	for(int i = t; i < count.x*count.y; i += 256){
+		ivec2 p2 = first + ivec2(i % count.x, i / count.x);
+		ivec2 lo1, hi1;
+		Under(p2, 2, lo1, hi1);
+		vec2 r2 = EMPTY;
+		for(int y1 = lo1.y; y1 <= hi1.y; y1++)
+			for(int x1 = lo1.x; x1 <= hi1.x; x1++){
+				ivec2 p1 = ivec2(x1, y1);
+				ivec2 lo0, hi0;
+				Under(p1, 1, lo0, hi0);
+				vec2 r1 = EMPTY;
+				for(int y0 = lo0.y; y0 <= hi0.y; y0++)
+					for(int x0 = lo0.x; x0 <= hi0.x; x0++){
+						float d = ViewDepth(ivec2(x0, y0));
+						Store(0, ivec2(x0, y0), vec2(d));
+						r1 = Merge(r1, vec2(d));
+					}
+				if(u_numLevels > 1)
+					Store(1, p1, r1);
+				r2 = Merge(r2, r1);
+			}
+		if(u_numLevels > 2)
+			Store(2, p2, r2);
+		s_ranges[i] = r2;
+	}
+
+	// the rest of the tile's from the one below in shared memory
+	for(int level = 3; level <= TILE_LEVELS; level++){
+		barrier();
+		int src = (level & 1) != 0 ? 0 : SHARED_LEVEL2;
+		int dst = (level & 1) != 0 ? SHARED_LEVEL2 : 0;
+		ivec2 firstBelow, countBelow;
+		TileTexels(level - 1, firstBelow, countBelow);
+		TileTexels(level, first, count);
+		for(int i = t; i < count.x*count.y; i += 256){
+			ivec2 p = first + ivec2(i % count.x, i / count.x);
+			ivec2 lo, hi;
+			Under(p, level, lo, hi);
+			lo -= firstBelow;
+			hi -= firstBelow;
+			vec2 r = EMPTY;
+			for(int y = lo.y; y <= hi.y; y++)
+				for(int x = lo.x; x <= hi.x; x++)
+					r = Merge(r, s_ranges[src + y*countBelow.x + x]);
+			if(u_numLevels > level)
+				Store(level, p, r);
+			s_ranges[dst + i] = r;
 		}
-	imageStore(u_dst, p, vec4(range, 0.0, 0.0));
+	}
+
+	if(u_numLevels <= TILE_LEVELS + 1)
+		return;
+	// the tile's last level is seen by the last group before the count is
+	memoryBarrierImage();
+	barrier();
+	if(t == 0)
+		s_last = atomicAdd(u_done, 1u) == uint(LevelSize(TILE_LEVELS).x*LevelSize(TILE_LEVELS).y) - 1u;
+	barrier();
+	if(!s_last)
+		return;
+	memoryBarrierImage();
+	for(int level = TILE_LEVELS + 1; level < u_numLevels; level++){
+		ivec2 size = LevelSize(level);
+		for(int i = t; i < size.x*size.y; i += 256){
+			ivec2 p = ivec2(i % size.x, i / size.x);
+			ivec2 lo, hi;
+			Under(p, level, lo, hi);
+			vec2 r = EMPTY;
+			for(int y = lo.y; y <= hi.y; y++)
+				for(int x = lo.x; x <= hi.x; x++)
+					r = Merge(r, Load(level - 1, ivec2(x, y)));
+			Store(level, p, r);
+		}
+		memoryBarrierImage();
+		barrier();
+	}
+	if(t == 0)
+		u_done = 0u;
 }

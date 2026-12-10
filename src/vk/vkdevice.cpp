@@ -50,6 +50,23 @@ VkGlobals vkGlobals;
 TracyVkCtx tracyCtx;
 VkCaps vkCaps;
 
+#ifdef TRACY_ENABLE
+ProfileZone::ProfileZone(const char *name)
+{
+	size_t len = strlen(name);
+	cpu = new tracy::ScopedZone(0, "", 0, name, len, name, len, 0);
+	gpu = nil;
+	if(tracyCtx && vkGlobals.frameStarted)
+		gpu = new tracy::VkCtxScope(tracyCtx, 0, "", 0, name, len, name, len, vkGlobals.cmd, true);
+}
+
+ProfileZone::~ProfileZone(void)
+{
+	delete (tracy::VkCtxScope*)gpu;
+	delete (tracy::ScopedZone*)cpu;
+}
+#endif
+
 // the swapchain can be kept out of the driver's exclusive fullscreen (VK_EXT_full_screen_exclusive)
 static bool32 fullScreenExclusiveControl;
 
@@ -2120,6 +2137,13 @@ startVulkan(void)
 		VkPhysicalDeviceFeatures tf = {};
 		tf.tessellationShader = VK_TRUE;
 		vkGlobals.tessellation = phys.enable_features_if_present(tf);
+	}
+	// the occlusion's blend skips the sky by its depth where we have it
+	vkGlobals.depthBounds = 0;
+	if(avail.depthBounds){
+		VkPhysicalDeviceFeatures bf = {};
+		bf.depthBounds = VK_TRUE;
+		vkGlobals.depthBounds = phys.enable_features_if_present(bf);
 	}
 	// vertex layouts out of the pipeline key where we have it
 	VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT };

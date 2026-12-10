@@ -110,7 +110,8 @@ enum {
 
 	BINDING_TEX0 = 0,
 	BINDING_TEX1 = 1,
-	NUM_TEXTURE_BINDINGS = 2
+	BINDING_TEX2 = 2,	// the scene copy's depth levels of the screen space reflections
+	NUM_TEXTURE_BINDINGS = 3
 };
 
 bool32 openShaders(void);

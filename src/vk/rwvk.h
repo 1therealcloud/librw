@@ -64,6 +64,20 @@ void setOverlayCallback(void (*cb)(VkCommandBuffer cmd));
 // wait until unlockQueue
 void lockQueue(void);
 void unlockQueue(void);
+
+// a tracy zone over its scope, on the cpu and in the frame's commands, for the game's passes. nothing without
+// TRACY_ENABLE
+struct ProfileZone
+{
+#ifdef TRACY_ENABLE
+	void *cpu;
+	void *gpu;
+	ProfileZone(const char *name);
+	~ProfileZone(void);
+#else
+	ProfileZone(const char *name) {}
+#endif
+};
 #endif
 
 // nvidia reflex, VK_NV_low_latency2. all of it does nothing without the extension
@@ -209,13 +223,16 @@ void cloudsRender(bool32 high);
 // how much of the light from dir gets through the layer set to the camera, 1 without it
 float32 cloudsTransmittance(V3d dir);
 
-// a copy of what the current camera drew, for reflections in the next frame: its colour, and in alpha its depth
-// along the camera's view (gl's clip w), 10000 where there's nothing. its mip levels above the first are the
-// depth's hierarchy, each texel the nearest and farthest depth (red, green) of the viewport's pixels under it,
-// for texelFetch. a half float camera texture of the camera's viewport, top row first, that stays librw's until
-// the engine closes. once a frame, after the scene and before the 2d. nil if it can't, it works without ray queries
+// a copy of what the current camera drew, for reflections in the next frame: its colour, in the camera's format
+// where it can be. sceneCopyLevels' are its depth along the camera's view (gl's clip w), 10000 where there's nothing,
+// in red and green of the first mip level, and the depth's hierarchy in the ones above, each texel the nearest and
+// farthest depth (red, green) of the viewport's pixels under it, half floats for texelFetch. camera textures of the
+// camera's viewport, top row first, that stay librw's until the engine closes. once a frame, after the scene and
+// before the 2d. nil if it can't, it works without ray queries
 bool32 sceneCopySupported(void);
 Raster *sceneCopy(void);
+// the last sceneCopy's levels, nil before the first
+Raster *sceneCopyLevels(void);
 // how far each pixel is from the camera (no colour), 10000 where there's nothing, in its only channel, red, of the
 // current camera as it is now, for soft particles: made by the frame's first call, after the opaque scene, the later
 // ones of the frame return it. nil if it can't

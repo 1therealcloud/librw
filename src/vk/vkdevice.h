@@ -102,6 +102,8 @@ struct VkGlobals
 	bool32 rayQuery;
 	// tessellationShader, the curved triangles (setupTessellation)
 	bool32 tessellation;
+	// depthBounds, the occlusion's blend's test
+	bool32 depthBounds;
 	// VK_NV_low_latency2 with present ids, nvidia reflex
 	bool32 lowLatency;
 

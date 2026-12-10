@@ -449,17 +449,17 @@ resizeZbuffer(Raster *raster)
 	return 1;
 }
 
-// a camera texture with half float channels, librw's own (sceneCopy), or one (sceneDistance).
-// it's sampled and rendered into, blits fill its colour. its levels, if more than one, are written as storage
+// a camera texture librw fills: the scene copy's colour and its depth's levels (sceneCopy), the distance
+// (sceneDistance)
 static bool
-createFloatImage(Raster *raster, bool32 single, int32 levels)
+createCopyImage(Raster *raster, VkFormat format, int32 levels, VkImageUsageFlags usage)
 {
 	VkRaster *natras = GETVKRASTEREXT(raster);
 	int32 maxLevels = calcNumMips(raster->width, raster->height);
-	natras->format = single ? VK_FORMAT_R16_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
+	natras->format = format;
 	natras->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-	natras->hasAlpha = !single;
-	natras->bpp = single ? 2 : 8;
+	natras->hasAlpha = 1;
+	natras->bpp = format == VK_FORMAT_R16_SFLOAT ? 2 : format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
 	natras->autogenMipmap = 0;
 	natras->numMips = levels < 1 ? 1 : levels < maxLevels ? levels : maxLevels;
 	natras->fboMate = nil;
@@ -467,18 +467,17 @@ createFloatImage(Raster *raster, bool32 single, int32 levels)
 	raster->originalWidth = raster->width;
 	raster->originalHeight = raster->height;
 	raster->originalStride = raster->stride;
-	return createImage(raster, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-		VK_IMAGE_USAGE_TRANSFER_DST_BIT | (levels > 1 ? VK_IMAGE_USAGE_STORAGE_BIT : 0));
+	return createImage(raster, usage | VK_IMAGE_USAGE_SAMPLED_BIT);
 }
 
 Raster*
-createFloatCameraTexture(int32 width, int32 height, bool32 single, int32 levels)
+createCopyCameraTexture(int32 width, int32 height, VkFormat format, int32 levels, VkImageUsageFlags usage)
 {
 	Raster *raster = Raster::create(width, height, 64, Raster::C8888 | Raster::CAMERATEXTURE | Raster::DONTALLOCATE,
 		PLATFORM_VULKAN);
 	if(raster == nil)
 		return nil;
-	if(!createFloatImage(raster, single, levels)){
+	if(!createCopyImage(raster, format, levels, usage)){
 		raster->destroy();
 		return nil;
 	}
@@ -487,17 +486,18 @@ createFloatCameraTexture(int32 width, int32 height, bool32 single, int32 levels)
 }
 
 bool32
-resizeFloatCameraTexture(Raster *raster, int32 width, int32 height, int32 levels)
+resizeCopyCameraTexture(Raster *raster, int32 width, int32 height, VkFormat format, int32 levels,
+	VkImageUsageFlags usage)
 {
 	VkRaster *natras = GETVKRASTEREXT(raster);
-	if(natras->image && natras->imageWidth == width && natras->imageHeight == height)
+	if(natras->image && natras->imageWidth == width && natras->imageHeight == height && natras->format == format)
 		return 1;
 	// frames in flight keep the old one
 	destroyImage(natras);
 	rasterReplaced(raster);
 	raster->width = width;
 	raster->height = height;
-	return createFloatImage(raster, natras->format == VK_FORMAT_R16_SFLOAT, levels);
+	return createCopyImage(raster, format, levels, usage);
 }
 
 #endif

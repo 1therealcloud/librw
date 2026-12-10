@@ -87,6 +87,13 @@ Noise(ivec2 block, float k)
 	return fract(52.9829189*fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
+// a point of 0 to 1 squares, the second of the pattern turned: two of the same one fell on a line
+vec2
+Noise2(ivec2 block, float k)
+{
+	return vec2(Noise(block, k), Noise(block.yx, k + 1.0));
+}
+
 // any two directions square to axis
 void
 Basis(vec3 axis, out vec3 t, out vec3 b)
@@ -176,7 +183,7 @@ Scatter(ivec2 block, vec3 pos, float dist)
 	float lit = 0.0;
 	for(int i = 0; i < SCATTER_STEPS; i++){
 		float t = len*(float(i) + Noise(block, 8.0 + float(i)))/float(SCATTER_STEPS);
-		vec2 r = vec2(Noise(block, 10.0 + float(i)), Noise(block, 12.0 + float(i)));
+		vec2 r = Noise2(block, 10.0 + float(i));
 		vec3 sun = normalize(u_sun.xyz + DiscPoint(u_sun.xyz, r)*u_frame.y);
 		if(Trace(u_camPos.xyz + dir*t, sun, range, gl_RayFlagsTerminateOnFirstHitEXT) >= range)
 			lit += 1.0;
@@ -223,7 +230,7 @@ main(void)
 	// towards a point of the sun's disc. optimisation: not where the clouds let no sun through, rtshadow.frag
 	// scales the casters' shadow by them
 	float lit = 1.0;
-	vec3 sun = normalize(u_sun.xyz + DiscPoint(u_sun.xyz, vec2(Noise(block, 0.0), Noise(block, 1.0)))*u_frame.y);
+	vec3 sun = normalize(u_sun.xyz + DiscPoint(u_sun.xyz, Noise2(block, 0.0))*u_frame.y);
 	if(amount > 0.0 && clouds >= 1.0/255.0 && Trace(origin, sun, range, gl_RayFlagsTerminateOnFirstHitEXT) < range)
 		lit = 1.0 - amount;
 
@@ -240,7 +247,7 @@ main(void)
 	Lights ls = Lights(u_lights);
 	int first = ((block.x & 3) + (block.y & 3)*4) ^ (int(u_frame.x)*AO_SWAP & 15);
 	// the same turn over the block, so its directions stay spread
-	vec2 turn = vec2(Noise(block >> 2, 2.0), Noise(block >> 2, 3.0));
+	vec2 turn = Noise2(block >> 2, 2.0);
 	if(aoAmount > 0.0){
 		float r = min(PED_AO_RADIUS, u_ao.y);
 		// optimisation: the skinned ones' rays only where they can reach one
@@ -303,7 +310,7 @@ main(void)
 			continue;
 		if(adds >= LIGHT_SHADOW_MIN){
 			vec3 at = l.posRange.xyz - u_camPos.xyz +
-				DiscPoint(to, vec2(Noise(block, 4.0 + float(i)), Noise(block, 6.0 + float(i))))*u_frame.z - pos;
+				DiscPoint(to, Noise2(block, 4.0 + float(i)))*u_frame.z - pos;
 			float da = length(at);
 			float tmax = da - max(0.5, l.color.w);
 			if(tmax > 0.0 && Trace(lightOrigin, at/da, tmax, gl_RayFlagsTerminateOnFirstHitEXT) < tmax)

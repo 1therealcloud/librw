@@ -21,8 +21,14 @@ const float THIN = 0.3;
 const float PI = 3.14159265;
 const float HALF_PI = 1.57079633;
 
-// bayer order, so any 2x2 has slices spread over the half turn, rtshadow.frag weighs only part of the block at edges
-const int BAYER[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+// bayer order, so any 2x2 has slices spread over the half turn, rtshadow.frag weighs only part of the block at edges.
+// optimisation: from the bits, not a runtime indexed array
+int
+Bayer(ivec2 p)
+{
+	int a = p.x ^ p.y;
+	return (a & 1) << 3 | (p.y & 1) << 2 | (a & 2) | (p.y >> 1 & 1);
+}
 
 // Position between pixels
 vec3
@@ -74,11 +80,11 @@ main(void)
 		fragData = vec4(1.0, dist, 1.0, 0.0);
 		return;
 	}
-	int k = (block.x & 3) + (block.y & 3)*4;
+	ivec2 k = block & 3;
 	// the slice over half a turn, both sides marched. the steps' jitter from the transposed place, so neighbouring
 	// slices differ
-	float phi = (float(BAYER[k]) + 0.5)*(PI/16.0);
-	float jitter = (float(BAYER[(k >> 2) + (k & 3)*4]) + 0.5)/16.0;
+	float phi = (float(Bayer(k)) + 0.5)*(PI/16.0);
+	float jitter = (float(Bayer(k.yx)) + 0.5)/16.0;
 	vec2 dir = vec2(cos(phi), sin(phi));
 
 	// the slice's plane through the view and the screen's direction, its axis square to it

@@ -42,6 +42,9 @@ variants = [
 	("rtshadow_msaa_frag", "rtshadow.frag", ["-DMSAA"]),
 	("rtshadow_lights_frag", "rtshadow.frag", ["-DLIGHTS"]),
 	("rtshadow_lights_msaa_frag", "rtshadow.frag", ["-DLIGHTS", "-DMSAA"]),
+	# the screen space occlusion's blend alone
+	("rtshadow_ao_frag", "rtshadow.frag", ["-DAO_ONLY"]),
+	("rtshadow_ao_msaa_frag", "rtshadow.frag", ["-DAO_ONLY", "-DMSAA"]),
 	("rtaccum_comp", "rtaccum.comp", []),
 	("rtscatter_frag", "rtscatter.frag", []),
 	("rtscatter_msaa_frag", "rtscatter.frag", ["-DMSAA"]),
@@ -60,17 +63,18 @@ variants = [
 	# the screen space occlusion's ground truth estimator
 	("gtao_frag", "gtao.frag", []),
 	("gtao_msaa_frag", "gtao.frag", ["-DMSAA"]),
-	# the scene copy's distance
+	# the scene's distance, the scene copy's depth levels
 	("scenedist_frag", "scenedist.frag", []),
 	("scenedist_msaa_frag", "scenedist.frag", ["-DMSAA"]),
-	("scenedepth_frag", "scenedist.frag", ["-DVIEW_DEPTH"]),
-	("scenedepth_msaa_frag", "scenedist.frag", ["-DVIEW_DEPTH", "-DMSAA"]),
 	("scenelevels_comp", "scenelevels.comp", []),
+	("scenelevels_msaa_comp", "scenelevels.comp", ["-DMSAA"]),
 	# the cloud layer
 	("clouds_frag", "clouds.frag", []),
 	("clouds_msaa_frag", "clouds.frag", ["-DMSAA"]),
 	("clouds_high_frag", "clouds.frag", ["-DHIGH"]),
 	("clouds_high_msaa_frag", "clouds.frag", ["-DHIGH", "-DMSAA"]),
+	("cloudsresolve_frag", "cloudsresolve.frag", []),
+	("cloudsresolve_msaa_frag", "cloudsresolve.frag", ["-DMSAA"]),
 	("cloudsblend_frag", "cloudsblend.frag", []),
 	("cloudshadow_frag", "cloudshadow.frag", []),
 ]

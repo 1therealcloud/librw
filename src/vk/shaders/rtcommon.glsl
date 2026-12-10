@@ -115,11 +115,23 @@ BlockPixel(ivec2 block, out ivec2 px)
 	ivec2 base = u_rect.xy + block*2;
 	ivec2 last = u_rect.xy + u_rect.zw - 1;
 	bool far = ((block.x ^ block.y) & 1) != 0;
+#ifndef MSAA
+	// optimisation: one gather, past the viewport's last row or column that one's read again as the fetches would
+	vec4 g = textureGather(u_depth, vec2(base + 1)/vec2(textureSize(u_depth, 0)), 0);
+	bvec2 edge = greaterThan(base + 1, last);
+	vec2 row0 = vec2(g.w, edge.x ? g.w : g.z);
+	vec2 row1 = edge.x ? g.xx : g.xy;
+	vec4 ds = vec4(row0, edge.y ? row0 : row1);
+#endif
 	px = base;
 	float depth = far ? -1.0 : 2.0;
 	for(int i = 0; i < 4; i++){
 		ivec2 p = min(base + ivec2(i & 1, i >> 1), last);
+#ifdef MSAA
 		float d = Depth(p);
+#else
+		float d = ds[i];
+#endif
 		if(d < 1.0 && (far ? d > depth : d < depth)){
 			depth = d;
 			px = p;
