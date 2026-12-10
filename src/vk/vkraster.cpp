@@ -81,6 +81,8 @@ createImage(Raster *raster, VkImageUsageFlags usage)
 		return false;
 	}
 	natras->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	natras->imageWidth = raster->width;
+	natras->imageHeight = raster->height;
 
 	VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 	vci.image = natras->image;
@@ -428,6 +430,23 @@ rasterCreateZbuffer(Raster *raster)
 	                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
 		return nil;
 	return raster;
+}
+
+// a camera's z raster changes size with the window, the image has to follow.
+// returns 1 if it got a new one
+bool32
+resizeZbuffer(Raster *raster)
+{
+	VkRaster *natras = GETVKRASTEREXT(raster);
+	if(raster->type != Raster::ZBUFFER || natras->image == VK_NULL_HANDLE ||
+	   raster->width <= 0 || raster->height <= 0 ||
+	   natras->imageWidth == raster->width && natras->imageHeight == raster->height)
+		return 0;
+	// frames in flight keep the old one
+	destroyImage(natras);
+	rasterReplaced(raster);
+	rasterCreateZbuffer(raster);
+	return 1;
 }
 
 #endif

@@ -159,7 +159,9 @@ setFrameBuffer(Camera *cam)
 	assert(fb);
 	assert(fb->type == Raster::CAMERA || fb->type == Raster::CAMERATEXTURE);
 
-	if(rendering && (target.fb == nil || target.fb->parent != fb || target.zb != zb))
+	// the window was resized since the z raster's image was made
+	bool32 resized = zb && resizeZbuffer(zb);
+	if(rendering && (resized || target.fb == nil || target.fb->parent != fb || target.zb != zb))
 		endRendering();
 
 	target.fb = cam->frameBuffer;
@@ -548,10 +550,16 @@ swapDepth(void)
 	natzb->alloc = savedDepth.alloc;
 	natzb->view = savedDepth.view;
 	natzb->layout = savedDepth.layout;
+	int32 width = natzb->imageWidth;
+	int32 height = natzb->imageHeight;
+	natzb->imageWidth = savedDepth.extent.width;
+	natzb->imageHeight = savedDepth.extent.height;
 	savedDepth.image = image;
 	savedDepth.alloc = alloc;
 	savedDepth.view = view;
 	savedDepth.layout = layout;
+	savedDepth.extent.width = width;
+	savedDepth.extent.height = height;
 	// the frame's commands so far used the old one, both are kept until it's done
 	natzb->useSerial = recordSerial;
 	target.depthView = natzb->view;
@@ -567,9 +575,10 @@ saveDepth(void)
 		return 0;
 	VkRaster *natzb = GETVKRASTEREXT(target.zb);
 	VkExtent2D extent = target.extent;
+	// all of the image, that may not have the raster's size yet
 	if(target.samples == 1){
-		extent.width = target.zb->width;
-		extent.height = target.zb->height;
+		extent.width = natzb->imageWidth;
+		extent.height = natzb->imageHeight;
 	}
 	if((target.samples > 1 && vkGlobals.msaaDepth == VK_NULL_HANDLE) ||
 	   natzb->image == VK_NULL_HANDLE || natzb->numMips != 1 ||

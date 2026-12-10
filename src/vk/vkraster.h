@@ -13,6 +13,9 @@ struct VkRaster
 	VkImageAspectFlags aspect;
 	int32 bpp;	// bytes per pixel of locked data
 	int32 numMips;	// mips in the vulkan image, can be > numLevels with autogen
+	// size of the image, the app resizes a camera's z raster by its width and height
+	int32 imageWidth;
+	int32 imageHeight;
 
 	bool isCompressed;
 	bool hasAlpha;
@@ -51,6 +54,7 @@ extern int32 nativeRasterOffset;
 void registerNativeRaster(void);
 bool hasStencil(VkFormat fmt);
 void transitionRaster(VkCommandBuffer cmd, Raster *raster, VkImageLayout layout);
+bool32 resizeZbuffer(Raster *raster);
 
 Raster *rasterCreate(Raster *raster);
 uint8 *rasterLock(Raster*, int32 level, int32 lockMode);
