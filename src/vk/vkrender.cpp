@@ -185,8 +185,9 @@ deleteBuffer(VkBuf *buf)
  * vertex input
  */
 
-// current bindings, rebound when the command buffer changes (e.g. after a submit)
-static VkCommandBuffer bindCmd;
+// current bindings, rebound in a new recording. submitAndWait restarts
+// the same command buffer, so the handle can't tell, the serial can
+static uint32 bindSerial;
 static VkBuffer bindBufs[2];
 static VkDeviceSize bindOffsets[2];
 static int bindNum;
@@ -199,7 +200,7 @@ static void
 bindVertexInput(void)
 {
 	VkCommandBuffer cmd = vkGlobals.cmd;
-	bindCmd = cmd;
+	bindSerial = recordSerial;
 	vkCmdBindVertexBuffers(cmd, 0, bindNum, bindBufs, bindOffsets);
 	vkCmdBindIndexBuffer(cmd, bindIbo, 0, VK_INDEX_TYPE_UINT16);
 }
@@ -257,7 +258,7 @@ setupVertexInput(InstanceDataHeader *header)
 
 	VkBuffer vbo = getVkHeader(header)->vbo.buffer;
 	VkBuffer nrm = l->numBindings > 1 ? getZeroBuffer() : VK_NULL_HANDLE;
-	if(!dirty && bindCmd == vkGlobals.cmd && bindNum == l->numBindings &&
+	if(!dirty && bindSerial == recordSerial && bindNum == l->numBindings &&
 	   bindBufs[0] == vbo && bindBufs[1] == nrm && bindIbo == getVkHeader(header)->ibo.buffer)
 		return;
 	bindBufs[0] = vbo;
@@ -284,7 +285,7 @@ drawInst_simple(InstanceDataHeader *header, InstanceData *inst)
 {
 	bindPipeline(curShader);
 	flushUniforms();
-	if(bindCmd != vkGlobals.cmd)
+	if(bindSerial != recordSerial)
 		bindVertexInput();
 	vkCmdDrawIndexed(vkGlobals.cmd, inst->numIndex, 1, indexBase + inst->offset/2, vertexBase, 0);
 }
