@@ -2,6 +2,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <thread>
+#include <atomic>
+#include <system_error>
 
 #include "../rwbase.h"
 #include "../rwerror.h"
@@ -42,6 +45,9 @@ namespace vk {
 #include "shaders/spv/rtshadow_lights_msaa_frag.spv.inc"
 #include "shaders/spv/rtshadow_frag.spv.inc"
 #include "shaders/spv/rtshadow_msaa_frag.spv.inc"
+#include "shaders/spv/clouds_frag.spv.inc"
+#include "shaders/spv/clouds_high_frag.spv.inc"
+#include "shaders/spv/cloudsblend_frag.spv.inc"
 
 enum {
 	TLAS_MIN_INSTANCES = 1024,
@@ -56,8 +62,8 @@ enum {
 	WIND_KEEP_FRAMES = 300,
 	// shadow passes of a frame, one per camera
 	MAX_SHADOW_SETS = 8,
-	// color formats, sample counts and with lights or not the pass has a pipeline for
-	MAX_SHADOW_PIPES = 8,
+	// color formats, sample counts and kinds the blends have a pipeline for
+	MAX_SHADOW_PIPES = 12,
 	NUM_LIGHT_STAGES = 3,	// keep in sync with rtshadow.frag
 	// textures of alpha tested casters
 	MAX_TEXTURES = 16384,
@@ -71,7 +77,30 @@ enum {
 	SHADOW_BINDING_TRACE = 3,
 	SHADOW_BINDING_SAMPLER = 4,
 	SHADOW_BINDING_LIGHT = 5,
-	NUM_SHADOW_BINDINGS = 6
+	SHADOW_BINDING_NOISE = 6,
+	NUM_SHADOW_BINDINGS = 7,
+
+	// the clouds' noise, a tile of it on each side
+	CLOUD_NOISE_SIZE = 64
+};
+
+// the clouds' drift wraps at this, keep in sync with clouds.frag
+static const float32 CLOUD_TILE = 6000.0f;
+
+// how the passes' pipelines blend onto their target
+enum PassBlend
+{
+	BLEND_NONE,
+	BLEND_SHADOW,	// what's there scaled by the alpha and lit by the colour
+	BLEND_OVER	// premultiplied, what's there scaled by the alpha
+};
+
+// the blends' pipelines
+enum ShadowPipeKind
+{
+	PIPE_SHADOW,
+	PIPE_LIGHTS,	// with the ray traced lights' image
+	PIPE_CLOUDS
 };
 
 // how far it is lit, the distance and how unoccluded, per 2x2 pixels
@@ -225,7 +254,7 @@ struct RtShadowPipe
 {
 	VkFormat format;
 	uint32 samples;
-	bool32 lights;
+	int32 kind;
 	VkPipeline pipeline;
 };
 
@@ -282,6 +311,9 @@ static VkShaderModule ssaoFrag;
 static VkShaderModule ssaoFragMsaa;
 static VkPipeline tracePipes[2];	// single sampled and multisampled depth
 static VkPipeline ssaoPipes[2];
+static VkShaderModule cloudFrags[2];	// low and high
+static VkShaderModule cloudBlendFrag;
+static VkPipeline cloudPipes[2];
 // the passes over the camera's depth, the ray traced ones too with ray queries
 static bool32 passesOpen;
 static RtShadowPipe shadowPipes[MAX_SHADOW_PIPES];
@@ -300,6 +332,17 @@ static VkImageLayout traceLayout;
 // the ray traced pass's second target
 static RtImage lightImage;
 static VkImageLayout lightLayout;
+// the clouds' noise, made on their first frame
+static RtImage noiseImage;
+// its shape on the cpu, to see how much of the sun gets through
+static uint8 *cloudShape;
+// the layer as it was last drawn, cloudsTransmittance marches through it
+static float32 cloudCamPos[4];
+static float32 cloudThickness;
+static float32 cloudCoverage;
+static bool32 cloudDrawn;
+static VkSampler linearSampler;
+static VkSampler noiseSampler;
 
 // textures of alpha tested casters, a slot per raster from its first use until it goes away
 static VkDescriptorSetLayout textureSetLayout;
@@ -1145,13 +1188,20 @@ closeRt(void)
 	}
 	destroyTraceImage(&traceImage);
 	destroyTraceImage(&lightImage);
+	destroyTraceImage(&noiseImage);
+	rwFree(cloudShape);
+	cloudShape = nil;
+	cloudDrawn = 0;
 	for(int32 i = 0; i < 2; i++){
 		if(tracePipes[i])
 			vkDestroyPipeline(dev, tracePipes[i], nil);
 		if(ssaoPipes[i])
 			vkDestroyPipeline(dev, ssaoPipes[i], nil);
+		if(cloudPipes[i])
+			vkDestroyPipeline(dev, cloudPipes[i], nil);
 		tracePipes[i] = VK_NULL_HANDLE;
 		ssaoPipes[i] = VK_NULL_HANDLE;
+		cloudPipes[i] = VK_NULL_HANDLE;
 	}
 	passesOpen = 0;
 	if(texturePool)
@@ -1181,9 +1231,10 @@ closeRt(void)
 	for(int32 i = 0; i < numShadowPipes; i++)
 		vkDestroyPipeline(dev, shadowPipes[i].pipeline, nil);
 	numShadowPipes = 0;
-	VkShaderModule *mods[9] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa,
-		&shadowFragLights, &shadowFragLightsMsaa, &ssaoFrag, &ssaoFragMsaa };
-	for(int32 i = 0; i < 9; i++){
+	VkShaderModule *mods[12] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa,
+		&shadowFragLights, &shadowFragLightsMsaa, &ssaoFrag, &ssaoFragMsaa, &cloudFrags[0], &cloudFrags[1],
+		&cloudBlendFrag };
+	for(int32 i = 0; i < 12; i++){
 		if(*mods[i])
 			vkDestroyShaderModule(dev, *mods[i], nil);
 		*mods[i] = VK_NULL_HANDLE;
@@ -1196,6 +1247,12 @@ closeRt(void)
 		vkDestroySampler(dev, shadowSampler, nil);
 	if(alphaSampler)
 		vkDestroySampler(dev, alphaSampler, nil);
+	if(linearSampler)
+		vkDestroySampler(dev, linearSampler, nil);
+	if(noiseSampler)
+		vkDestroySampler(dev, noiseSampler, nil);
+	linearSampler = VK_NULL_HANDLE;
+	noiseSampler = VK_NULL_HANDLE;
 	shadowLayout = VK_NULL_HANDLE;
 	shadowSetLayout = VK_NULL_HANDLE;
 	shadowSampler = VK_NULL_HANDLE;
@@ -1297,7 +1354,9 @@ createShadowLayout(void)
 {
 	bool32 rays = vkGlobals.rayQuery;
 	if(!createSampler(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &shadowSampler) ||
-	   !createSampler(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT, &alphaSampler))
+	   !createSampler(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT, &alphaSampler) ||
+	   !createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &linearSampler) ||
+	   !createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, &noiseSampler))
 		return 0;
 
 	static const VkDescriptorType types[NUM_SHADOW_BINDINGS] = {
@@ -1306,12 +1365,13 @@ createShadowLayout(void)
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,	// SHADOW_BINDING_GEOMETRIES
 		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_TRACE
 		VK_DESCRIPTOR_TYPE_SAMPLER,	// SHADOW_BINDING_SAMPLER
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER	// SHADOW_BINDING_LIGHT
+		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_LIGHT
+		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER	// SHADOW_BINDING_NOISE
 	};
 	VkDescriptorSetLayoutBinding binds[NUM_SHADOW_BINDINGS] = {};
 	uint32 numBinds = 0;
 	for(int32 i = 0; i < NUM_SHADOW_BINDINGS; i++){
-		if(!rays && i != SHADOW_BINDING_DEPTH && i != SHADOW_BINDING_TRACE)
+		if(!rays && i != SHADOW_BINDING_DEPTH && i != SHADOW_BINDING_TRACE && i != SHADOW_BINDING_NOISE)
 			continue;
 		VkDescriptorSetLayoutBinding *b = &binds[numBinds++];
 		b->binding = i;
@@ -1353,13 +1413,16 @@ createShadowLayout(void)
 		createModule(ssao_frag_spv, sizeof(ssao_frag_spv), &ssaoFrag) &&
 		createModule(ssao_msaa_frag_spv, sizeof(ssao_msaa_frag_spv), &ssaoFragMsaa) &&
 		createModule(rtshadow_frag_spv, sizeof(rtshadow_frag_spv), &shadowFrag) &&
-		createModule(rtshadow_msaa_frag_spv, sizeof(rtshadow_msaa_frag_spv), &shadowFragMsaa);
+		createModule(rtshadow_msaa_frag_spv, sizeof(rtshadow_msaa_frag_spv), &shadowFragMsaa) &&
+		createModule(clouds_frag_spv, sizeof(clouds_frag_spv), &cloudFrags[0]) &&
+		createModule(clouds_high_frag_spv, sizeof(clouds_high_frag_spv), &cloudFrags[1]) &&
+		createModule(cloudsblend_frag_spv, sizeof(cloudsblend_frag_spv), &cloudBlendFrag);
 }
 
 // a full screen triangle. the half resolution passes write their own images, the shadow blends
 // onto the camera's
 static VkPipeline
-createPassPipeline(VkShaderModule frag, const VkFormat *formats, uint32 numColors, uint32 samples, bool32 blend)
+createPassPipeline(VkShaderModule frag, const VkFormat *formats, uint32 numColors, uint32 samples, int32 blend)
 {
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1383,18 +1446,20 @@ createPassPipeline(VkShaderModule frag, const VkFormat *formats, uint32 numColor
 	rs.lineWidth = 1.0f;
 	VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 	ms.rasterizationSamples = (VkSampleCountFlagBits)samples;
-	// what's there scaled: by the alpha, darkened where shadowed and occluded, and lit by the
-	// colour, the lights reaching it. alpha stays
+	// what's there scaled by the alpha: for the shadow darkened where shadowed and occluded, and
+	// lit by the colour, the lights reaching it, for the clouds under them. alpha stays
 	VkPipelineColorBlendAttachmentState att[2] = {};
 	for(uint32 i = 0; i < numColors; i++){
-		att[i].blendEnable = blend;
-		att[i].srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+		att[i].blendEnable = blend != BLEND_NONE;
+		att[i].srcColorBlendFactor = blend == BLEND_OVER ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_DST_COLOR;
 		att[i].dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
 		att[i].colorBlendOp = VK_BLEND_OP_ADD;
 		att[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
 		att[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 		att[i].alphaBlendOp = VK_BLEND_OP_ADD;
 		att[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+		if(blend == BLEND_NONE)
+			att[i].colorWriteMask |= VK_COLOR_COMPONENT_A_BIT;
 	}
 	VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
 	cb.attachmentCount = numColors;
@@ -1430,7 +1495,7 @@ getTracePipeline(bool32 msaa)
 {
 	if(tracePipes[msaa] == VK_NULL_HANDLE){
 		static const VkFormat formats[2] = { TRACE_FORMAT, LIGHT_FORMAT };
-		tracePipes[msaa] = createPassPipeline(msaa ? traceFragMsaa : traceFrag, formats, 2, 1, 0);
+		tracePipes[msaa] = createPassPipeline(msaa ? traceFragMsaa : traceFrag, formats, 2, 1, BLEND_NONE);
 	}
 	return tracePipes[msaa];
 }
@@ -1439,28 +1504,39 @@ static VkPipeline
 getSsaoPipeline(bool32 msaa)
 {
 	if(ssaoPipes[msaa] == VK_NULL_HANDLE)
-		ssaoPipes[msaa] = createPassPipeline(msaa ? ssaoFragMsaa : ssaoFrag, &TRACE_FORMAT, 1, 1, 0);
+		ssaoPipes[msaa] = createPassPipeline(msaa ? ssaoFragMsaa : ssaoFrag, &TRACE_FORMAT, 1, 1, BLEND_NONE);
 	return ssaoPipes[msaa];
 }
 
-// lights: with the ray traced lights' image
 static VkPipeline
-getShadowPipeline(VkFormat format, uint32 samples, bool32 lights)
+getCloudPipeline(bool32 high)
+{
+	if(cloudPipes[high] == VK_NULL_HANDLE)
+		cloudPipes[high] = createPassPipeline(cloudFrags[high], &TRACE_FORMAT, 1, 1, BLEND_NONE);
+	return cloudPipes[high];
+}
+
+static VkPipeline
+getShadowPipeline(VkFormat format, uint32 samples, int32 kind)
 {
 	for(int32 i = 0; i < numShadowPipes; i++)
-		if(shadowPipes[i].format == format && shadowPipes[i].samples == samples && shadowPipes[i].lights == lights)
+		if(shadowPipes[i].format == format && shadowPipes[i].samples == samples && shadowPipes[i].kind == kind)
 			return shadowPipes[i].pipeline;
 	if(numShadowPipes >= MAX_SHADOW_PIPES)
 		return VK_NULL_HANDLE;
-	VkShaderModule frag = lights ? (samples > 1 ? shadowFragLightsMsaa : shadowFragLights) :
-		(samples > 1 ? shadowFragMsaa : shadowFrag);
-	VkPipeline pipeline = createPassPipeline(frag, &format, 1, samples, 1);
+	VkShaderModule frag;
+	switch(kind){
+	case PIPE_LIGHTS: frag = samples > 1 ? shadowFragLightsMsaa : shadowFragLights; break;
+	case PIPE_CLOUDS: frag = cloudBlendFrag; break;
+	default: frag = samples > 1 ? shadowFragMsaa : shadowFrag; break;
+	}
+	VkPipeline pipeline = createPassPipeline(frag, &format, 1, samples, kind == PIPE_CLOUDS ? BLEND_OVER : BLEND_SHADOW);
 	if(pipeline == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 	RtShadowPipe *p = &shadowPipes[numShadowPipes++];
 	p->format = format;
 	p->samples = samples;
-	p->lights = lights;
+	p->kind = kind;
 	p->pipeline = pipeline;
 	return pipeline;
 }
@@ -1478,7 +1554,7 @@ startPasses(void)
 	for(int32 i = 0; i < vkGlobals.numFrames; i++){
 		RtFrame *f = &rtFrames[i];
 		VkDescriptorPoolSize sizes[4] = {
-			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3*MAX_SHADOW_SETS },
+			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4*MAX_SHADOW_SETS },
 			{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, MAX_SHADOW_SETS },
 			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2*MAX_SHADOW_SETS },
 			{ VK_DESCRIPTOR_TYPE_SAMPLER, MAX_SHADOW_SETS }
@@ -2371,12 +2447,12 @@ allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays)
 	light.imageView = lightImage.view;
 	light.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	// all but the sampler, the depth and the trace first
-	VkWriteDescriptorSet w[NUM_SHADOW_BINDINGS-1] = {};
-	static const uint32 bindings[NUM_SHADOW_BINDINGS-1] = {
+	VkWriteDescriptorSet w[5] = {};
+	static const uint32 bindings[5] = {
 		SHADOW_BINDING_DEPTH, SHADOW_BINDING_TRACE, SHADOW_BINDING_TLAS, SHADOW_BINDING_GEOMETRIES,
 		SHADOW_BINDING_LIGHT
 	};
-	for(int32 i = 0; i < NUM_SHADOW_BINDINGS-1; i++){
+	for(int32 i = 0; i < 5; i++){
 		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		w[i].dstSet = set;
 		w[i].dstBinding = bindings[i];
@@ -2415,7 +2491,7 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 		// a texel per 2x2 pixels
 		VkExtent2D half = { (uint32)(pass.rect.w+1)/2, (uint32)(pass.rect.h+1)/2 };
 		VkPipeline trace = rays ? getTracePipeline(pass.samples > 1) : getSsaoPipeline(pass.samples > 1);
-		shadow = getShadowPipeline(pass.colorFormat, pass.samples, push->numLights > 0);
+		shadow = getShadowPipeline(pass.colorFormat, pass.samples, push->numLights > 0 ? PIPE_LIGHTS : PIPE_SHADOW);
 		VkDescriptorSet set = VK_NULL_HANDLE;
 		if(trace && shadow && reserveImage(&traceImage, &traceLayout, TRACE_FORMAT, half.width, half.height) &&
 		   (!rays || reserveImage(&lightImage, &lightLayout, LIGHT_FORMAT, half.width, half.height)))
@@ -2526,6 +2602,482 @@ ssaoRender(float32 strength, float32 radius, float32 range)
 	push.ao[2] = range;
 	TracyVkZone(tracyCtx, vkGlobals.cmd, "ssao");
 	renderPasses(&push, cam, 0);
+}
+
+/*
+ * the cloud layer
+ */
+
+// keep in sync with clouds.glsl, the same as RtShadowPush up to sunColor
+struct CloudPush
+{
+	float32 invViewProj[16];
+	float32 camPos[4];	// xy drifted with the clouds, w the layer's bottom
+	float32 sun[4];	// w the layer's thickness
+	float32 pixelToNdc[4];
+	int32 rect[4];
+	float32 sunColor[4];	// w the coverage
+	float32 ambient[4];
+};
+
+static uint32
+noiseHash(int32 x, int32 y, int32 z, uint32 seed)
+{
+	uint32 h = (uint32)x*0x8da6b343u ^ (uint32)y*0xd8163841u ^ (uint32)z*0xcb1ab31fu ^ seed*0x165667b1u;
+	h ^= h >> 15;
+	h *= 0x2c1b3c6du;
+	h ^= h >> 12;
+	h *= 0x297a2d39u;
+	h ^= h >> 15;
+	return h;
+}
+
+static float32
+noiseRand(uint32 h)
+{
+	return (h & 0xFFFFFF)/16777216.0f;
+}
+
+// one point and one gradient per cell, tiling every period cells (a power of two)
+struct NoiseLattice
+{
+	int32 period;
+	float32 *points;
+	uint8 *grads;
+};
+
+static void
+initLattice(NoiseLattice *l, int32 period, uint32 seed)
+{
+	int32 num = period*period*period;
+	l->period = period;
+	l->points = rwNewT(float32, num*3, MEMDUR_FUNCTION | ID_DRIVER);
+	l->grads = rwNewT(uint8, num, MEMDUR_FUNCTION | ID_DRIVER);
+	for(int32 z = 0; z < period; z++)
+	for(int32 y = 0; y < period; y++)
+	for(int32 x = 0; x < period; x++){
+		int32 i = (z*period + y)*period + x;
+		uint32 h = noiseHash(x, y, z, seed);
+		l->points[i*3+0] = noiseRand(h);
+		l->points[i*3+1] = noiseRand(h*0x9e3779b9u);
+		l->points[i*3+2] = noiseRand(h*0x85ebca6bu);
+		l->grads[i] = h % 12;
+	}
+}
+
+static void
+freeLattice(NoiseLattice *l)
+{
+	rwFree(l->points);
+	rwFree(l->grads);
+}
+
+static int32
+latticeCell(const NoiseLattice *l, int32 x, int32 y, int32 z)
+{
+	int32 m = l->period - 1;
+	return ((z & m)*l->period + (y & m))*l->period + (x & m);
+}
+
+// 0 at a cell's point, about 1 between them
+static float32
+worley(const NoiseLattice *l, float32 x, float32 y, float32 z)
+{
+	x *= l->period;
+	y *= l->period;
+	z *= l->period;
+	int32 cx = (int32)floorf(x), cy = (int32)floorf(y), cz = (int32)floorf(z);
+	float32 best = 1.0f;
+	for(int32 k = -1; k <= 1; k++)
+	for(int32 j = -1; j <= 1; j++)
+	for(int32 i = -1; i <= 1; i++){
+		const float32 *pt = &l->points[latticeCell(l, cx+i, cy+j, cz+k)*3];
+		float32 dx = cx+i + pt[0] - x;
+		float32 dy = cy+j + pt[1] - y;
+		float32 dz = cz+k + pt[2] - z;
+		float32 d = dx*dx + dy*dy + dz*dz;
+		if(d < best)
+			best = d;
+	}
+	return sqrtf(best);
+}
+
+static float32
+fade(float32 t)
+{
+	return t*t*t*(t*(t*6.0f - 15.0f) + 10.0f);
+}
+
+static float32
+lerp(float32 a, float32 b, float32 t)
+{
+	return a + (b - a)*t;
+}
+
+// about -1 to 1
+static float32
+perlin(const NoiseLattice *l, float32 x, float32 y, float32 z)
+{
+	// one of the cube's twelve edges
+	static const int8 g[12][3] = {
+		{1,1,0}, {-1,1,0}, {1,-1,0}, {-1,-1,0}, {1,0,1}, {-1,0,1},
+		{1,0,-1}, {-1,0,-1}, {0,1,1}, {0,-1,1}, {0,1,-1}, {0,-1,-1}
+	};
+	x *= l->period;
+	y *= l->period;
+	z *= l->period;
+	int32 cx = (int32)floorf(x), cy = (int32)floorf(y), cz = (int32)floorf(z);
+	float32 fx = x - cx, fy = y - cy, fz = z - cz;
+	float32 v[8];
+	for(int32 i = 0; i < 8; i++){
+		int32 ox = i & 1, oy = (i >> 1) & 1, oz = i >> 2;
+		const int8 *d = g[l->grads[latticeCell(l, cx+ox, cy+oy, cz+oz)]];
+		v[i] = d[0]*(fx-ox) + d[1]*(fy-oy) + d[2]*(fz-oz);
+	}
+	float32 u = fade(fx), w = fade(fy), s = fade(fz);
+	return lerp(lerp(lerp(v[0], v[1], u), lerp(v[2], v[3], u), w),
+		lerp(lerp(v[4], v[5], u), lerp(v[6], v[7], u), w), s);
+}
+
+static float32
+clamp01(float32 v)
+{
+	return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+}
+
+enum {
+	LATTICE_PERLIN4, LATTICE_PERLIN8, LATTICE_PERLIN16,
+	LATTICE_SHAPE4, LATTICE_SHAPE8, LATTICE_SHAPE16,
+	LATTICE_DETAIL8, LATTICE_DETAIL16, LATTICE_DETAIL32,
+	NUM_LATTICES
+};
+
+// r the shape: perlin billows cut by worley cells, g finer worley cells to erode its edges
+static void
+makeCloudSlice(uint8 *out, const NoiseLattice *l, int32 z)
+{
+	const int32 n = CLOUD_NOISE_SIZE;
+	float32 pz = (z + 0.5f)/n;
+	for(int32 y = 0; y < n; y++)
+	for(int32 x = 0; x < n; x++){
+		float32 px = (x + 0.5f)/n, py = (y + 0.5f)/n;
+		float32 p = perlin(&l[LATTICE_PERLIN4], px, py, pz)*0.5f +
+			perlin(&l[LATTICE_PERLIN8], px, py, pz)*0.25f +
+			perlin(&l[LATTICE_PERLIN16], px, py, pz)*0.125f;
+		p = clamp01(p*0.9f + 0.5f);
+		float32 w = (1.0f - worley(&l[LATTICE_SHAPE4], px, py, pz))*0.625f +
+			(1.0f - worley(&l[LATTICE_SHAPE8], px, py, pz))*0.25f +
+			(1.0f - worley(&l[LATTICE_SHAPE16], px, py, pz))*0.125f;
+		float32 shape = clamp01((p - (w - 1.0f))/(1.0f - (w - 1.0f)));
+		shape = clamp01((shape - 0.3f)/0.7f);
+		float32 detail = (1.0f - worley(&l[LATTICE_DETAIL8], px, py, pz))*0.625f +
+			(1.0f - worley(&l[LATTICE_DETAIL16], px, py, pz))*0.25f +
+			(1.0f - worley(&l[LATTICE_DETAIL32], px, py, pz))*0.125f;
+		uint8 *t = &out[((z*n + y)*n + x)*2];
+		t[0] = (uint8)(clamp01(shape)*255.0f + 0.5f);
+		t[1] = (uint8)(clamp01(detail)*255.0f + 0.5f);
+	}
+}
+
+static void
+makeCloudNoise(uint8 *out)
+{
+	static const int32 lattices[NUM_LATTICES][2] = {
+		{ 4, 1 }, { 8, 1 }, { 16, 1 },
+		{ 4, 2 }, { 8, 3 }, { 16, 4 },
+		{ 8, 5 }, { 16, 6 }, { 32, 7 }
+	};
+	NoiseLattice l[NUM_LATTICES];
+	for(int32 i = 0; i < NUM_LATTICES; i++)
+		initLattice(&l[i], lattices[i][0], lattices[i][1]);
+
+	// the slices are independent, spread them over the cores
+	std::atomic<int32> next(0);
+	auto work = [&](){
+		int32 z;
+		while((z = next++) < CLOUD_NOISE_SIZE)
+			makeCloudSlice(out, l, z);
+	};
+	int32 numThreads = (int32)std::thread::hardware_concurrency();
+	if(numThreads > CLOUD_NOISE_SIZE) numThreads = CLOUD_NOISE_SIZE;
+	if(numThreads < 1) numThreads = 1;
+	std::thread *threads = new std::thread[numThreads-1];
+	int32 numStarted = 0;
+	try{
+		for(; numStarted < numThreads-1; numStarted++)
+			threads[numStarted] = std::thread(work);
+	}catch(const std::system_error &){
+	}
+	work();
+	for(int32 i = 0; i < numStarted; i++)
+		threads[i].join();
+	delete[] threads;
+
+	for(int32 i = 0; i < NUM_LATTICES; i++)
+		freeLattice(&l[i]);
+}
+
+static bool32
+createCloudNoise(void)
+{
+	ZoneScopedN("createCloudNoise");
+	const uint32 n = CLOUD_NOISE_SIZE;
+	VkDeviceSize size = n*n*n*2;
+	RtBuffer staging;
+	if(!createRtBuffer(&staging, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, BUFFER_HOST, 16))
+		return 0;
+	makeCloudNoise(staging.data);
+	cloudShape = rwNewT(uint8, n*n*n, MEMDUR_EVENT | ID_DRIVER);
+	for(uint32 i = 0; i < n*n*n; i++)
+		cloudShape[i] = staging.data[i*2];
+
+	VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	ici.imageType = VK_IMAGE_TYPE_3D;
+	ici.format = VK_FORMAT_R8G8_UNORM;
+	ici.extent.width = n;
+	ici.extent.height = n;
+	ici.extent.depth = n;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VmaAllocationCreateInfo aci = {};
+	aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	if(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &noiseImage.image, &noiseImage.alloc, nil) != VK_SUCCESS){
+		memset(&noiseImage, 0, sizeof(noiseImage));
+		destroyRtBuffer(&staging);
+		return 0;
+	}
+	VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+	vci.image = noiseImage.image;
+	vci.viewType = VK_IMAGE_VIEW_TYPE_3D;
+	vci.format = ici.format;
+	vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	vci.subresourceRange.levelCount = 1;
+	vci.subresourceRange.layerCount = 1;
+	if(vkCreateImageView(vkGlobals.device, &vci, nil, &noiseImage.view) != VK_SUCCESS){
+		destroyTraceImage(&noiseImage);
+		destroyRtBuffer(&staging);
+		return 0;
+	}
+	noiseImage.extent.width = n;
+	noiseImage.extent.height = n;
+
+	VkCommandBuffer cmd = beginOneTimeCmd();
+	transitionImage(cmd, noiseImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	VkBufferImageCopy copy = {};
+	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	copy.imageSubresource.layerCount = 1;
+	copy.imageExtent = ici.extent;
+	vkCmdCopyBufferToImage(cmd, staging.buf, noiseImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+	transitionImage(cmd, noiseImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	endOneTimeCmd(cmd);
+	destroyRtBuffer(&staging);
+	return 1;
+}
+
+static VkDescriptorSet
+allocCloudSet(RtFrame *f)
+{
+	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	ainfo.descriptorPool = f->shadowPool;
+	ainfo.descriptorSetCount = 1;
+	ainfo.pSetLayouts = &shadowSetLayout;
+	VkDescriptorSet set;
+	if(vkAllocateDescriptorSets(vkGlobals.device, &ainfo, &set) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	VkDescriptorImageInfo images[2];
+	images[0].sampler = linearSampler;
+	images[0].imageView = traceImage.view;
+	images[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	images[1].sampler = noiseSampler;
+	images[1].imageView = noiseImage.view;
+	images[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	VkWriteDescriptorSet w[2] = {};
+	for(int32 i = 0; i < 2; i++){
+		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		w[i].dstSet = set;
+		w[i].dstBinding = i ? SHADOW_BINDING_NOISE : SHADOW_BINDING_TRACE;
+		w[i].descriptorCount = 1;
+		w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		w[i].pImageInfo = &images[i];
+	}
+	vkUpdateDescriptorSets(vkGlobals.device, 2, w, 0, nil);
+	return set;
+}
+
+// the shape channel filtered like the shader's sampler, repeating
+static float32
+sampleCloudShape(float32 x, float32 y, float32 z)
+{
+	const int32 n = CLOUD_NOISE_SIZE;
+	x = x*n - 0.5f;
+	y = y*n - 0.5f;
+	z = z*n - 0.5f;
+	float32 fx = floorf(x), fy = floorf(y), fz = floorf(z);
+	int32 ix = (int32)fx, iy = (int32)fy, iz = (int32)fz;
+	fx = x - fx;
+	fy = y - fy;
+	fz = z - fz;
+	float32 v[8];
+	for(int32 i = 0; i < 8; i++){
+		int32 cx = (ix + (i & 1)) & (n-1);
+		int32 cy = (iy + ((i >> 1) & 1)) & (n-1);
+		int32 cz = (iz + (i >> 2)) & (n-1);
+		v[i] = cloudShape[(cz*n + cy)*n + cx];
+	}
+	return lerp(lerp(lerp(v[0], v[1], fx), lerp(v[2], v[3], fx), fy),
+		lerp(lerp(v[4], v[5], fx), lerp(v[6], v[7], fx), fy), fz)/255.0f;
+}
+
+float32
+cloudsTransmittance(V3d dir)
+{
+	// keep these in sync with clouds.frag
+	const float32 SHAPE_FREQ = 1.0f/6000.0f;
+	const float32 FAR = 16000.0f;
+	const float32 MAX_MARCH = 3000.0f;
+	const float32 SIGMA = 0.02f;
+	const int32 STEPS = 32;
+
+	if(!cloudDrawn || cloudShape == nil)
+		return 1.0f;
+	float32 bottom = cloudCamPos[3];
+	float32 top = bottom + cloudThickness;
+	float32 z = cloudCamPos[2];
+	float32 t0 = 0.0f, t1 = FAR;
+	if(fabsf(dir.z) > 1e-4f){
+		float32 tb = (bottom - z)/dir.z;
+		float32 tt = (top - z)/dir.z;
+		t0 = tb < tt ? tb : tt;
+		t1 = tb < tt ? tt : tb;
+		if(t0 < 0.0f) t0 = 0.0f;
+		if(t1 > FAR) t1 = FAR;
+	}else if(z < bottom || z > top)
+		return 1.0f;
+	if(t1 > t0 + MAX_MARCH)
+		t1 = t0 + MAX_MARCH;
+	if(t0 >= t1)
+		return 1.0f;
+	float32 dt = (t1 - t0)/STEPS;
+	float32 sum = 0.0f;
+	for(int32 i = 0; i < STEPS; i++){
+		float32 t = t0 + dt*(i + 0.5f);
+		float32 px = cloudCamPos[0] + dir.x*t;
+		float32 py = cloudCamPos[1] + dir.y*t;
+		float32 pz = z + dir.z*t;
+		float32 h = (pz - bottom)/cloudThickness;
+		float32 profile = clamp01(h/0.1f);
+		profile = profile*profile*(3.0f - 2.0f*profile);
+		float32 thin = clamp01((h - 0.4f)/0.6f);
+		profile *= 1.0f - thin*thin*(3.0f - 2.0f*thin);
+		if(profile <= 0.0f)
+			continue;
+		float32 shape = sampleCloudShape(px*SHAPE_FREQ, py*SHAPE_FREQ, pz*2.0f*SHAPE_FREQ)*profile;
+		sum += clamp01((shape - (1.0f - cloudCoverage))/cloudCoverage);
+	}
+	return expf(-sum*SIGMA*dt);
+}
+
+bool32
+cloudsSupported(void)
+{
+	return passesOpen;
+}
+
+void
+cloudsRender(const CloudParams *params, bool32 high)
+{
+	ZoneScopedN("cloudsRender");
+	cloudDrawn = 0;
+	if(!passesOpen || params->coverage <= 0.0f)
+		return;
+	if(noiseImage.image == VK_NULL_HANDLE && !createCloudNoise())
+		return;
+	Camera *cam = (Camera*)engine->currentCamera;
+	RtShadowPush shadowPush;
+	if(cam == nil || !setShadowPush(&shadowPush, cam))
+		return;
+	VkCommandBuffer cmd = vkGlobals.cmd;
+	TracyVkZone(tracyCtx, cmd, "clouds");
+	DepthReadPass pass;
+	if(!beginDepthReadPass(&pass))
+		return;
+	setPassPush(&shadowPush, &pass);
+	CloudPush push;
+	assert(offsetof(CloudPush, sunColor) == offsetof(RtShadowPush, ao));
+	memcpy(&push, &shadowPush, offsetof(CloudPush, sunColor));
+	// optimisation: the drift wraps where the noise repeats, it stays small
+	push.camPos[0] += fmodf(params->drift[0], CLOUD_TILE);
+	push.camPos[1] += fmodf(params->drift[1], CLOUD_TILE);
+	push.camPos[3] = params->bottom;
+	push.sun[0] = params->toSun.x;
+	push.sun[1] = params->toSun.y;
+	push.sun[2] = params->toSun.z;
+	push.sun[3] = params->thickness;
+	memcpy(push.sunColor, params->sunColor, sizeof(params->sunColor));
+	push.sunColor[3] = params->coverage > 1.0f ? 1.0f : params->coverage;
+	memcpy(push.ambient, params->ambient, sizeof(params->ambient));
+	push.ambient[3] = 0.0f;
+	memcpy(cloudCamPos, push.camPos, sizeof(cloudCamPos));
+	cloudThickness = params->thickness;
+	cloudCoverage = push.sunColor[3];
+	cloudDrawn = 1;
+
+	RtFrame *f = &rtFrames[vkGlobals.frame];
+	VkExtent2D half = { (uint32)(pass.rect.w+1)/2, (uint32)(pass.rect.h+1)/2 };
+	VkPipeline march = getCloudPipeline(high ? 1 : 0);
+	VkPipeline blend = getShadowPipeline(pass.colorFormat, pass.samples, PIPE_CLOUDS);
+	VkDescriptorSet set = VK_NULL_HANDLE;
+	if(march && blend && reserveImage(&traceImage, &traceLayout, TRACE_FORMAT, half.width, half.height))
+		set = allocCloudSet(f);
+	if(set == VK_NULL_HANDLE){
+		endDepthReadPass(0);
+		return;
+	}
+
+	{
+		TracyVkZone(tracyCtx, cmd, "clouds half res");
+		transitionImage(cmd, traceImage.image, VK_IMAGE_ASPECT_COLOR_BIT, traceLayout,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+		color.imageView = traceImage.view;
+		color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+		info.renderArea.extent = half;
+		info.layerCount = 1;
+		info.colorAttachmentCount = 1;
+		info.pColorAttachments = &color;
+		vkCmdBeginRendering(cmd, &info);
+		VkViewport vp = { 0.0f, 0.0f, (float)half.width, (float)half.height, 0.0f, 1.0f };
+		VkRect2D sc = { { 0, 0 }, half };
+		vkCmdSetViewport(cmd, 0, 1, &vp);
+		vkCmdSetScissor(cmd, 0, 1, &sc);
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, march);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowLayout, 0, 1, &set, 0, nil);
+		vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+		vkCmdDraw(cmd, 3, 1, 0, 0);
+		vkCmdEndRendering(cmd);
+		transitionImage(cmd, traceImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		traceLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}
+
+	beginDepthReadColor();
+	{
+		TracyVkZone(tracyCtx, cmd, "clouds blend");
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blend);
+		vkCmdDraw(cmd, 3, 1, 0, 0);
+	}
+	dirtyCmdState();
+	endDepthReadPass(1);
 }
 }
 }

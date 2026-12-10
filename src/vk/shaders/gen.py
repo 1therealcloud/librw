@@ -41,6 +41,10 @@ variants = [
 	("rtwind_comp", "rtwind.comp", []),
 	("ssao_frag", "ssao.frag", []),
 	("ssao_msaa_frag", "ssao.frag", ["-DMSAA"]),
+	# the cloud layer
+	("clouds_frag", "clouds.frag", []),
+	("clouds_high_frag", "clouds.frag", ["-DHIGH"]),
+	("cloudsblend_frag", "cloudsblend.frag", []),
 ]
 
 here = os.path.dirname(os.path.abspath(__file__))

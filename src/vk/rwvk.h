@@ -103,6 +103,24 @@ void rtRenderShadows(void);
 bool32 ssaoSupported(void);
 void ssaoRender(float32 strength, float32 radius, float32 range);
 
+// a layer of clouds over the sky, marched through at half resolution and blended over what the
+// current camera drew, before the scene: the sky and what's in it
+struct CloudParams
+{
+	V3d toSun;	// or the moon
+	float32 sunColor[3];	// its light on them
+	float32 ambient[3];	// the sky's light on them
+	float32 coverage;	// how much of the sky they cover, 0 to 1
+	float32 bottom;	// the layer's height
+	float32 thickness;
+	float32 drift[2];	// how far they moved with the wind
+};
+bool32 cloudsSupported(void);
+// high marches more, lights them through more and erodes their edges
+void cloudsRender(const CloudParams *params, bool32 high);
+// how much of the light from dir gets through the layer last drawn to the camera, 1 without it
+float32 cloudsTransmittance(V3d dir);
+
 // the current camera's depth set aside and put back, so that what's drawn in between
 // can write depth that what's drawn after doesn't see
 bool32 saveDepth(void);
