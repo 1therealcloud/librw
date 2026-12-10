@@ -39,6 +39,7 @@ struct ArenaChunk
 	VkBuffer buffer;
 	VmaAllocation alloc;
 	VmaVirtualBlock block;
+	VkDeviceAddress address;	// with ray queries
 };
 static ArenaChunk *arenaChunks;
 static int32 numArenaChunks;
@@ -49,6 +50,10 @@ createOwnBuffer(VkBuffer *buffer, VmaAllocation *alloc, uint32 size, VkBufferUsa
 	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 	info.size = size ? size : 4;
 	info.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	// blases are built from the vertex buffers and skinned from them
+	if(vkGlobals.rayQuery)
+		info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+			VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	VmaAllocationCreateInfo ainfo = {};
 	ainfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
@@ -75,6 +80,12 @@ allocArena(VkBuf *buf, uint32 size, uint32 stride)
 		VmaVirtualBlockCreateInfo binfo = {};
 		binfo.size = ARENA_CHUNK_SIZE;
 		vmaCreateVirtualBlock(&binfo, &c.block);
+		c.address = 0;
+		if(vkGlobals.rayQuery){
+			VkBufferDeviceAddressInfo ainfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+			ainfo.buffer = c.buffer;
+			c.address = vkGetBufferDeviceAddress(vkGlobals.device, &ainfo);
+		}
 		arenaChunks = rwResizeT(ArenaChunk, arenaChunks, numArenaChunks+1, MEMDUR_EVENT | ID_DRIVER);
 		i = numArenaChunks++;
 		arenaChunks[i] = c;
@@ -126,6 +137,16 @@ createBuffer(VkBuf *buf, uint32 size, uint32 stride, VkBufferUsageFlags usage)
 		buf->alloc = nil;
 		buf->size = 0;
 	}
+}
+
+VkDeviceAddress
+getBufferAddress(VkBuf *buf)
+{
+	if(buf->chunk >= 0)
+		return arenaChunks[buf->chunk].address + buf->offset;
+	VkBufferDeviceAddressInfo info = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+	info.buffer = buf->buffer;
+	return vkGetBufferDeviceAddress(vkGlobals.device, &info) + buf->offset;
 }
 
 // queued, the copy goes out before the frame's commands

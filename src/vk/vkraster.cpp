@@ -16,6 +16,7 @@
 #include "vkraster.h"
 #include "vkstate.h"
 #include "vktarget.h"
+#include "vkrt.h"
 
 #define PLUGIN_ID ID_DRIVER
 
@@ -258,6 +259,7 @@ uploadLevel(Raster *raster, int32 level, VkBuffer buf, VkDeviceSize offset, VmaA
 		destroyImage(natras);
 		// cached sets still point at the old one, even if no new one can be made
 		rasterReplaced(raster);
+		rtReleaseRaster(raster);
 		if(!createImage(raster, VK_IMAGE_USAGE_SAMPLED_BIT |
 		                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)){
 			if(alloc)
@@ -421,8 +423,9 @@ rasterCreateZbuffer(Raster *raster)
 	natras->numMips = 1;
 	natras->fboMate = nil;
 
+	// saveDepth copies it aside and the copy takes its place, reserveSavedDepth makes it alike
 	if(!createImage(raster, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-	                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+	                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
 		return nil;
 	return raster;
 }
@@ -790,6 +793,27 @@ conv_ARGB1555_from_RGBA8888(uint8 *out, uint8 *in)
 	out[1] = v >> 8;
 }
 
+// no pixel has alpha under half
+static bool
+imageSolidAlpha(Image *image)
+{
+	if(image->depth != 32)
+		return false;
+	for(int32 y = 0; y < image->height; y++){
+		uint8 *line = image->pixels + y*image->stride;
+		for(int32 x = 0; x < image->width; x++)
+			if(line[x*image->bpp + 3] < 128)
+				return false;
+	}
+	return true;
+}
+
+void
+setSolidAlpha(Raster *raster, bool32 solid)
+{
+	GETVKRASTEREXT(raster)->solidAlpha = !!solid;
+}
+
 bool32
 rasterFromImage(Raster *raster, Image *image)
 {
@@ -844,8 +868,10 @@ rasterFromImage(Raster *raster, Image *image)
 	}
 
 	// only level 0 decides alpha, smaller mips must not overwrite it
-	if(raster->width == raster->originalWidth && raster->height == raster->originalHeight)
+	if(raster->width == raster->originalWidth && raster->height == raster->originalHeight){
 		natras->hasAlpha = image->hasAlpha();
+		natras->solidAlpha = natras->hasAlpha && imageSolidAlpha(image);
+	}
 
 	bool unlock = false;
 	if(raster->pixels == nil){
@@ -1012,6 +1038,7 @@ destroyNativeRaster(void *object, int32 offset, int32)
 		}
 		break;
 	}
+	rtReleaseRaster(raster);
 	if(raster->type != Raster::CAMERA)
 		destroyImage(natras);
 #endif
@@ -1028,6 +1055,7 @@ copyNativeRaster(void *dst, void *, int32 offset, int32)
 	d->layout = VK_IMAGE_LAYOUT_UNDEFINED;
 	d->fboMate = nil;
 	d->texSet = VK_NULL_HANDLE;
+	d->rtSlot = 0;
 	return dst;
 }
 

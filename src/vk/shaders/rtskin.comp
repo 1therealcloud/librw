@@ -1,0 +1,49 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+
+// positions of a skinned atomic for its bottom level acceleration structure,
+// the same sums as skin.vert. see vkrt.cpp
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Bones { mat4 m[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Positions { float p[]; };
+
+// keep in sync with RtSkinPush
+layout(push_constant) uniform Push
+{
+	Words u_src;	// first vertex of the instanced vertex buffer
+	Bones u_bones;
+	Positions u_dst;	// float3 per vertex
+	uint u_stride;	// in words, as the offsets
+	uint u_posOffset;
+	uint u_weightOffset;
+	uint u_indexOffset;
+	uint u_numVertices;
+};
+
+void
+main(void)
+{
+	uint v = gl_GlobalInvocationID.x;
+	if(v >= u_numVertices)
+		return;
+	uint base = v*u_stride;
+	vec4 pos = vec4(uintBitsToFloat(u_src.w[base+u_posOffset]),
+		uintBitsToFloat(u_src.w[base+u_posOffset+1]),
+		uintBitsToFloat(u_src.w[base+u_posOffset+2]), 1.0);
+	vec4 weights = vec4(uintBitsToFloat(u_src.w[base+u_weightOffset]),
+		uintBitsToFloat(u_src.w[base+u_weightOffset+1]),
+		uintBitsToFloat(u_src.w[base+u_weightOffset+2]),
+		uintBitsToFloat(u_src.w[base+u_weightOffset+3]));
+	// four bytes as in R8G8B8A8_USCALED
+	uint indices = u_src.w[base+u_indexOffset];
+
+	vec3 skinned = vec3(0.0, 0.0, 0.0);
+	for(int i = 0; i < 4; i++)
+		skinned += (u_bones.m[(indices >> (8*i)) & 0xFFu] * pos).xyz * weights[i];
+	u_dst.p[v*3] = skinned.x;
+	u_dst.p[v*3+1] = skinned.y;
+	u_dst.p[v*3+2] = skinned.z;
+}

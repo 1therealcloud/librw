@@ -16,6 +16,10 @@ struct VkRaster
 
 	bool isCompressed;
 	bool hasAlpha;
+	bool solidAlpha;	// has alpha, never under half
+	// in the ray traced shadows' texture array, slot+1 or 0. of that rtEpoch
+	int32 rtSlot;
+	uint32 rtEpoch;
 	bool autogenMipmap;
 	int8 numLevels;
 	// cached filtermode and addressing

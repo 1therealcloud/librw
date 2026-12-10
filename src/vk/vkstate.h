@@ -29,6 +29,7 @@ void openState(void);
 void closeState(void);	// also writes the pipeline cache to disk
 void beginFrameState(void);
 void invalidateCmdState(void);	// the frame's command buffer was restarted
+void dirtyCmdState(void);	// others bound things on the command buffer, everything is bound again
 
 // rw render states, for the device system
 void setRenderState(int32 state, void *pvalue);

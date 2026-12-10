@@ -43,7 +43,7 @@ enum ShaderId {
 
 // application uniforms, see registerUniform
 enum {
-	USER_UNIFORM_SIZE = 256
+	USER_UNIFORM_SIZE = 512
 };
 
 enum UniformType
@@ -147,8 +147,8 @@ inline void setMaterial(uint32 flags, const RGBA &color, const SurfaceProperties
 		setMaterial(white, surfaceprops, extraSurfProp);
 }
 
-// re-uploads header->vertexBuffer (fresh buffer, old one deferred)
-void uploadVertexBuffer(InstanceDataHeader *header);
+// re-uploads header->vertexBuffer (fresh buffer, old one deferred), moved if the positions changed
+void uploadVertexBuffer(InstanceDataHeader *header, bool32 moved);
 void setupVertexInput(InstanceDataHeader *header);
 void teardownVertexInput(InstanceDataHeader *header);
 // the shader drawInst binds, render cbs that pick their own set it

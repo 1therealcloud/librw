@@ -72,6 +72,7 @@ struct VkGlobals
 	VkImage msaaDepth;
 	VmaAllocation msaaDepthAlloc;
 	VkImageView msaaDepthView;
+	VkImageView msaaDepthReadView;	// depth only for sampling, when the device can, ray traced shadows read it
 
 	VkFrame frames[VK_MAX_FRAMES];
 	int numFrames;
@@ -97,6 +98,8 @@ struct VkGlobals
 
 	VkPhysicalDeviceProperties props;
 	bool32 vertexInputDynamic;	// VK_EXT_vertex_input_dynamic_state
+	// VK_KHR_acceleration_structure, VK_KHR_ray_query and buffer device addresses, see vkrt.h
+	bool32 rayQuery;
 	// VK_NV_low_latency2 with present ids, nvidia reflex
 	bool32 lowLatency;
 

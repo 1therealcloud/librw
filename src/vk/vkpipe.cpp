@@ -16,6 +16,7 @@
 #include "vkshader.h"
 #include "vkstate.h"
 #include "vkpipe.h"
+#include "vkrt.h"
 
 namespace rw {
 namespace vk {
@@ -32,6 +33,7 @@ freeInstanceData(Geometry *geometry)
 		return;
 	InstanceDataHeader *header = (InstanceDataHeader*)geometry->instData;
 	geometry->instData = nil;
+	rtReleaseHeader(header, 1);
 	deleteBuffer(&getVkHeader(header)->ibo);
 	deleteBuffer(&getVkHeader(header)->vbo);
 	rwFree(header->indexBuffer);
@@ -89,6 +91,7 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	memset(&getVkHeader(header)->ibo, 0, sizeof(VkBuf));
 	memset(&getVkHeader(header)->vbo, 0, sizeof(VkBuf));
 	memset(&getVkHeader(header)->layout, 0, sizeof(VertexLayout));
+	rtInitHeader(header);
 
 	if(header->totalNumIndex){
 		createBuffer(&getVkHeader(header)->ibo, header->totalNumIndex*2, 2,
@@ -290,7 +293,7 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 	}
 
 	if(reinstance)
-		uploadVertexBuffer(header);
+		uploadVertexBuffer(header, geo->lockedSinceInst&Geometry::LOCKVERTICES);
 	else
 		uploadBuffer(&getVkHeader(header)->vbo, header->vertexBuffer,
 			header->totalNumVertex*attribs[0].stride);
@@ -299,9 +302,10 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 // a reinstance may overwrite a buffer the gpu still reads,
 // so make a fresh one and retire the old
 void
-uploadVertexBuffer(InstanceDataHeader *header)
+uploadVertexBuffer(InstanceDataHeader *header, bool32 moved)
 {
 	uint32 size = header->totalNumVertex*header->attribDesc[0].stride;
+	rtReleaseHeader(header, moved);
 	deleteBuffer(&getVkHeader(header)->vbo);
 	createBuffer(&getVkHeader(header)->vbo, size, header->attribDesc[0].stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
 	uploadBuffer(&getVkHeader(header)->vbo, header->vertexBuffer, size);

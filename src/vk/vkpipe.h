@@ -16,12 +16,18 @@ struct VkBuf
 	uint32        size;
 };
 
+struct RtBlas;
+
 // every InstanceDataHeader of the backend is one of these
 struct InstanceDataHeaderVk : InstanceDataHeader
 {
 	VkBuf       ibo;
 	VkBuf       vbo;
 	VertexLayout layout;	// built from attribDesc by buildVertexLayout
+	// ray tracing, see vkrt.h
+	RtBlas     *blas;	// nil until an atomic is added to a frame
+	uint32      rtSerial;	// new for every vertex buffer
+	uint32      rtId;	// new for every header, reinstancing keeps it
 };
 
 inline InstanceDataHeaderVk *getVkHeader(InstanceDataHeader *header) { return (InstanceDataHeaderVk*)header; }
@@ -33,6 +39,8 @@ void createBuffer(VkBuf *buf, uint32 size, uint32 stride, VkBufferUsageFlags usa
 void destroyBufferArena(void);
 void uploadBuffer(VkBuf *buf, void *data, uint32 size);
 void deleteBuffer(VkBuf *buf);	// deferred until the frame retires
+// with ray queries, buffers are acceleration structure build inputs
+VkDeviceAddress getBufferAddress(VkBuf *buf);
 
 #endif
 

@@ -2315,6 +2315,12 @@ openState(void)
 }
 
 void
+dirtyCmdState(void)
+{
+	lastCmd = VK_NULL_HANDLE;
+}
+
+void
 invalidateCmdState(void)
 {
 	// everything recorded so far has finished

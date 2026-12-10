@@ -18,6 +18,7 @@
 #include "vkshader.h"
 #include "vkstate.h"
 #include "vkpipe.h"
+#include "vkrt.h"
 #endif
 
 namespace rw {
@@ -53,6 +54,7 @@ registerPlatformPlugins(void)
 	                       driverOpen, driverClose);
 #ifdef RW_VULKAN
 	registerNativeRaster();
+	registerRtPlugin();
 #endif
 }
 

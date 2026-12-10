@@ -188,7 +188,7 @@ skinInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 	}
 
 	// creates the VMA buffer on first call, re-uploads otherwise
-	uploadVertexBuffer(header);
+	uploadVertexBuffer(header, 1);
 }
 
 void
@@ -197,8 +197,8 @@ skinUninstanceCB(Geometry *geo, InstanceDataHeader *header)
 	assert(0 && "can't uninstance");
 }
 
-void
-uploadSkinMatrices(Atomic *a)
+int32
+computeSkinMatrices(Atomic *a, Matrix *m)
 {
 	int i;
 	Skin *skin = Skin::get(a->geometry);
@@ -211,8 +211,6 @@ uploadSkinMatrices(Atomic *a)
 	// never index past the skin's bones (clamped at instancing)
 	if(nb < 1)
 		nb = 1;
-	uint32 offset;
-	Matrix *m = (Matrix*)allocUniform(MAXBONES*16*sizeof(float), &offset);
 	Matrix *start = m;
 
 	if(hier){
@@ -248,6 +246,14 @@ uploadSkinMatrices(Atomic *a)
 		m->flags = 0;
 		m++;
 	}
+	return m - start;
+}
+
+void
+uploadSkinMatrices(Atomic *a)
+{
+	uint32 offset;
+	computeSkinMatrices(a, (Matrix*)allocUniform(MAXBONES*16*sizeof(float), &offset));
 	setBoneMatrices(offset);
 }
 

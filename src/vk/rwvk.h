@@ -59,9 +59,34 @@ bool32 reflexSleep(void);
 // the end of the frame's submit and its present are marked by the device
 void reflexMarker(int32 marker);
 
+// ray traced sun shadows, only with ray queries. each frame: rtBeginFrame, rtAddAtomic
+// for every caster, rtSetSun, then rtBuild before the scene is drawn.
+// the atomics must stay alive until rtBuild
+bool32 rtSupported(void);
+void rtBeginFrame(void);
+void rtAddAtomic(Atomic *atomic);
+// a caster that sways like the WIND vertex shader of the game's building pipes: wind is
+// its u_pipeWind (the noise's offset in xy, the strength in z), the prelight alpha the mask.
+// it gets a blas of its own, refitted each frame, dropped a while after it's last added
+void rtAddWindAtomic(Atomic *atomic, const float32 *wind);
+// dir towards the sun, strength 0 casts no rays. range is how far from the camera the
+// casters were added, the shadows fade out before it
+void rtSetSun(const V3d *dir, float32 strength, float32 range);
+void rtBuild(void);
+// darkens what the current camera drew where the sun doesn't reach, by the strength.
+// after the opaque scene, it traces from the depth buffer. needs this frame's rtBuild
+void rtRenderShadows(void);
+
+// the current camera's depth set aside and put back, so that what's drawn in between
+// can write depth that what's drawn after doesn't see
+bool32 saveDepth(void);
+void restoreDepth(void);
+
 void *destroyNativeData(void *object, int32, int32);
 
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
+// a raster with alpha that is never under half, the shadows' alpha test keeps all of it
+void setSolidAlpha(Raster *raster, bool32 solid);
 
 Texture *readNativeTexture(Stream *stream);
 void writeNativeTexture(Texture *tex, Stream *stream);

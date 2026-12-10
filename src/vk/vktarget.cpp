@@ -16,6 +16,9 @@
 #include "vkraster.h"
 #include "vkstate.h"
 #include "vktarget.h"
+#ifdef RW_VULKAN
+#include "vkprofile.h"
+#endif
 
 #define PLUGIN_ID ID_DRIVER
 
@@ -59,6 +62,11 @@ layoutMasks(VkImageLayout layout, VkPipelineStageFlags2 *stage, VkAccessFlags2 *
 	case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
 		*stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 		*access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		break;
+	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+		*stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+		*access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
 		break;
 	case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
 		*stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
@@ -271,6 +279,314 @@ endRendering(void)
 }
 
 bool inRendering(void) { return rendering; }
+
+bool32
+beginDepthReadPass(DepthReadPass *pass)
+{
+	beginFrame();
+	if(!vkGlobals.frameStarted || target.fb == nil || target.zb == nil)
+		return 0;
+	VkImageView depthView;
+	if(target.samples > 1)
+		depthView = vkGlobals.msaaDepthReadView;
+	else
+		depthView = GETVKRASTEREXT(target.zb)->view;
+	if(depthView == VK_NULL_HANDLE)
+		return 0;
+
+	endRendering();
+	VkCommandBuffer cmd = vkGlobals.cmd;
+	if(target.samples > 1)
+		transitionImage(cmd, vkGlobals.msaaDepth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+			VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+	else
+		transitionRaster(cmd, target.zb, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+
+	pass->depthView = depthView;
+	pass->colorFormat = target.colorFormat;
+	pass->samples = target.samples;
+	pass->rect = target.rect;
+	pass->bottomUp = target.bottomUp;
+	return 1;
+}
+
+void
+beginDepthReadColor(void)
+{
+	VkCommandBuffer cmd = vkGlobals.cmd;
+	transitionColor(cmd, target.fb->parent, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	// the camera's rendering resolves the multisampled color when it ends, not this
+	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	color.imageView = target.colorView;
+	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+	info.renderArea.extent = target.extent;
+	info.layerCount = 1;
+	info.colorAttachmentCount = 1;
+	info.pColorAttachments = &color;
+	vkCmdBeginRendering(cmd, &info);
+	setViewport(cmd);
+}
+
+void
+endDepthReadPass(bool32 colorBegun)
+{
+	VkCommandBuffer cmd = vkGlobals.cmd;
+	if(colorBegun)
+		vkCmdEndRendering(cmd);
+	// beginRendering takes the z raster back
+	if(target.samples > 1)
+		transitionImage(cmd, vkGlobals.msaaDepth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+			VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	beginRendering();
+}
+
+/*
+ * the camera's depth set aside and put back.
+ * single sampled the saved image is made like the z raster
+ * and takes its place, the old one is the next saved one.
+ * multisampled depth is copied back
+ */
+
+struct SavedDepth
+{
+	VkImage image;
+	VmaAllocation alloc;
+	VkImageView view;	// single sampled only, the z raster's view when swapped in
+	VkImageLayout layout;
+	VkFormat format;
+	uint32 samples;
+	VkExtent2D extent;
+};
+
+static SavedDepth savedDepth;
+static Raster *savedZb;		// z raster it was saved from, nil if not valid
+
+static void
+destroySavedDepthCB(void *arg)
+{
+	SavedDepth *d = (SavedDepth*)arg;
+	if(d->view)
+		vkDestroyImageView(vkGlobals.device, d->view, nil);
+	vmaDestroyImage(vkGlobals.allocator, d->image, d->alloc);
+	rwFree(d);
+}
+
+// the frame may still use the old one
+static void
+retireSavedDepth(void)
+{
+	if(savedDepth.image && vkGlobals.device){
+		SavedDepth *old = rwNewT(SavedDepth, 1, MEMDUR_EVENT | ID_DRIVER);
+		*old = savedDepth;
+		deferDestroy(destroySavedDepthCB, old);
+	}
+	memset(&savedDepth, 0, sizeof(savedDepth));
+}
+
+void
+closeTarget(void)
+{
+	if(savedDepth.view)
+		vkDestroyImageView(vkGlobals.device, savedDepth.view, nil);
+	if(savedDepth.image)
+		vmaDestroyImage(vkGlobals.allocator, savedDepth.image, savedDepth.alloc);
+	memset(&savedDepth, 0, sizeof(savedDepth));
+	savedZb = nil;
+}
+
+static bool
+reserveSavedDepth(VkFormat format, uint32 samples, VkExtent2D extent)
+{
+	// single sampled it must fit the z raster exactly to take its place
+	if(savedDepth.image && savedDepth.format == format && savedDepth.samples == samples &&
+	   (samples > 1 ? savedDepth.extent.width >= extent.width && savedDepth.extent.height >= extent.height :
+	                  savedDepth.extent.width == extent.width && savedDepth.extent.height == extent.height))
+		return true;
+	retireSavedDepth();
+	VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = format;
+	ici.extent.width = extent.width;
+	ici.extent.height = extent.height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = (VkSampleCountFlagBits)samples;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	// multisampled images need an attachment usage,
+	// single sampled ones the z raster's
+	ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	if(samples == 1)
+		ici.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VmaAllocationCreateInfo aci = {};
+	aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	aci.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	if(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &savedDepth.image, &savedDepth.alloc, nil) != VK_SUCCESS){
+		memset(&savedDepth, 0, sizeof(savedDepth));
+		return false;
+	}
+	if(samples == 1){
+		// as the z raster's, depth views can only have one aspect
+		VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+		vci.image = savedDepth.image;
+		vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		vci.format = format;
+		vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+		vci.subresourceRange.levelCount = 1;
+		vci.subresourceRange.layerCount = 1;
+		if(vkCreateImageView(vkGlobals.device, &vci, nil, &savedDepth.view) != VK_SUCCESS){
+			vmaDestroyImage(vkGlobals.allocator, savedDepth.image, savedDepth.alloc);
+			memset(&savedDepth, 0, sizeof(savedDepth));
+			return false;
+		}
+	}
+	savedDepth.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	savedDepth.format = format;
+	savedDepth.samples = samples;
+	savedDepth.extent = extent;
+	return true;
+}
+
+// to a transfer destination, the old contents are dropped
+// but what last used them is waited on
+static void
+discardToTransferDst(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect, VkImageLayout from)
+{
+	VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+	layoutMasks(from, &b.srcStageMask, &b.srcAccessMask);
+	layoutMasks(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &b.dstStageMask, &b.dstAccessMask);
+	if(from == VK_IMAGE_LAYOUT_UNDEFINED)
+		b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+	b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = image;
+	b.subresourceRange.aspectMask = aspect;
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.layerCount = 1;
+	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+	dep.imageMemoryBarrierCount = 1;
+	dep.pImageMemoryBarriers = &b;
+	vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+// copies between the camera's depth and the saved one, the camera's ends up where it was
+static void
+copyDepth(bool toSaved)
+{
+	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+	if(hasStencil(savedDepth.format))
+		aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+	VkImageLayout camLayout = toSaved ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	VkImageLayout savedLayout = toSaved ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	VkImage camImage;
+	VkExtent2D extent;
+	if(target.samples > 1){
+		camImage = vkGlobals.msaaDepth;
+		transitionImage(cmd, camImage, aspect, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, camLayout);
+		extent = target.extent;
+	}else{
+		camImage = GETVKRASTEREXT(target.zb)->image;
+		transitionRaster(cmd, target.zb, camLayout);
+		// all of it, the saved one becomes the z raster
+		extent = savedDepth.extent;
+	}
+	if(toSaved)
+		discardToTransferDst(cmd, savedDepth.image, aspect, savedDepth.layout);
+	else
+		transitionImage(cmd, savedDepth.image, aspect, savedDepth.layout, savedLayout);
+	savedDepth.layout = savedLayout;
+
+	VkImageCopy r = {};
+	r.srcSubresource.aspectMask = aspect;
+	r.srcSubresource.layerCount = 1;
+	r.dstSubresource = r.srcSubresource;
+	r.extent.width = extent.width;
+	r.extent.height = extent.height;
+	r.extent.depth = 1;
+	if(toSaved)
+		vkCmdCopyImage(cmd, camImage, camLayout, savedDepth.image, savedLayout, 1, &r);
+	else
+		vkCmdCopyImage(cmd, savedDepth.image, savedLayout, camImage, camLayout, 1, &r);
+
+	if(target.samples > 1)
+		transitionImage(cmd, camImage, aspect, camLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	else
+		transitionRaster(cmd, target.zb, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+}
+
+// the saved image becomes the z raster's, the z raster's the next saved one
+static void
+swapDepth(void)
+{
+	VkRaster *natzb = GETVKRASTEREXT(target.zb);
+	VkImage image = natzb->image;
+	VmaAllocation alloc = natzb->alloc;
+	VkImageView view = natzb->view;
+	VkImageLayout layout = natzb->layout;
+	natzb->image = savedDepth.image;
+	natzb->alloc = savedDepth.alloc;
+	natzb->view = savedDepth.view;
+	natzb->layout = savedDepth.layout;
+	savedDepth.image = image;
+	savedDepth.alloc = alloc;
+	savedDepth.view = view;
+	savedDepth.layout = layout;
+	// the frame's commands so far used the old one, both are kept until it's done
+	natzb->useSerial = recordSerial;
+	target.depthView = natzb->view;
+	rasterReplaced(target.zb);
+}
+
+bool32
+saveDepth(void)
+{
+	savedZb = nil;
+	beginFrame();
+	if(!vkGlobals.frameStarted || target.fb == nil || target.zb == nil)
+		return 0;
+	VkRaster *natzb = GETVKRASTEREXT(target.zb);
+	VkExtent2D extent = target.extent;
+	if(target.samples == 1){
+		extent.width = target.zb->width;
+		extent.height = target.zb->height;
+	}
+	if((target.samples > 1 && vkGlobals.msaaDepth == VK_NULL_HANDLE) ||
+	   natzb->image == VK_NULL_HANDLE || natzb->numMips != 1 ||
+	   !reserveSavedDepth(natzb->format, target.samples, extent))
+		return 0;
+	endRendering();
+	{
+		TracyVkZone(tracyCtx, vkGlobals.cmd, "rt depth save");
+		copyDepth(true);
+	}
+	savedZb = target.zb;
+	return 1;
+}
+
+void
+restoreDepth(void)
+{
+	Raster *zb = savedZb;
+	savedZb = nil;
+	if(zb == nil || !vkGlobals.frameStarted || target.fb == nil || target.zb != zb)
+		return;
+	endRendering();
+	if(target.samples == 1 && savedDepth.samples == 1){
+		swapDepth();
+		return;
+	}
+	TracyVkZone(tracyCtx, vkGlobals.cmd, "rt depth restore");
+	copyDepth(false);
+}
 
 void
 beginUpdate(Camera *cam)

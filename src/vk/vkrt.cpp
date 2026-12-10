@@ -1,0 +1,2348 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <assert.h>
+
+#include "../rwbase.h"
+#include "../rwerror.h"
+#include "../rwplg.h"
+#include "../rwrender.h"
+#include "../rwengine.h"
+#include "../rwpipeline.h"
+#include "../rwobjects.h"
+#include "../rwanim.h"
+#include "../rwplugins.h"
+#ifdef RW_VULKAN
+#include "rwvk.h"
+#include "rwvkpipe.h"
+#include "vkdevice.h"
+#include "vkraster.h"
+#include "vkshader.h"
+#include "vkstate.h"
+#include "vktarget.h"
+#include "vkpipe.h"
+#include "vkskin.h"
+#include "vkrt.h"
+#include "vkprofile.h"
+#include <tracy/Tracy.hpp>
+
+#define PLUGIN_ID ID_DRIVER
+
+namespace rw {
+namespace vk {
+
+#include "shaders/spv/rtskin_comp.spv.inc"
+#include "shaders/spv/rtwind_comp.spv.inc"
+#include "shaders/spv/rtshadow_vert.spv.inc"
+#include "shaders/spv/rttrace_frag.spv.inc"
+#include "shaders/spv/rttrace_msaa_frag.spv.inc"
+#include "shaders/spv/rtshadow_frag.spv.inc"
+#include "shaders/spv/rtshadow_msaa_frag.spv.inc"
+
+enum {
+	TLAS_MIN_INSTANCES = 1024,
+	MIN_QUERIES = 256,
+	// blas builds of one command share at most this much scratch
+	SCRATCH_BATCH = 64*1024*1024,
+	MIN_HOST_SIZE = 1024*1024,
+	HOST_ALIGN = 256,
+	SKIN_GROUP_SIZE = 64,	// local_size_x of rtskin.comp
+	WIND_GROUP_SIZE = 64,	// local_size_x of rtwind.comp
+	// a wind atomic's blas outlives its last add by this many frames
+	WIND_KEEP_FRAMES = 300,
+	// shadow passes of a frame, one per camera
+	MAX_SHADOW_SETS = 8,
+	// color formats and sample counts the pass has a pipeline for
+	MAX_SHADOW_PIPES = 4,
+	// textures of alpha tested casters
+	MAX_TEXTURES = 16384,
+	NO_TEXTURE = 0xFFFFFFFF,
+	// their mip that the rays test is about this big
+	ALPHA_TEST_SIZE = 64,
+
+	SHADOW_BINDING_TLAS = 0,
+	SHADOW_BINDING_DEPTH = 1,
+	SHADOW_BINDING_GEOMETRIES = 2,
+	SHADOW_BINDING_TRACE = 3,
+	SHADOW_BINDING_SAMPLER = 4,
+	NUM_SHADOW_BINDINGS = 5
+};
+
+// how far it is lit and the distance, per 2x2 pixels
+static const VkFormat TRACE_FORMAT = VK_FORMAT_R16G16_SFLOAT;
+
+static const uint32 ID_RTSKIN = MAKEPLUGINID(VEND_DRIVER, PLATFORM_VULKAN);
+
+enum {
+	BUFFER_DEVICE,
+	BUFFER_HOST,	// written by the cpu, read by the gpu over the bus
+	BUFFER_MAPPED	// written once by the cpu, device memory if it can be mapped
+};
+
+struct RtBuffer
+{
+	VkBuffer buf;
+	VmaAllocation alloc;
+	VkDeviceAddress address;
+	uint8 *data;	// mapped, host buffers only
+	VkDeviceSize size;
+};
+
+struct RtAs
+{
+	VkAccelerationStructureKHR as;
+	RtBuffer buf;
+	VkDeviceAddress address;	// what instances reference
+};
+
+enum {
+	BLAS_BUILT,	// or will be before the tlas reads it
+	BLAS_EMPTY	// nothing casts a shadow
+};
+
+enum {
+	CAST_NONE,
+	CAST_OPAQUE,
+	CAST_ALPHA	// the rays test the texture's alpha
+};
+
+// a mesh that casts shadows
+struct RtGeometry
+{
+	uint32 numTriangles;
+	uint32 indexOffset;	// bytes
+	int32 mesh;
+	bool32 alpha;
+};
+
+struct RtBlas
+{
+	RtAs as;
+	int32 state;
+	// waiting for its compacted size, -1 for none
+	int32 queryFrame;
+	int32 query;
+	// with alpha tested meshes the triangles stay for the shadow pass
+	RtBuffer indices;
+	RtGeometry *geometries;
+	int32 numGeometries;
+};
+
+// a skinned atomic, or one swayed by the wind
+struct RtSkin
+{
+	// made for this header with this vertex buffer, wind ones for the header's rtId
+	InstanceDataHeader *header;
+	uint32 rtSerial;
+	uint32 numVertices;
+	// in words for the shader
+	uint32 stride;
+	uint32 posOffset;
+	uint32 weightOffset;
+	uint32 indexOffset;
+	uint32 colorOffset;
+	RtBuffer positions;	// float3 per vertex, written by rtskin.comp or rtwind.comp
+	RtBuffer indices;	// triangle lists of the meshes that cast shadows, host written once
+	RtGeometry *geometries;
+	int32 numGeometries;	// 0 when nothing casts a shadow
+	bool32 alpha;
+	RtAs as;
+	VkBuildAccelerationStructureFlagsKHR buildFlags;
+	VkDeviceSize buildScratch;
+	VkDeviceSize updateScratch;
+	bool32 built;
+	// of the frame it was added to
+	uint32 addSerial;
+	int32 firstBone;
+	int32 numBones;
+	// wind: its atomic, the frame's u_pipeWind and where it is in windSkins
+	bool32 wind;
+	Atomic *atomic;
+	float32 windParams[4];
+	int32 windIndex;
+	uint32 windSerial;	// rtSerial of the vertex buffer it was last swayed from
+};
+
+// keep in sync with rtskin.comp
+struct RtSkinPush
+{
+	VkDeviceAddress src;
+	VkDeviceAddress bones;
+	VkDeviceAddress dst;
+	uint32 stride;
+	uint32 posOffset;
+	uint32 weightOffset;
+	uint32 indexOffset;
+	uint32 numVertices;
+};
+
+// keep in sync with rtwind.comp
+struct RtWindPush
+{
+	VkDeviceAddress src;
+	VkDeviceAddress dst;
+	float32 wind[4];
+	uint32 stride;
+	uint32 posOffset;
+	uint32 colorOffset;
+	uint32 numVertices;
+};
+
+// keep in sync with rtcommon.glsl
+struct RtShadowPush
+{
+	float32 invViewProj[16];	// gl's clip space to the world, relative to the camera
+	float32 camPos[4];	// w the casters' range
+	float32 sun[4];
+	float32 pixelToNdc[4];
+	int32 rect[4];
+};
+
+// keep in sync with rttrace.frag
+struct RtAlphaGeometry
+{
+	VkDeviceAddress indices;
+	VkDeviceAddress vertices;
+	uint32 stride;	// in floats
+	uint32 uvOffset;
+	uint32 texture;
+	float32 lod;
+};
+
+struct RtShadowPipe
+{
+	VkFormat format;
+	uint32 samples;
+	VkPipeline pipeline;
+};
+
+struct RtTlas
+{
+	RtAs as;
+	uint32 maxInstances;
+	VkDeviceSize scratchSize;	// for maxInstances
+};
+
+struct RtFrame
+{
+	RtTlas tlas;
+	// instances, bone matrices and blas indices of the frame's builds
+	RtBuffer host;
+	VkDeviceSize hostPos;
+	RtBuffer scratch;
+	// compacted sizes of the blases the frame built
+	VkQueryPool queries;
+	int32 maxQueries;
+	int32 numQueries;
+	RtBlas **queried;	// per query, nil when the blas went away
+	uint32 serial;	// frameSerial of its last build
+	VkDescriptorPool shadowPool;	// sets of the shadow passes, reset with the frame
+	// the alpha tested geometries of the last build's instances
+	VkBuffer geometryBuf;
+	VkDeviceSize geometryPos;
+	VkDeviceSize geometrySize;
+};
+
+struct RtInstance
+{
+	VkTransformMatrixKHR transform;
+	InstanceDataHeader *header;	// rigid
+	RtSkin *skin;	// skinned
+};
+
+static RtFrame rtFrames[VK_MAX_FRAMES];
+static VkDescriptorSetLayout shadowSetLayout;
+static VkPipelineLayout shadowLayout;
+static VkSampler shadowSampler;
+static VkSampler alphaSampler;
+static VkShaderModule shadowVert;
+static VkShaderModule traceFrag;
+static VkShaderModule traceFragMsaa;
+static VkShaderModule shadowFrag;
+static VkShaderModule shadowFragMsaa;
+static VkPipeline tracePipes[2];	// single sampled and multisampled depth
+static RtShadowPipe shadowPipes[MAX_SHADOW_PIPES];
+static int32 numShadowPipes;
+
+// the half resolution trace, grown as needed
+struct RtImage
+{
+	VkImage image;
+	VmaAllocation alloc;
+	VkImageView view;
+	VkExtent2D extent;
+};
+static RtImage traceImage;
+static VkImageLayout traceLayout;
+
+// textures of alpha tested casters, a slot per raster from its first use until it goes away
+static VkDescriptorSetLayout textureSetLayout;
+static VkDescriptorPool texturePool;
+static VkDescriptorSet textureSet;
+static uint32 maxTextures;
+static uint32 nextSlot;
+static uint32 *freeSlots;
+static uint32 numFreeSlots;
+static uint32 rtEpoch;	// slots of rasters from before openRt are gone
+static VkPipelineLayout skinLayout;
+static VkPipeline skinPipeline;
+static VkPipelineLayout windLayout;
+static VkPipeline windPipeline;
+static VkDeviceSize scratchAlign;
+static int32 skinOffset;	// RtSkin* of an atomic
+
+static uint32 frameSerial;	// bumped by every frame
+static uint32 builtSerial;	// frame of the last build
+static uint32 addSerial;	// bumped by rtBeginFrame
+static uint32 headerSerial;
+static float32 sunDir[4];	// as rtSetSun gave it
+static float32 sunRange;
+
+// what was added since rtBeginFrame
+static RtInstance *instances;
+static int32 numInstances, maxInstances;
+static RtSkin **skins;	// each once
+static int32 numSkins, maxSkins;
+// every wind one that has a blas, to drop those not added for a while
+static RtSkin **windSkins;
+static int32 numWindSkins, maxWindSkins;
+static Matrix *bones;
+static int32 numBones, maxBones;
+// of a build
+static InstanceDataHeader **newHeaders;
+static int32 maxNewHeaders;
+
+static VkDeviceSize
+alignSize(VkDeviceSize size, VkDeviceSize align)
+{
+	return (size + align-1)/align*align;
+}
+
+/*
+ * buffers and acceleration structures
+ */
+
+static bool32
+createRtBuffer(RtBuffer *b, VkDeviceSize size, VkBufferUsageFlags usage, int32 kind, VkDeviceSize align)
+{
+	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	info.size = size ? size : 4;
+	info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VmaAllocationCreateInfo ainfo = {};
+	ainfo.usage = kind == BUFFER_HOST ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	if(kind != BUFFER_DEVICE)
+		ainfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+	VmaAllocationInfo allocInfo;
+	if(vmaCreateBufferWithAlignment(vkGlobals.allocator, &info, &ainfo, align,
+	                                &b->buf, &b->alloc, &allocInfo) != VK_SUCCESS){
+		memset(b, 0, sizeof(*b));
+		return 0;
+	}
+	b->data = (uint8*)allocInfo.pMappedData;
+	b->size = info.size;
+	VkBufferDeviceAddressInfo dinfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+	dinfo.buffer = b->buf;
+	b->address = vkGetBufferDeviceAddress(vkGlobals.device, &dinfo);
+	return 1;
+}
+
+static void
+destroyRtBuffer(RtBuffer *b)
+{
+	if(b->buf)
+		vmaDestroyBuffer(vkGlobals.allocator, b->buf, b->alloc);
+	memset(b, 0, sizeof(*b));
+}
+
+static void
+destroyRtBufferCB(void *arg)
+{
+	destroyRtBuffer((RtBuffer*)arg);
+	rwFree(arg);
+}
+
+// the gpu may still read it this frame
+static void
+retireRtBuffer(RtBuffer *b)
+{
+	// device is gone after Engine::stop, it took the buffer with it
+	if(b->buf && vkGlobals.device){
+		RtBuffer *old = rwNewT(RtBuffer, 1, MEMDUR_EVENT | ID_DRIVER);
+		*old = *b;
+		deferDestroy(destroyRtBufferCB, old);
+	}
+	memset(b, 0, sizeof(*b));
+}
+
+static bool32
+createAs(RtAs *a, VkAccelerationStructureTypeKHR type, VkDeviceSize size)
+{
+	if(!createRtBuffer(&a->buf, size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, BUFFER_DEVICE, 256)){
+		memset(a, 0, sizeof(*a));
+		return 0;
+	}
+	VkAccelerationStructureCreateInfoKHR info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR };
+	info.buffer = a->buf.buf;
+	info.size = size;
+	info.type = type;
+	if(vkCreateAccelerationStructureKHR(vkGlobals.device, &info, nil, &a->as) != VK_SUCCESS){
+		destroyRtBuffer(&a->buf);
+		memset(a, 0, sizeof(*a));
+		return 0;
+	}
+	VkAccelerationStructureDeviceAddressInfoKHR dinfo = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR };
+	dinfo.accelerationStructure = a->as;
+	a->address = vkGetAccelerationStructureDeviceAddressKHR(vkGlobals.device, &dinfo);
+	return 1;
+}
+
+static void
+destroyAs(RtAs *a)
+{
+	if(a->as)
+		vkDestroyAccelerationStructureKHR(vkGlobals.device, a->as, nil);
+	destroyRtBuffer(&a->buf);
+	memset(a, 0, sizeof(*a));
+}
+
+static void
+destroyAsCB(void *arg)
+{
+	destroyAs((RtAs*)arg);
+	rwFree(arg);
+}
+
+static void
+retireAs(RtAs *a)
+{
+	if(a->as && vkGlobals.device){
+		RtAs *old = rwNewT(RtAs, 1, MEMDUR_EVENT | ID_DRIVER);
+		*old = *a;
+		deferDestroy(destroyAsCB, old);
+	}
+	memset(a, 0, sizeof(*a));
+}
+
+static void
+memoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+	VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
+{
+	VkMemoryBarrier2 mem = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+	mem.srcStageMask = srcStage;
+	mem.srcAccessMask = srcAccess;
+	mem.dstStageMask = dstStage;
+	mem.dstAccessMask = dstAccess;
+	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+	dep.memoryBarrierCount = 1;
+	dep.pMemoryBarriers = &mem;
+	vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+/*
+ * geometry
+ */
+
+static AttribDesc*
+findAttrib(InstanceDataHeader *header, uint32 index)
+{
+	for(int32 i = 0; i < header->numAttribs; i++)
+		if(header->attribDesc[i].index == index)
+			return &header->attribDesc[i];
+	return nil;
+}
+
+// glass casts nothing. the rays test the alpha of textures that have it, unless it's never under half
+static int32
+casterType(InstanceDataHeader *header, Material *m)
+{
+	if(m->color.alpha != 0xFF)
+		return CAST_NONE;
+	Raster *r = m->texture ? m->texture->raster : nil;
+	if(r == nil)
+		return CAST_OPAQUE;
+	VkRaster *natras = GETVKRASTEREXT(r);
+	if(!natras->hasAlpha || natras->solidAlpha)
+		return CAST_OPAQUE;
+	AttribDesc *uv = findAttrib(header, ATTRIB_TEXCOORDS0);
+	return uv && uv->format == VK_FORMAT_R32G32_SFLOAT ? CAST_ALPHA : CAST_NONE;
+}
+
+static uint32
+maxMeshIndices(InstanceDataHeader *header, InstanceData *inst)
+{
+	if(header->primType == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)
+		return inst->numIndex > 2 ? (inst->numIndex-2)*3 : 0;
+	return inst->numIndex/3*3;
+}
+
+// the mesh as a triangle list without degenerates, returns the number of triangles
+static uint32
+meshTriangles(InstanceDataHeader *header, InstanceData *inst, uint16 *out)
+{
+	uint16 *idx = (uint16*)((uint8*)header->indexBuffer + inst->offset);
+	bool32 strip = header->primType == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+	uint32 numTris = maxMeshIndices(header, inst)/3;
+	uint32 n = 0;
+	for(uint32 i = 0; i < numTris; i++){
+		uint16 *t = strip ? &idx[i] : &idx[i*3];
+		if(t[0] == t[1] || t[1] == t[2] || t[0] == t[2])
+			continue;
+		if(t[0] >= header->totalNumVertex || t[1] >= header->totalNumVertex || t[2] >= header->totalNumVertex)
+			continue;
+		out[n*3] = t[0];
+		out[n*3+1] = t[1];
+		out[n*3+2] = t[2];
+		n++;
+	}
+	return n;
+}
+
+static void
+setTriangles(VkAccelerationStructureGeometryKHR *g, VkDeviceAddress vertices, uint32 stride,
+	uint32 numVertices, VkDeviceAddress indices, bool32 alpha)
+{
+	memset(g, 0, sizeof(*g));
+	g->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+	g->geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+	// optimisation: alpha tested ones may be tested twice, the test gives the same answer and the rays stop at
+	// the first hit. guaranteeing once keeps the builder from splitting big triangles, as palm leaves are,
+	// so their boxes are loose and the rays test far more of them
+	g->flags = alpha ? 0 : VK_GEOMETRY_OPAQUE_BIT_KHR;
+	VkAccelerationStructureGeometryTrianglesDataKHR *t = &g->geometry.triangles;
+	t->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+	t->vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+	t->vertexData.deviceAddress = vertices;
+	t->vertexStride = stride;
+	t->maxVertex = numVertices-1;
+	t->indexType = VK_INDEX_TYPE_UINT16;
+	t->indexData.deviceAddress = indices;
+}
+
+static void
+setTransform(VkTransformMatrixKHR *t, Matrix *m)
+{
+	t->matrix[0][0] = m->right.x;
+	t->matrix[0][1] = m->up.x;
+	t->matrix[0][2] = m->at.x;
+	t->matrix[0][3] = m->pos.x;
+	t->matrix[1][0] = m->right.y;
+	t->matrix[1][1] = m->up.y;
+	t->matrix[1][2] = m->at.y;
+	t->matrix[1][3] = m->pos.y;
+	t->matrix[2][0] = m->right.z;
+	t->matrix[2][1] = m->up.z;
+	t->matrix[2][2] = m->at.z;
+	t->matrix[2][3] = m->pos.z;
+}
+
+/*
+ * rigid blases, one per header
+ */
+
+static void
+destroyBlas(RtBlas *b)
+{
+	if(b->queryFrame >= 0)
+		rtFrames[b->queryFrame].queried[b->query] = nil;
+	retireAs(&b->as);
+	retireRtBuffer(&b->indices);
+	rwFree(b->geometries);
+	rwFree(b);
+}
+
+void
+rtInitHeader(InstanceDataHeader *header)
+{
+	getVkHeader(header)->blas = nil;
+	getVkHeader(header)->rtSerial = ++headerSerial;
+	getVkHeader(header)->rtId = headerSerial;
+}
+
+void
+rtReleaseHeader(InstanceDataHeader *header, bool32 moved)
+{
+	InstanceDataHeaderVk *h = getVkHeader(header);
+	// optimisation: the blas has its own copy of the positions and the shadow pass reads
+	// the uvs from the current vertex buffer, so a reinstance of only the colours keeps it.
+	// the day/night colours reinstance all the buildings at dawn and dusk
+	if(h->blas && moved){
+		destroyBlas(h->blas);
+		h->blas = nil;
+	}
+	h->rtSerial = ++headerSerial;
+}
+
+/*
+ * skinned atomics and the ones swayed by the wind
+ */
+
+static void
+destroySkin(RtSkin *skin)
+{
+	if(skin->windIndex >= 0){
+		RtSkin *last = windSkins[--numWindSkins];
+		windSkins[skin->windIndex] = last;
+		last->windIndex = skin->windIndex;
+	}
+	retireRtBuffer(&skin->positions);
+	retireRtBuffer(&skin->indices);
+	retireAs(&skin->as);
+	rwFree(skin->geometries);
+	rwFree(skin);
+}
+
+static RtSkin*
+newSkin(InstanceDataHeader *header)
+{
+	RtSkin *skin = rwNewT(RtSkin, 1, MEMDUR_EVENT | ID_DRIVER);
+	memset(skin, 0, sizeof(*skin));
+	skin->header = header;
+	skin->numVertices = header->totalNumVertex;
+	skin->windIndex = -1;
+	AttribDesc *pos = findAttrib(header, ATTRIB_POS);
+	skin->stride = pos->stride/4;
+	skin->posOffset = pos->offset/4;
+	return skin;
+}
+
+// the casters' indices, the positions the shader writes and the blas.
+// numGeometries stays 0 if nothing casts a shadow or it failed
+static void
+initSkinBlas(RtSkin *skin, VkBuildAccelerationStructureFlagsKHR flags)
+{
+	InstanceDataHeader *header = skin->header;
+	int32 n = 0;
+	uint32 numIndices = 0;
+	InstanceData *inst = header->inst;
+	// each mesh starts 4 aligned, the shadow pass reads words
+	for(uint32 i = 0; i < header->numMeshes; i++, inst++)
+		if(casterType(header, inst->material) != CAST_NONE){
+			numIndices += alignSize(maxMeshIndices(header, inst), 2);
+			n++;
+		}
+	if(n == 0 || numIndices == 0)
+		return;
+
+	if(!createRtBuffer(&skin->indices, numIndices*2,
+	                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, BUFFER_MAPPED, 4) ||
+	   !createRtBuffer(&skin->positions, header->totalNumVertex*12,
+	                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+	                   BUFFER_DEVICE, 16)){
+		destroyRtBuffer(&skin->indices);
+		destroyRtBuffer(&skin->positions);
+		return;
+	}
+	skin->geometries = rwNewT(RtGeometry, n, MEMDUR_EVENT | ID_DRIVER);
+	VkAccelerationStructureGeometryKHR *geoms = rwNewT(VkAccelerationStructureGeometryKHR, n, MEMDUR_FUNCTION | ID_DRIVER);
+	uint32 *counts = rwNewT(uint32, n, MEMDUR_FUNCTION | ID_DRIVER);
+	uint32 offset = 0;
+	int32 g = 0;
+	inst = header->inst;
+	for(uint32 i = 0; i < header->numMeshes; i++, inst++){
+		int32 type = casterType(header, inst->material);
+		if(type == CAST_NONE)
+			continue;
+		uint32 nt = meshTriangles(header, inst, (uint16*)(skin->indices.data + offset));
+		RtGeometry *rg = &skin->geometries[g];
+		rg->numTriangles = nt;
+		rg->indexOffset = offset;
+		rg->mesh = i;
+		rg->alpha = type == CAST_ALPHA;
+		if(rg->alpha)
+			skin->alpha = 1;
+		setTriangles(&geoms[g], skin->positions.address, 12, skin->numVertices, skin->indices.address + offset, rg->alpha);
+		counts[g] = nt;
+		offset = alignSize(offset + nt*3*2, 4);
+		g++;
+	}
+	vmaFlushAllocation(vkGlobals.allocator, skin->indices.alloc, 0, VK_WHOLE_SIZE);
+
+	VkAccelerationStructureBuildGeometryInfoKHR info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+	info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+	info.flags = flags;
+	info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	info.geometryCount = n;
+	info.pGeometries = geoms;
+	VkAccelerationStructureBuildSizesInfoKHR sizes = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+	vkGetAccelerationStructureBuildSizesKHR(vkGlobals.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+		&info, counts, &sizes);
+	rwFree(counts);
+	rwFree(geoms);
+	if(!createAs(&skin->as, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, sizes.accelerationStructureSize)){
+		destroyRtBuffer(&skin->indices);
+		destroyRtBuffer(&skin->positions);
+		return;
+	}
+	skin->buildFlags = flags;
+	skin->buildScratch = sizes.buildScratchSize;
+	skin->updateScratch = sizes.updateScratchSize;
+	skin->numGeometries = n;
+}
+
+// numGeometries stays 0 if nothing casts a shadow or it failed
+static RtSkin*
+createSkin(InstanceDataHeader *header)
+{
+	RtSkin *skin = newSkin(header);
+	skin->rtSerial = getVkHeader(header)->rtSerial;
+	AttribDesc *weights = findAttrib(header, ATTRIB_WEIGHTS);
+	AttribDesc *indices = findAttrib(header, ATTRIB_INDICES);
+	if(weights->format != VK_FORMAT_R32G32B32A32_SFLOAT || indices->format != VK_FORMAT_R8G8B8A8_USCALED)
+		return skin;
+	skin->weightOffset = weights->offset/4;
+	skin->indexOffset = indices->offset/4;
+	initSkinBlas(skin, VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+		VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR);
+	return skin;
+}
+
+// a vertex with a prelight alpha under 255 sways
+static bool32
+hasWindMask(InstanceDataHeader *header, AttribDesc *color)
+{
+	// can't tell without the cpu's copy
+	if(header->vertexBuffer == nil)
+		return 1;
+	uint8 *alpha = header->vertexBuffer + color->offset + 3;
+	for(uint32 i = 0; i < header->totalNumVertex; i++, alpha += color->stride)
+		if(*alpha != 0xFF)
+			return 1;
+	return 0;
+}
+
+// numGeometries stays 0 if it doesn't sway, nothing casts a shadow or it failed.
+// reinstancing only changes the colours, so it keeps it
+static RtSkin*
+createWindSkin(Atomic *atomic, InstanceDataHeader *header)
+{
+	RtSkin *skin = newSkin(header);
+	skin->rtSerial = getVkHeader(header)->rtId;
+	skin->wind = 1;
+	skin->atomic = atomic;
+	if(numWindSkins >= maxWindSkins){
+		maxWindSkins = maxWindSkins ? maxWindSkins*2 : 256;
+		windSkins = rwResizeT(RtSkin*, windSkins, maxWindSkins, MEMDUR_EVENT | ID_DRIVER);
+	}
+	skin->windIndex = numWindSkins;
+	windSkins[numWindSkins++] = skin;
+
+	AttribDesc *color = findAttrib(header, ATTRIB_COLOR);
+	if(color == nil || color->format != VK_FORMAT_R8G8B8A8_UNORM || !hasWindMask(header, color))
+		return skin;
+	skin->colorOffset = color->offset/4;
+	// optimisation: built once and refitted, the sway is small, so it's built for tracing
+	initSkinBlas(skin, VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+		VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR);
+	return skin;
+}
+
+// wind blases not added for a while go, their atomics make them again when they're near
+static void
+dropOldWindSkins(void)
+{
+	for(int32 i = numWindSkins-1; i >= 0; i--){
+		RtSkin *skin = windSkins[i];
+		if(addSerial - skin->addSerial <= WIND_KEEP_FRAMES)
+			continue;
+		*PLUGINOFFSET(RtSkin*, skin->atomic, skinOffset) = nil;
+		destroySkin(skin);
+	}
+}
+
+static void*
+createSkinPlugin(void *object, int32 offset, int32)
+{
+	*PLUGINOFFSET(RtSkin*, object, offset) = nil;
+	return object;
+}
+
+static void*
+destroySkinPlugin(void *object, int32 offset, int32)
+{
+	RtSkin **skin = PLUGINOFFSET(RtSkin*, object, offset);
+	if(*skin)
+		destroySkin(*skin);
+	*skin = nil;
+	return object;
+}
+
+static void*
+copySkinPlugin(void *dst, void *src, int32 offset, int32)
+{
+	// made again for the copy when it's added
+	*PLUGINOFFSET(RtSkin*, dst, offset) = nil;
+	return dst;
+}
+
+void
+registerRtPlugin(void)
+{
+	skinOffset = Atomic::registerPlugin(sizeof(RtSkin*), ID_RTSKIN,
+	                                    createSkinPlugin, destroySkinPlugin, copySkinPlugin);
+}
+
+/*
+ * top level, one per frame in flight
+ */
+
+static void
+setInstances(VkAccelerationStructureGeometryKHR *g, VkDeviceAddress data)
+{
+	memset(g, 0, sizeof(*g));
+	g->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+	g->geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+	g->geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+	g->geometry.instances.data.deviceAddress = data;
+}
+
+static bool32
+createTlas(RtTlas *t, uint32 maxInstances)
+{
+	VkAccelerationStructureGeometryKHR geo;
+	setInstances(&geo, 0);
+	VkAccelerationStructureBuildGeometryInfoKHR info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+	info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+	info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+	info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	info.geometryCount = 1;
+	info.pGeometries = &geo;
+	VkAccelerationStructureBuildSizesInfoKHR sizes = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+	vkGetAccelerationStructureBuildSizesKHR(vkGlobals.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+		&info, &maxInstances, &sizes);
+	memset(t, 0, sizeof(*t));
+	if(!createAs(&t->as, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, sizes.accelerationStructureSize))
+		return 0;
+	t->maxInstances = maxInstances;
+	t->scratchSize = sizes.buildScratchSize;
+	return 1;
+}
+
+// commands of this frame may still use it
+static void
+retireTlas(RtTlas *t)
+{
+	retireAs(&t->as);
+	memset(t, 0, sizeof(*t));
+}
+
+static void
+recordTlasBuild(VkCommandBuffer cmd, RtFrame *f, VkDeviceAddress instances, uint32 n)
+{
+	VkAccelerationStructureGeometryKHR geo;
+	setInstances(&geo, instances);
+	VkAccelerationStructureBuildGeometryInfoKHR info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+	info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+	info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+	info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	info.dstAccelerationStructure = f->tlas.as.as;
+	info.geometryCount = 1;
+	info.pGeometries = &geo;
+	info.scratchData.deviceAddress = f->scratch.address;
+	VkAccelerationStructureBuildRangeInfoKHR range = {};
+	range.primitiveCount = n;
+	const VkAccelerationStructureBuildRangeInfoKHR *pRange = &range;
+	vkCmdBuildAccelerationStructuresKHR(cmd, 1, &info, &pRange);
+}
+
+static bool32
+reserveScratch(RtFrame *f, VkDeviceSize size)
+{
+	if(f->scratch.size >= size)
+		return 1;
+	retireRtBuffer(&f->scratch);
+	return createRtBuffer(&f->scratch, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, BUFFER_DEVICE, scratchAlign);
+}
+
+// a new buffer starts at 0, the old one goes with the frame
+static bool32
+reserveHost(RtFrame *f, VkDeviceSize size)
+{
+	if(f->hostPos + size <= f->host.size)
+		return 1;
+	VkDeviceSize newSize = f->host.size*2;
+	if(newSize < size)
+		newSize = size;
+	if(newSize < MIN_HOST_SIZE)
+		newSize = MIN_HOST_SIZE;
+	retireRtBuffer(&f->host);
+	f->hostPos = 0;
+	return createRtBuffer(&f->host, newSize,
+		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		BUFFER_HOST, HOST_ALIGN);
+}
+
+static VkDeviceSize
+allocHost(RtFrame *f, VkDeviceSize size)
+{
+	VkDeviceSize pos = f->hostPos;
+	f->hostPos = alignSize(pos + size, HOST_ALIGN);
+	return pos;
+}
+
+/*
+ * the trace's image
+ */
+
+static void
+destroyTraceImage(RtImage *t)
+{
+	if(t->view)
+		vkDestroyImageView(vkGlobals.device, t->view, nil);
+	if(t->image)
+		vmaDestroyImage(vkGlobals.allocator, t->image, t->alloc);
+	memset(t, 0, sizeof(*t));
+}
+
+static void
+destroyTraceImageCB(void *arg)
+{
+	destroyTraceImage((RtImage*)arg);
+	rwFree(arg);
+}
+
+static bool32
+reserveTraceImage(uint32 width, uint32 height)
+{
+	if(traceImage.image && traceImage.extent.width >= width && traceImage.extent.height >= height)
+		return 1;
+	if(width < traceImage.extent.width)
+		width = traceImage.extent.width;
+	if(height < traceImage.extent.height)
+		height = traceImage.extent.height;
+	// passes of this frame may still read the old one
+	if(traceImage.image){
+		RtImage *old = rwNewT(RtImage, 1, MEMDUR_EVENT | ID_DRIVER);
+		*old = traceImage;
+		deferDestroy(destroyTraceImageCB, old);
+		memset(&traceImage, 0, sizeof(traceImage));
+	}
+	traceLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+	VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = TRACE_FORMAT;
+	ici.extent.width = width;
+	ici.extent.height = height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VmaAllocationCreateInfo aci = {};
+	aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	aci.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	if(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &traceImage.image, &traceImage.alloc, nil) != VK_SUCCESS){
+		memset(&traceImage, 0, sizeof(traceImage));
+		return 0;
+	}
+	VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+	vci.image = traceImage.image;
+	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	vci.format = TRACE_FORMAT;
+	vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	vci.subresourceRange.levelCount = 1;
+	vci.subresourceRange.layerCount = 1;
+	if(vkCreateImageView(vkGlobals.device, &vci, nil, &traceImage.view) != VK_SUCCESS){
+		destroyTraceImage(&traceImage);
+		return 0;
+	}
+	traceImage.extent.width = width;
+	traceImage.extent.height = height;
+	return 1;
+}
+
+/*
+ * textures of alpha tested casters
+ */
+
+static void
+freeSlotCB(void *arg)
+{
+	// rt is closed, the slots went with it
+	if(freeSlots)
+		freeSlots[numFreeSlots++] = (uint32)(uintptr)arg - 1;
+}
+
+void
+rtReleaseRaster(Raster *raster)
+{
+	VkRaster *natras = GETVKRASTEREXT(raster);
+	if(natras->rtSlot == 0)
+		return;
+	// frames in flight may still sample it
+	if(freeSlots && natras->rtEpoch == rtEpoch && vkGlobals.device)
+		deferDestroy(freeSlotCB, (void*)(uintptr)natras->rtSlot);
+	natras->rtSlot = 0;
+}
+
+static uint32
+textureSlot(Material *m)
+{
+	Raster *r = m->texture ? m->texture->raster : nil;
+	if(r == nil || (r->type != Raster::TEXTURE && r->type != Raster::NORMAL))
+		return NO_TEXTURE;
+	VkRaster *natras = GETVKRASTEREXT(r);
+	if(natras->rtSlot && natras->rtEpoch == rtEpoch)
+		return natras->rtSlot - 1;
+	if(natras->view == VK_NULL_HANDLE || natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+		return NO_TEXTURE;
+	uint32 slot;
+	if(numFreeSlots)
+		slot = freeSlots[--numFreeSlots];
+	else if(nextSlot < maxTextures)
+		slot = nextSlot++;
+	else
+		return NO_TEXTURE;
+	VkDescriptorImageInfo img = {};
+	img.imageView = natras->view;
+	img.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	w.dstSet = textureSet;
+	w.dstBinding = 0;
+	w.dstArrayElement = slot;
+	w.descriptorCount = 1;
+	w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	w.pImageInfo = &img;
+	vkUpdateDescriptorSets(vkGlobals.device, 1, &w, 0, nil);
+	natras->rtSlot = slot + 1;
+	natras->rtEpoch = rtEpoch;
+	return slot;
+}
+
+// the mip about ALPHA_TEST_SIZE big, the sampler clamps it to the ones there are
+static float32
+alphaTestLod(Material *m)
+{
+	Raster *r = m->texture ? m->texture->raster : nil;
+	if(r == nil)
+		return 0.0f;
+	int32 size = r->width > r->height ? r->width : r->height;
+	float32 lod = 0.0f;
+	while(size > ALPHA_TEST_SIZE){
+		size /= 2;
+		lod += 1.0f;
+	}
+	return lod;
+}
+
+static bool32
+createTextureSet(void)
+{
+	VkPhysicalDeviceVulkan12Properties p12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
+	VkPhysicalDeviceProperties2 props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+	props.pNext = &p12;
+	vkGetPhysicalDeviceProperties2(vkGlobals.physDevice, &props);
+	maxTextures = MAX_TEXTURES;
+	if(maxTextures > p12.maxDescriptorSetUpdateAfterBindSampledImages)
+		maxTextures = p12.maxDescriptorSetUpdateAfterBindSampledImages;
+	if(maxTextures > p12.maxPerStageDescriptorUpdateAfterBindSampledImages)
+		maxTextures = p12.maxPerStageDescriptorUpdateAfterBindSampledImages;
+	// the stage's other resources
+	if(maxTextures + 8 > p12.maxPerStageUpdateAfterBindResources)
+		maxTextures = p12.maxPerStageUpdateAfterBindResources > 8 ? p12.maxPerStageUpdateAfterBindResources - 8 : 0;
+	if(maxTextures == 0)
+		return 0;
+
+	VkDescriptorSetLayoutBinding bind = {};
+	bind.binding = 0;
+	bind.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	bind.descriptorCount = maxTextures;
+	bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	// slots are written while frames in flight use others
+	VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+		VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+	VkDescriptorSetLayoutBindingFlagsCreateInfo finfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO };
+	finfo.bindingCount = 1;
+	finfo.pBindingFlags = &flags;
+	VkDescriptorSetLayoutCreateInfo sinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	sinfo.pNext = &finfo;
+	sinfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+	sinfo.bindingCount = 1;
+	sinfo.pBindings = &bind;
+	if(vkCreateDescriptorSetLayout(vkGlobals.device, &sinfo, nil, &textureSetLayout) != VK_SUCCESS){
+		textureSetLayout = VK_NULL_HANDLE;
+		return 0;
+	}
+	VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, maxTextures };
+	VkDescriptorPoolCreateInfo pinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+	pinfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+	pinfo.maxSets = 1;
+	pinfo.poolSizeCount = 1;
+	pinfo.pPoolSizes = &size;
+	if(vkCreateDescriptorPool(vkGlobals.device, &pinfo, nil, &texturePool) != VK_SUCCESS){
+		texturePool = VK_NULL_HANDLE;
+		return 0;
+	}
+	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	ainfo.descriptorPool = texturePool;
+	ainfo.descriptorSetCount = 1;
+	ainfo.pSetLayouts = &textureSetLayout;
+	if(vkAllocateDescriptorSets(vkGlobals.device, &ainfo, &textureSet) != VK_SUCCESS){
+		textureSet = VK_NULL_HANDLE;
+		return 0;
+	}
+	freeSlots = rwNewT(uint32, maxTextures, MEMDUR_EVENT | ID_DRIVER);
+	numFreeSlots = 0;
+	nextSlot = 0;
+	return 1;
+}
+
+/*
+ * lifetime
+ */
+
+void
+closeRt(void)
+{
+	VkDevice dev = vkGlobals.device;
+	for(int32 i = 0; i < VK_MAX_FRAMES; i++){
+		RtFrame *f = &rtFrames[i];
+		destroyAs(&f->tlas.as);
+		destroyRtBuffer(&f->host);
+		destroyRtBuffer(&f->scratch);
+		if(f->queries)
+			vkDestroyQueryPool(dev, f->queries, nil);
+		for(int32 j = 0; j < f->numQueries; j++)
+			if(f->queried[j])
+				f->queried[j]->queryFrame = -1;
+		rwFree(f->queried);
+		if(f->shadowPool)
+			vkDestroyDescriptorPool(dev, f->shadowPool, nil);
+		memset(f, 0, sizeof(*f));
+	}
+	destroyTraceImage(&traceImage);
+	for(int32 i = 0; i < 2; i++){
+		if(tracePipes[i])
+			vkDestroyPipeline(dev, tracePipes[i], nil);
+		tracePipes[i] = VK_NULL_HANDLE;
+	}
+	if(texturePool)
+		vkDestroyDescriptorPool(dev, texturePool, nil);
+	if(textureSetLayout)
+		vkDestroyDescriptorSetLayout(dev, textureSetLayout, nil);
+	texturePool = VK_NULL_HANDLE;
+	textureSetLayout = VK_NULL_HANDLE;
+	textureSet = VK_NULL_HANDLE;
+	rwFree(freeSlots);
+	freeSlots = nil;
+	numFreeSlots = 0;
+	nextSlot = 0;
+	maxTextures = 0;
+	if(skinPipeline)
+		vkDestroyPipeline(dev, skinPipeline, nil);
+	if(skinLayout)
+		vkDestroyPipelineLayout(dev, skinLayout, nil);
+	skinPipeline = VK_NULL_HANDLE;
+	skinLayout = VK_NULL_HANDLE;
+	if(windPipeline)
+		vkDestroyPipeline(dev, windPipeline, nil);
+	if(windLayout)
+		vkDestroyPipelineLayout(dev, windLayout, nil);
+	windPipeline = VK_NULL_HANDLE;
+	windLayout = VK_NULL_HANDLE;
+	for(int32 i = 0; i < numShadowPipes; i++)
+		vkDestroyPipeline(dev, shadowPipes[i].pipeline, nil);
+	numShadowPipes = 0;
+	VkShaderModule *mods[5] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa };
+	for(int32 i = 0; i < 5; i++){
+		if(*mods[i])
+			vkDestroyShaderModule(dev, *mods[i], nil);
+		*mods[i] = VK_NULL_HANDLE;
+	}
+	if(shadowLayout)
+		vkDestroyPipelineLayout(dev, shadowLayout, nil);
+	if(shadowSetLayout)
+		vkDestroyDescriptorSetLayout(dev, shadowSetLayout, nil);
+	if(shadowSampler)
+		vkDestroySampler(dev, shadowSampler, nil);
+	if(alphaSampler)
+		vkDestroySampler(dev, alphaSampler, nil);
+	shadowLayout = VK_NULL_HANDLE;
+	shadowSetLayout = VK_NULL_HANDLE;
+	shadowSampler = VK_NULL_HANDLE;
+	alphaSampler = VK_NULL_HANDLE;
+	// the atomics make them again
+	for(int32 i = 0; i < numWindSkins; i++){
+		RtSkin *skin = windSkins[i];
+		*PLUGINOFFSET(RtSkin*, skin->atomic, skinOffset) = nil;
+		destroyRtBuffer(&skin->positions);
+		destroyRtBuffer(&skin->indices);
+		destroyAs(&skin->as);
+		rwFree(skin->geometries);
+		rwFree(skin);
+	}
+	rwFree(windSkins);
+	windSkins = nil;
+	numWindSkins = maxWindSkins = 0;
+	rwFree(instances);
+	rwFree(skins);
+	rwFree(bones);
+	rwFree(newHeaders);
+	instances = nil;
+	skins = nil;
+	bones = nil;
+	newHeaders = nil;
+	numInstances = maxInstances = 0;
+	numSkins = maxSkins = 0;
+	numBones = maxBones = 0;
+	maxNewHeaders = 0;
+}
+
+static bool32
+createComputePipeline(const uint32 *code, size_t size, uint32 pushSize, VkPipelineLayout *layout, VkPipeline *pipeline)
+{
+	VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize };
+	VkPipelineLayoutCreateInfo linfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	linfo.pushConstantRangeCount = 1;
+	linfo.pPushConstantRanges = &push;
+	if(vkCreatePipelineLayout(vkGlobals.device, &linfo, nil, layout) != VK_SUCCESS){
+		*layout = VK_NULL_HANDLE;
+		return 0;
+	}
+	VkShaderModuleCreateInfo mci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+	mci.codeSize = size;
+	mci.pCode = code;
+	VkShaderModule module;
+	if(vkCreateShaderModule(vkGlobals.device, &mci, nil, &module) != VK_SUCCESS)
+		return 0;
+	VkComputePipelineCreateInfo pci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+	pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pci.stage.module = module;
+	pci.stage.pName = "main";
+	pci.layout = *layout;
+	VkResult res = vkCreateComputePipelines(vkGlobals.device, VK_NULL_HANDLE, 1, &pci, nil, pipeline);
+	vkDestroyShaderModule(vkGlobals.device, module, nil);
+	if(res != VK_SUCCESS){
+		*pipeline = VK_NULL_HANDLE;
+		return 0;
+	}
+	return 1;
+}
+
+static bool32
+createModule(const uint32 *code, size_t size, VkShaderModule *module)
+{
+	VkShaderModuleCreateInfo mci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+	mci.codeSize = size;
+	mci.pCode = code;
+	if(vkCreateShaderModule(vkGlobals.device, &mci, nil, module) != VK_SUCCESS){
+		*module = VK_NULL_HANDLE;
+		return 0;
+	}
+	return 1;
+}
+
+static bool32
+createSampler(VkFilter filter, VkSamplerAddressMode address, VkSampler *sampler)
+{
+	VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+	sci.magFilter = filter;
+	sci.minFilter = filter;
+	sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+	sci.addressModeU = address;
+	sci.addressModeV = address;
+	sci.addressModeW = address;
+	sci.maxLod = VK_LOD_CLAMP_NONE;
+	if(vkCreateSampler(vkGlobals.device, &sci, nil, sampler) != VK_SUCCESS){
+		*sampler = VK_NULL_HANDLE;
+		return 0;
+	}
+	return 1;
+}
+
+// the shadow passes' pipelines are made for the targets they draw to
+static bool32
+createShadowLayout(void)
+{
+	if(!createSampler(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &shadowSampler) ||
+	   !createSampler(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT, &alphaSampler))
+		return 0;
+
+	static const VkDescriptorType types[NUM_SHADOW_BINDINGS] = {
+		VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,	// SHADOW_BINDING_TLAS
+		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_DEPTH
+		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,	// SHADOW_BINDING_GEOMETRIES
+		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_TRACE
+		VK_DESCRIPTOR_TYPE_SAMPLER	// SHADOW_BINDING_SAMPLER
+	};
+	VkDescriptorSetLayoutBinding binds[NUM_SHADOW_BINDINGS] = {};
+	for(int32 i = 0; i < NUM_SHADOW_BINDINGS; i++){
+		binds[i].binding = i;
+		binds[i].descriptorType = types[i];
+		binds[i].descriptorCount = 1;
+		binds[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	}
+	binds[SHADOW_BINDING_SAMPLER].pImmutableSamplers = &alphaSampler;
+	VkDescriptorSetLayoutCreateInfo sinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	sinfo.bindingCount = NUM_SHADOW_BINDINGS;
+	sinfo.pBindings = binds;
+	if(vkCreateDescriptorSetLayout(vkGlobals.device, &sinfo, nil, &shadowSetLayout) != VK_SUCCESS){
+		shadowSetLayout = VK_NULL_HANDLE;
+		return 0;
+	}
+	if(!createTextureSet())
+		return 0;
+
+	VkDescriptorSetLayout sets[2] = { shadowSetLayout, textureSetLayout };
+	VkPushConstantRange push = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(RtShadowPush) };
+	VkPipelineLayoutCreateInfo linfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	linfo.setLayoutCount = 2;
+	linfo.pSetLayouts = sets;
+	linfo.pushConstantRangeCount = 1;
+	linfo.pPushConstantRanges = &push;
+	if(vkCreatePipelineLayout(vkGlobals.device, &linfo, nil, &shadowLayout) != VK_SUCCESS){
+		shadowLayout = VK_NULL_HANDLE;
+		return 0;
+	}
+
+	return createModule(rtshadow_vert_spv, sizeof(rtshadow_vert_spv), &shadowVert) &&
+		createModule(rttrace_frag_spv, sizeof(rttrace_frag_spv), &traceFrag) &&
+		createModule(rttrace_msaa_frag_spv, sizeof(rttrace_msaa_frag_spv), &traceFragMsaa) &&
+		createModule(rtshadow_frag_spv, sizeof(rtshadow_frag_spv), &shadowFrag) &&
+		createModule(rtshadow_msaa_frag_spv, sizeof(rtshadow_msaa_frag_spv), &shadowFragMsaa);
+}
+
+// a full screen triangle. the trace writes its own image, the shadow blends onto the camera's
+static VkPipeline
+createPassPipeline(VkShaderModule frag, VkFormat format, uint32 samples, bool32 blend)
+{
+	VkPipelineShaderStageCreateInfo stages[2] = {};
+	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = shadowVert;
+	stages[0].pName = "main";
+	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = frag;
+	stages[1].pName = "main";
+
+	VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+	VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+	vp.viewportCount = 1;
+	vp.scissorCount = 1;
+	VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.cullMode = VK_CULL_MODE_NONE;
+	rs.lineWidth = 1.0f;
+	VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+	ms.rasterizationSamples = (VkSampleCountFlagBits)samples;
+	// black over what's there, the stencil shadows' blend. alpha stays
+	VkPipelineColorBlendAttachmentState att = {};
+	att.blendEnable = blend;
+	att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+	att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	att.colorBlendOp = VK_BLEND_OP_ADD;
+	att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+	att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+	att.alphaBlendOp = VK_BLEND_OP_ADD;
+	att.colorWriteMask = blend ? VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT :
+		VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+	VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+	cb.attachmentCount = 1;
+	cb.pAttachments = &att;
+	VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+	ds.dynamicStateCount = 2;
+	ds.pDynamicStates = dyn;
+	VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+	ri.colorAttachmentCount = 1;
+	ri.pColorAttachmentFormats = &format;
+
+	VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+	info.pNext = &ri;
+	info.stageCount = 2;
+	info.pStages = stages;
+	info.pVertexInputState = &vi;
+	info.pInputAssemblyState = &ia;
+	info.pViewportState = &vp;
+	info.pRasterizationState = &rs;
+	info.pMultisampleState = &ms;
+	info.pColorBlendState = &cb;
+	info.pDynamicState = &ds;
+	info.layout = shadowLayout;
+	VkPipeline pipeline;
+	if(vkCreateGraphicsPipelines(vkGlobals.device, VK_NULL_HANDLE, 1, &info, nil, &pipeline) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	return pipeline;
+}
+
+static VkPipeline
+getTracePipeline(bool32 msaa)
+{
+	if(tracePipes[msaa] == VK_NULL_HANDLE)
+		tracePipes[msaa] = createPassPipeline(msaa ? traceFragMsaa : traceFrag, TRACE_FORMAT, 1, 0);
+	return tracePipes[msaa];
+}
+
+static VkPipeline
+getShadowPipeline(VkFormat format, uint32 samples)
+{
+	for(int32 i = 0; i < numShadowPipes; i++)
+		if(shadowPipes[i].format == format && shadowPipes[i].samples == samples)
+			return shadowPipes[i].pipeline;
+	if(numShadowPipes >= MAX_SHADOW_PIPES)
+		return VK_NULL_HANDLE;
+	VkPipeline pipeline = createPassPipeline(samples > 1 ? shadowFragMsaa : shadowFrag, format, samples, 1);
+	if(pipeline == VK_NULL_HANDLE)
+		return VK_NULL_HANDLE;
+	RtShadowPipe *p = &shadowPipes[numShadowPipes++];
+	p->format = format;
+	p->samples = samples;
+	p->pipeline = pipeline;
+	return pipeline;
+}
+
+static bool32
+startRt(void)
+{
+	VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR };
+	VkPhysicalDeviceProperties2 props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+	props.pNext = &asProps;
+	vkGetPhysicalDeviceProperties2(vkGlobals.physDevice, &props);
+	scratchAlign = asProps.minAccelerationStructureScratchOffsetAlignment;
+	if(scratchAlign < 1)
+		scratchAlign = 1;
+
+	if(!createComputePipeline(rtskin_comp_spv, sizeof(rtskin_comp_spv), sizeof(RtSkinPush), &skinLayout, &skinPipeline) ||
+	   !createComputePipeline(rtwind_comp_spv, sizeof(rtwind_comp_spv), sizeof(RtWindPush), &windLayout, &windPipeline) ||
+	   !createShadowLayout())
+		return 0;
+
+	for(int32 i = 0; i < vkGlobals.numFrames; i++){
+		RtFrame *f = &rtFrames[i];
+		if(!createTlas(&f->tlas, TLAS_MIN_INSTANCES) ||
+		   !reserveScratch(f, f->tlas.scratchSize) ||
+		   !reserveHost(f, MIN_HOST_SIZE))
+			return 0;
+		f->hostPos = 0;
+		VkDescriptorPoolSize sizes[4] = {
+			{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, MAX_SHADOW_SETS },
+			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3*MAX_SHADOW_SETS },
+			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2*MAX_SHADOW_SETS },
+			{ VK_DESCRIPTOR_TYPE_SAMPLER, MAX_SHADOW_SETS }
+		};
+		VkDescriptorPoolCreateInfo pinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+		pinfo.maxSets = MAX_SHADOW_SETS;
+		pinfo.poolSizeCount = 4;
+		pinfo.pPoolSizes = sizes;
+		if(vkCreateDescriptorPool(vkGlobals.device, &pinfo, nil, &f->shadowPool) != VK_SUCCESS){
+			f->shadowPool = VK_NULL_HANDLE;
+			return 0;
+		}
+	}
+	return 1;
+}
+
+void
+openRt(void)
+{
+	if(!vkGlobals.rayQuery)
+		return;
+	rtEpoch++;
+	if(!startRt()){
+		RWERROR((ERR_GENERAL, "ray tracing setup failed, no ray traced shadows"));
+		closeRt();
+		vkGlobals.rayQuery = 0;
+	}
+}
+
+/*
+ * frames
+ */
+
+void
+rtNewFrame(void)
+{
+	if(!vkGlobals.rayQuery)
+		return;
+	frameSerial++;
+	// the frame slot's last passes are done
+	vkResetDescriptorPool(vkGlobals.device, rtFrames[vkGlobals.frame].shadowPool, 0);
+}
+
+bool32
+rtSupported(void)
+{
+	return vkGlobals.rayQuery;
+}
+
+void
+rtSetSun(const V3d *dir, float32 strength, float32 range)
+{
+	if(!vkGlobals.rayQuery)
+		return;
+	sunRange = range;
+	float32 len = length(*dir);
+	if(len > 0.0f){
+		sunDir[0] = dir->x/len;
+		sunDir[1] = dir->y/len;
+		sunDir[2] = dir->z/len;
+		sunDir[3] = strength < 0.0f ? 0.0f : strength > 1.0f ? 1.0f : strength;
+	}else
+		sunDir[3] = 0.0f;
+}
+
+void
+rtBeginFrame(void)
+{
+	numInstances = 0;
+	numSkins = 0;
+	numBones = 0;
+	addSerial++;
+}
+
+// deformed this frame, once
+static void
+addSkin(RtSkin *skin)
+{
+	if(numSkins >= maxSkins){
+		maxSkins = maxSkins ? maxSkins*2 : 64;
+		skins = rwResizeT(RtSkin*, skins, maxSkins, MEMDUR_EVENT | ID_DRIVER);
+	}
+	skins[numSkins++] = skin;
+}
+
+static void
+addAtomic(Atomic *atomic, const float32 *wind)
+{
+	if(!vkGlobals.rayQuery)
+		return;
+	Geometry *geo = atomic->geometry;
+	Frame *frame = atomic->getFrame();
+	rw::ObjPipeline *pipe = atomic->getPipeline();
+	if(geo == nil || frame == nil || pipe->platform != PLATFORM_VULKAN)
+		return;
+	// casters off the screen may not be drawn yet
+	if(geo->instData == nil && (geo->meshHeader == nil || geo->flags & Geometry::NATIVE))
+		return;
+	pipe->instance(atomic);
+	InstanceDataHeader *header = (InstanceDataHeader*)geo->instData;
+	if(header == nil || header->platform != PLATFORM_VULKAN || header->totalNumVertex == 0 ||
+	   getVkHeader(header)->vbo.buffer == VK_NULL_HANDLE)
+		return;
+	AttribDesc *pos = findAttrib(header, ATTRIB_POS);
+	if(pos == nil || pos->format != VK_FORMAT_R32G32B32_SFLOAT)
+		return;
+
+	RtSkin *skin = nil;
+	if(findAttrib(header, ATTRIB_WEIGHTS) && findAttrib(header, ATTRIB_INDICES) && Skin::get(geo)){
+		RtSkin **ps = PLUGINOFFSET(RtSkin*, atomic, skinOffset);
+		if(*ps && ((*ps)->wind || (*ps)->header != header || (*ps)->rtSerial != getVkHeader(header)->rtSerial)){
+			destroySkin(*ps);
+			*ps = nil;
+		}
+		if(*ps == nil)
+			*ps = createSkin(header);
+		skin = *ps;
+		if(skin->numGeometries == 0)
+			return;
+		// skinned and refitted once a frame
+		if(skin->addSerial != addSerial){
+			skin->addSerial = addSerial;
+			if(numBones+MAXBONES > maxBones){
+				maxBones = (numBones+MAXBONES)*2;
+				bones = rwResizeT(Matrix, bones, maxBones, MEMDUR_EVENT | ID_DRIVER);
+			}
+			skin->firstBone = numBones;
+			skin->numBones = computeSkinMatrices(atomic, &bones[numBones]);
+			numBones += skin->numBones;
+			addSkin(skin);
+		}
+	}else if(wind){
+		RtSkin **ps = PLUGINOFFSET(RtSkin*, atomic, skinOffset);
+		if(*ps && (!(*ps)->wind || (*ps)->header != header || (*ps)->rtSerial != getVkHeader(header)->rtId)){
+			destroySkin(*ps);
+			*ps = nil;
+		}
+		if(*ps == nil)
+			*ps = createWindSkin(atomic, header);
+		skin = *ps;
+		bool32 first = skin->addSerial != addSerial;
+		skin->addSerial = addSerial;
+		// one that doesn't sway has the header's rigid blas
+		if(skin->numGeometries == 0)
+			skin = nil;
+		// swayed and refitted once a frame.
+		// optimisation: not when it would come out the same, as while the game is paused
+		else if(first && (!skin->built || skin->windSerial != getVkHeader(header)->rtSerial ||
+		                  memcmp(skin->windParams, wind, sizeof(skin->windParams)) != 0)){
+			memcpy(skin->windParams, wind, sizeof(skin->windParams));
+			skin->windSerial = getVkHeader(header)->rtSerial;
+			addSkin(skin);
+		}
+	}
+
+	if(numInstances >= maxInstances){
+		maxInstances = maxInstances ? maxInstances*2 : 1024;
+		instances = rwResizeT(RtInstance, instances, maxInstances, MEMDUR_EVENT | ID_DRIVER);
+	}
+	RtInstance *inst = &instances[numInstances++];
+	setTransform(&inst->transform, frame->getLTM());
+	inst->header = skin ? nil : header;
+	inst->skin = skin;
+}
+
+void
+rtAddAtomic(Atomic *atomic)
+{
+	addAtomic(atomic, nil);
+}
+
+void
+rtAddWindAtomic(Atomic *atomic, const float32 *wind)
+{
+	addAtomic(atomic, wind);
+}
+
+// the blases of a build, one command takes at most SCRATCH_BATCH of scratch
+struct RtBuild
+{
+	VkAccelerationStructureBuildGeometryInfoKHR *infos;
+	const VkAccelerationStructureBuildRangeInfoKHR **ranges;
+	VkDeviceSize *scratchOffsets;	// ~0 where a new command starts
+	RtBlas **queried;	// rigid ones, for their compacted size
+	int32 numInfos;
+	int32 numQueried;
+};
+
+// new rigid blases into the build, their indices into the frame's host buffer.
+// the ones with alpha tested meshes keep theirs
+static void
+addRigidBuilds(RtFrame *f, RtBuild *b, int32 numNew, VkAccelerationStructureGeometryKHR *geoms,
+	VkAccelerationStructureBuildRangeInfoKHR *ranges, uint32 *counts, VkDeviceSize *scratch)
+{
+	int32 g = 0;
+	for(int32 i = 0; i < numNew; i++){
+		InstanceDataHeader *header = newHeaders[i];
+		InstanceDataHeaderVk *h = getVkHeader(header);
+		RtBlas *blas = h->blas;
+		AttribDesc *pos = findAttrib(header, ATTRIB_POS);
+		VkDeviceAddress vertices = getBufferAddress(&h->vbo) + pos->offset;
+		int32 g0 = g;
+		uint32 offset = 0;
+		InstanceData *inst = header->inst;
+		for(uint32 j = 0; j < header->numMeshes; j++, inst++){
+			int32 type = casterType(header, inst->material);
+			if(type == CAST_NONE)
+				continue;
+			uint32 nt;
+			VkDeviceAddress indices;
+			if(blas->geometries){
+				nt = meshTriangles(header, inst, (uint16*)(blas->indices.data + offset));
+				indices = blas->indices.address + offset;
+				RtGeometry *rg = &blas->geometries[g-g0];
+				rg->numTriangles = nt;
+				rg->indexOffset = offset;
+				rg->mesh = j;
+				rg->alpha = type == CAST_ALPHA;
+				offset = alignSize(offset + nt*3*2, 4);
+			}else{
+				VkDeviceSize at = f->hostPos;
+				nt = meshTriangles(header, inst, (uint16*)(f->host.data + at));
+				indices = f->host.address + at;
+				f->hostPos = alignSize(at + nt*3*2, 4);
+			}
+			setTriangles(&geoms[g], vertices, pos->stride, header->totalNumVertex, indices, type == CAST_ALPHA);
+			memset(&ranges[g], 0, sizeof(ranges[g]));
+			ranges[g].primitiveCount = nt;
+			counts[g] = nt;
+			g++;
+		}
+		if(blas->geometries)
+			vmaFlushAllocation(vkGlobals.allocator, blas->indices.alloc, 0, VK_WHOLE_SIZE);
+		VkAccelerationStructureBuildGeometryInfoKHR *info = &b->infos[b->numInfos];
+		*info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+		info->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+		info->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+			VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+		info->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+		info->geometryCount = g - g0;
+		info->pGeometries = &geoms[g0];
+		VkAccelerationStructureBuildSizesInfoKHR sizes = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+		vkGetAccelerationStructureBuildSizesKHR(vkGlobals.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+			info, &counts[g0], &sizes);
+		if(!createAs(&blas->as, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, sizes.accelerationStructureSize)){
+			blas->state = BLAS_EMPTY;
+			continue;
+		}
+		info->dstAccelerationStructure = blas->as.as;
+		b->ranges[b->numInfos] = &ranges[g0];
+		scratch[b->numInfos] = sizes.buildScratchSize;
+		b->numInfos++;
+		b->queried[b->numQueried++] = blas;
+	}
+}
+
+// skinned and wind blases: built the first time, refitted after
+static void
+addSkinBuilds(RtBuild *b, VkAccelerationStructureGeometryKHR *geoms,
+	VkAccelerationStructureBuildRangeInfoKHR *ranges, VkDeviceSize *scratch)
+{
+	for(int32 i = 0; i < numSkins; i++){
+		RtSkin *skin = skins[i];
+		VkAccelerationStructureGeometryKHR *g = geoms;
+		for(int32 j = 0; j < skin->numGeometries; j++){
+			setTriangles(&geoms[j], skin->positions.address, 12, skin->numVertices,
+				skin->indices.address + skin->geometries[j].indexOffset, skin->geometries[j].alpha);
+			memset(&ranges[j], 0, sizeof(ranges[j]));
+			ranges[j].primitiveCount = skin->geometries[j].numTriangles;
+		}
+		VkAccelerationStructureBuildGeometryInfoKHR *info = &b->infos[b->numInfos];
+		*info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+		info->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+		info->flags = skin->buildFlags;
+		info->mode = skin->built ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR :
+			VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+		info->srcAccelerationStructure = skin->built ? skin->as.as : VK_NULL_HANDLE;
+		info->dstAccelerationStructure = skin->as.as;
+		info->geometryCount = skin->numGeometries;
+		info->pGeometries = g;
+		b->ranges[b->numInfos] = ranges;
+		scratch[b->numInfos] = skin->built ? skin->updateScratch : skin->buildScratch;
+		b->numInfos++;
+		skin->built = 1;
+		geoms += skin->numGeometries;
+		ranges += skin->numGeometries;
+	}
+}
+
+// what this frame slot built last time is done, its compacted copies replace them
+static void
+compactBlases(VkCommandBuffer cmd, RtFrame *f)
+{
+	if(f->numQueries == 0)
+		return;
+	uint64 *sizes = rwNewT(uint64, f->numQueries, MEMDUR_FUNCTION | ID_DRIVER);
+	VkResult res = vkGetQueryPoolResults(vkGlobals.device, f->queries, 0, f->numQueries,
+		f->numQueries*sizeof(uint64), sizes, sizeof(uint64), VK_QUERY_RESULT_64_BIT);
+	for(int32 i = 0; i < f->numQueries; i++){
+		RtBlas *b = f->queried[i];
+		if(b == nil)
+			continue;
+		b->queryFrame = -1;
+		if(res != VK_SUCCESS || sizes[i] == 0 || sizes[i] >= b->as.buf.size)
+			continue;
+		RtAs compact;
+		if(!createAs(&compact, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, sizes[i]))
+			continue;
+		VkCopyAccelerationStructureInfoKHR copy = { VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR };
+		copy.src = b->as.as;
+		copy.dst = compact.as;
+		copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+		vkCmdCopyAccelerationStructureKHR(cmd, &copy);
+		retireAs(&b->as);
+		b->as = compact;
+	}
+	rwFree(sizes);
+	f->numQueries = 0;
+}
+
+static bool32
+reserveQueries(RtFrame *f, int32 n)
+{
+	if(n <= f->maxQueries)
+		return 1;
+	// nothing of this frame slot is in flight
+	if(f->queries)
+		vkDestroyQueryPool(vkGlobals.device, f->queries, nil);
+	f->queries = VK_NULL_HANDLE;
+	f->maxQueries = f->maxQueries*2 > n ? f->maxQueries*2 : n;
+	if(f->maxQueries < MIN_QUERIES)
+		f->maxQueries = MIN_QUERIES;
+	VkQueryPoolCreateInfo info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+	info.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+	info.queryCount = f->maxQueries;
+	if(vkCreateQueryPool(vkGlobals.device, &info, nil, &f->queries) != VK_SUCCESS){
+		f->queries = VK_NULL_HANDLE;
+		f->maxQueries = 0;
+		return 0;
+	}
+	f->queried = rwResizeT(RtBlas*, f->queried, f->maxQueries, MEMDUR_EVENT | ID_DRIVER);
+	return 1;
+}
+
+// the next build tries them again
+static void
+dropNewBlases(int32 numNew)
+{
+	for(int32 i = 0; i < numNew; i++){
+		InstanceDataHeaderVk *h = getVkHeader(newHeaders[i]);
+		destroyBlas(h->blas);
+		h->blas = nil;
+	}
+}
+
+void
+rtBuild(void)
+{
+	if(!vkGlobals.rayQuery)
+		return;
+	ZoneScopedN("rtBuild");
+	beginFrame();
+	if(!vkGlobals.frameStarted)
+		return;
+	RtFrame *f = &rtFrames[vkGlobals.frame];
+	bool32 first = f->serial != frameSerial;
+	if(first)
+		f->hostPos = 0;
+	dropOldWindSkins();
+
+	// headers without a blas get one
+	int32 numNew = 0;
+	int32 numGeoms = 0;
+	VkDeviceSize numIndices = 0;
+	for(int32 i = 0; i < numInstances; i++){
+		InstanceDataHeader *header = instances[i].header;
+		if(header == nil || getVkHeader(header)->blas)
+			continue;
+		RtBlas *blas = rwNewT(RtBlas, 1, MEMDUR_EVENT | ID_DRIVER);
+		memset(blas, 0, sizeof(*blas));
+		blas->state = BLAS_BUILT;
+		blas->queryFrame = -1;
+		getVkHeader(header)->blas = blas;
+		int32 ng = 0;
+		uint32 ni = 0;
+		bool32 alpha = 0;
+		InstanceData *inst = header->inst;
+		// each mesh starts 4 aligned, the shadow pass reads words
+		for(uint32 j = 0; j < header->numMeshes; j++, inst++){
+			int32 type = casterType(header, inst->material);
+			if(type != CAST_NONE){
+				ni += alignSize(maxMeshIndices(header, inst), 2);
+				ng++;
+			}
+			if(type == CAST_ALPHA)
+				alpha = 1;
+		}
+		if(ng == 0 || ni == 0){
+			blas->state = BLAS_EMPTY;
+			continue;
+		}
+		// the shadow pass reads alpha tested triangles, they get their own indices
+		if(alpha){
+			if(!createRtBuffer(&blas->indices, ni*2,
+			                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, BUFFER_MAPPED, 4)){
+				blas->state = BLAS_EMPTY;
+				continue;
+			}
+			blas->geometries = rwNewT(RtGeometry, ng, MEMDUR_EVENT | ID_DRIVER);
+			blas->numGeometries = ng;
+			ni = 0;
+		}
+		if(numNew >= maxNewHeaders){
+			maxNewHeaders = maxNewHeaders ? maxNewHeaders*2 : 256;
+			newHeaders = rwResizeT(InstanceDataHeader*, newHeaders, maxNewHeaders, MEMDUR_EVENT | ID_DRIVER);
+		}
+		newHeaders[numNew++] = header;
+		numGeoms += ng;
+		numIndices += ni;
+	}
+	int32 numSkinGeoms = 0;
+	for(int32 i = 0; i < numSkins; i++)
+		numSkinGeoms += skins[i]->numGeometries;
+	// the shadow pass's alpha tested geometries, at least one for the descriptor
+	uint32 numAlpha = 1;
+	for(int32 i = 0; i < numInstances; i++){
+		RtInstance *inst = &instances[i];
+		if(inst->skin)
+			numAlpha += inst->skin->alpha ? inst->skin->numGeometries : 0;
+		else
+			numAlpha += getVkHeader(inst->header)->blas->numGeometries;
+	}
+
+	// everything the gpu reads from the host this build
+	VkDeviceSize instSize = numInstances*sizeof(VkAccelerationStructureInstanceKHR);
+	VkDeviceSize boneSize = numBones*sizeof(Matrix);
+	VkDeviceSize alphaSize = numAlpha*sizeof(RtAlphaGeometry);
+	VkDeviceSize hostSize = alignSize(instSize, HOST_ALIGN) + alignSize(boneSize, HOST_ALIGN) +
+		alignSize(alphaSize, HOST_ALIGN) +
+		alignSize(numIndices*2, HOST_ALIGN);
+	if(numInstances > (int32)f->tlas.maxInstances){
+		uint32 max = f->tlas.maxInstances*2;
+		if(max < (uint32)numInstances)
+			max = numInstances;
+		RtTlas tlas;
+		if(!createTlas(&tlas, max)){
+			dropNewBlases(numNew);
+			return;
+		}
+		retireTlas(&f->tlas);
+		f->tlas = tlas;
+	}
+	if(!reserveHost(f, hostSize)){
+		dropNewBlases(numNew);
+		return;
+	}
+	VkDeviceSize instPos = allocHost(f, instSize);
+	VkDeviceSize bonePos = allocHost(f, boneSize);
+	VkDeviceSize alphaPos = allocHost(f, alphaSize);
+	if(boneSize)
+		memcpy(f->host.data + bonePos, bones, boneSize);
+
+	VkCommandBuffer cmd = vkGlobals.cmd;
+	bool wasRendering = inRendering();
+	endRendering();
+	TracyVkZone(tracyCtx, cmd, "rt build");
+	// uploads and the last builds of anything, readers of what is rebuilt
+	memoryBarrier(cmd,
+		VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+		VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+		VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+		VK_ACCESS_2_SHADER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+		VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+		VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+	// the blases this frame slot built last time are done, their compacted copies replace them
+	if(first){
+		TracyVkZone(tracyCtx, cmd, "rt compact");
+		compactBlases(cmd, f);
+		reserveQueries(f, numNew);
+		if(f->queries)
+			vkCmdResetQueryPool(cmd, f->queries, 0, f->maxQueries);
+		f->serial = frameSerial;
+	}
+
+	RtBuild b;
+	int32 numInfos = numNew + numSkins;
+	int32 totalGeoms = numGeoms + numSkinGeoms;
+	b.infos = rwNewT(VkAccelerationStructureBuildGeometryInfoKHR, numInfos, MEMDUR_FUNCTION | ID_DRIVER);
+	b.ranges = rwNewT(const VkAccelerationStructureBuildRangeInfoKHR*, numInfos, MEMDUR_FUNCTION | ID_DRIVER);
+	b.scratchOffsets = rwNewT(VkDeviceSize, numInfos, MEMDUR_FUNCTION | ID_DRIVER);
+	b.queried = rwNewT(RtBlas*, numNew, MEMDUR_FUNCTION | ID_DRIVER);
+	b.numInfos = 0;
+	b.numQueried = 0;
+	VkAccelerationStructureGeometryKHR *geoms = rwNewT(VkAccelerationStructureGeometryKHR, totalGeoms, MEMDUR_FUNCTION | ID_DRIVER);
+	VkAccelerationStructureBuildRangeInfoKHR *ranges = rwNewT(VkAccelerationStructureBuildRangeInfoKHR, totalGeoms, MEMDUR_FUNCTION | ID_DRIVER);
+	uint32 *counts = rwNewT(uint32, numGeoms, MEMDUR_FUNCTION | ID_DRIVER);
+	VkDeviceSize *scratch = rwNewT(VkDeviceSize, numInfos, MEMDUR_FUNCTION | ID_DRIVER);
+	addRigidBuilds(f, &b, numNew, geoms, ranges, counts, scratch);
+	addSkinBuilds(&b, geoms+numGeoms, ranges+numGeoms, scratch);
+	f->hostPos = alignSize(f->hostPos, HOST_ALIGN);
+#ifdef TRACY_ENABLE
+	int64 numSkinRefits = 0, numWindRefits = 0, numRefitTris = 0;
+	for(int32 i = 0; i < numSkins; i++){
+		if(skins[i]->wind)
+			numWindRefits++;
+		else
+			numSkinRefits++;
+		for(int32 j = 0; j < skins[i]->numGeometries; j++)
+			numRefitTris += skins[i]->geometries[j].numTriangles;
+	}
+	TracyPlot("rt new blases", (int64)numNew);
+	TracyPlot("rt skin refits", numSkinRefits);
+	TracyPlot("rt wind refits", numWindRefits);
+	TracyPlot("rt refit triangles", numRefitTris);
+#endif
+
+	// scratch of the batches, then of the tlas
+	VkDeviceSize pos = 0;
+	VkDeviceSize maxScratch = f->tlas.scratchSize;
+	for(int32 i = 0; i < b.numInfos; i++){
+		pos = alignSize(pos, scratchAlign);
+		if(pos > 0 && pos + scratch[i] > SCRATCH_BATCH)
+			pos = 0;
+		b.scratchOffsets[i] = pos;
+		pos += scratch[i];
+		if(pos > maxScratch)
+			maxScratch = pos;
+	}
+	bool32 ok = reserveScratch(f, maxScratch);
+	for(int32 i = 0; i < b.numInfos; i++)
+		b.infos[i].scratchData.deviceAddress = f->scratch.address + b.scratchOffsets[i];
+
+	if(ok){
+		if(numSkins){
+			{
+				TracyVkZone(tracyCtx, cmd, "rt skin");
+				bool32 bound = 0;
+				for(int32 i = 0; i < numSkins; i++){
+					RtSkin *skin = skins[i];
+					if(skin->wind)
+						continue;
+					if(!bound){
+						vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, skinPipeline);
+						bound = 1;
+					}
+					RtSkinPush push;
+					push.src = getBufferAddress(&getVkHeader(skin->header)->vbo);
+					push.bones = f->host.address + bonePos + skin->firstBone*sizeof(Matrix);
+					push.dst = skin->positions.address;
+					push.stride = skin->stride;
+					push.posOffset = skin->posOffset;
+					push.weightOffset = skin->weightOffset;
+					push.indexOffset = skin->indexOffset;
+					push.numVertices = skin->numVertices;
+					vkCmdPushConstants(cmd, skinLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+					vkCmdDispatch(cmd, (skin->numVertices + SKIN_GROUP_SIZE-1)/SKIN_GROUP_SIZE, 1, 1);
+				}
+			}
+			{
+				TracyVkZone(tracyCtx, cmd, "rt wind");
+				bool32 bound = 0;
+				for(int32 i = 0; i < numSkins; i++){
+					RtSkin *skin = skins[i];
+					if(!skin->wind)
+						continue;
+					if(!bound){
+						vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, windPipeline);
+						bound = 1;
+					}
+					RtWindPush push;
+					push.src = getBufferAddress(&getVkHeader(skin->header)->vbo);
+					push.dst = skin->positions.address;
+					memcpy(push.wind, skin->windParams, sizeof(push.wind));
+					push.stride = skin->stride;
+					push.posOffset = skin->posOffset;
+					push.colorOffset = skin->colorOffset;
+					push.numVertices = skin->numVertices;
+					vkCmdPushConstants(cmd, windLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+					vkCmdDispatch(cmd, (skin->numVertices + WIND_GROUP_SIZE-1)/WIND_GROUP_SIZE, 1, 1);
+				}
+			}
+			memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT);
+			// the push constants of the render state's layout are gone
+			dirtyCmdState();
+		}
+
+		TracyVkZone(tracyCtx, cmd, "rt blas");
+		int32 start = 0;
+		for(int32 i = 1; i <= b.numInfos; i++){
+			if(i < b.numInfos && b.scratchOffsets[i] != 0)
+				continue;
+			vkCmdBuildAccelerationStructuresKHR(cmd, i-start, &b.infos[start], &b.ranges[start]);
+			// the next batch reuses the scratch
+			if(i < b.numInfos)
+				memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+					VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+					VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+					VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+			start = i;
+		}
+		memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+			VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+
+		// compacted sizes, what doesn't fit the pool isn't compacted
+		int32 nq = b.numQueried;
+		if(nq > f->maxQueries - f->numQueries)
+			nq = f->maxQueries - f->numQueries;
+		if(nq > 0){
+			VkAccelerationStructureKHR *ases = rwNewT(VkAccelerationStructureKHR, nq, MEMDUR_FUNCTION | ID_DRIVER);
+			for(int32 i = 0; i < nq; i++){
+				RtBlas *blas = b.queried[i];
+				ases[i] = blas->as.as;
+				blas->queryFrame = vkGlobals.frame;
+				blas->query = f->numQueries + i;
+				f->queried[blas->query] = blas;
+			}
+			vkCmdWriteAccelerationStructuresPropertiesKHR(cmd, nq, ases,
+				VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, f->queries, f->numQueries);
+			f->numQueries += nq;
+			rwFree(ases);
+		}
+	}else{
+		// nothing was built
+		dropNewBlases(numNew);
+		for(int32 i = 0; i < numSkins; i++)
+			skins[i]->built = 0;
+	}
+
+	// the instances of everything that has a blas.
+	// alpha tested ones have their geometries in the table from the custom index on
+	VkAccelerationStructureInstanceKHR *out = (VkAccelerationStructureInstanceKHR*)(f->host.data + instPos);
+	RtAlphaGeometry *table = (RtAlphaGeometry*)(f->host.data + alphaPos);
+	memset(&table[0], 0xFF, sizeof(table[0]));
+	uint32 numTable = 1;
+	uint32 n = 0;
+	for(int32 i = 0; ok && i < numInstances; i++){
+		RtInstance *inst = &instances[i];
+		VkDeviceAddress address;
+		InstanceDataHeader *header;
+		RtGeometry *geometries = nil;
+		int32 numGeometries = 0;
+		VkDeviceAddress indices = 0;
+		if(inst->skin){
+			RtSkin *skin = inst->skin;
+			address = skin->as.address;
+			header = skin->header;
+			if(skin->alpha){
+				geometries = skin->geometries;
+				numGeometries = skin->numGeometries;
+				indices = skin->indices.address;
+			}
+		}else{
+			RtBlas *blas = getVkHeader(inst->header)->blas;
+			address = blas->state == BLAS_BUILT ? blas->as.address : 0;
+			header = inst->header;
+			geometries = blas->geometries;
+			numGeometries = blas->numGeometries;
+			indices = blas->indices.address;
+		}
+		if(address == 0)
+			continue;
+		out[n].transform = inst->transform;
+		out[n].instanceCustomIndex = numGeometries ? numTable : 0;
+		out[n].mask = 0xFF;
+		out[n].instanceShaderBindingTableRecordOffset = 0;
+		out[n].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
+			(numGeometries ? 0 : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
+		out[n].accelerationStructureReference = address;
+		n++;
+		if(numGeometries){
+			AttribDesc *uv = findAttrib(header, ATTRIB_TEXCOORDS0);
+			VkDeviceAddress vertices = getBufferAddress(&getVkHeader(header)->vbo);
+			for(int32 j = 0; j < numGeometries; j++){
+				RtGeometry *rg = &geometries[j];
+				RtAlphaGeometry *ag = &table[numTable++];
+				Material *m = header->inst[rg->mesh].material;
+				ag->indices = indices + rg->indexOffset;
+				ag->vertices = vertices;
+				ag->stride = uv->stride/4;
+				ag->uvOffset = uv->offset/4;
+				ag->texture = rg->alpha ? textureSlot(m) : NO_TEXTURE;
+				ag->lod = alphaTestLod(m);
+			}
+		}
+	}
+	f->geometryBuf = f->host.buf;
+	f->geometryPos = alphaPos;
+	f->geometrySize = numTable*sizeof(RtAlphaGeometry);
+	vmaFlushAllocation(vkGlobals.allocator, f->host.alloc, 0, VK_WHOLE_SIZE);
+	if(ok){
+		TracyVkZone(tracyCtx, cmd, "rt tlas");
+		recordTlasBuild(cmd, f, f->host.address + instPos, n);
+		memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+			VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+			VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+		builtSerial = frameSerial;
+	}
+	TracyPlot("rt tlas instances", (int64)n);
+
+	rwFree(scratch);
+	rwFree(counts);
+	rwFree(ranges);
+	rwFree(geoms);
+	rwFree(b.queried);
+	rwFree(b.scratchOffsets);
+	rwFree(b.ranges);
+	rwFree(b.infos);
+	if(wasRendering)
+		beginRendering();
+}
+
+/*
+ * shadow pass
+ */
+
+// m and out are column major
+static bool32
+invertMatrix4(const double *m, double *out)
+{
+	double inv[16];
+	inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+	inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+	inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+	inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+	inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+	inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+	inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+	inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+	inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+	inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+	inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+	inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+	inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+	inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+	inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+	inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+	double det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+	if(det == 0.0)
+		return 0;
+	for(int32 i = 0; i < 16; i++)
+		out[i] = inv[i]/det;
+	return 1;
+}
+
+// from the camera's gl clip space back to the world, without the camera's position for precision
+static bool32
+setShadowPush(RtShadowPush *push, Camera *cam)
+{
+	const float32 *proj = (const float32*)&cam->devProj;
+	float32 view[16];
+	memcpy(view, &cam->devView, sizeof(view));
+	view[12] = view[13] = view[14] = 0.0f;
+	double vp[16], inv[16];
+	for(int32 c = 0; c < 4; c++)
+		for(int32 r = 0; r < 4; r++){
+			double sum = 0.0;
+			for(int32 k = 0; k < 4; k++)
+				sum += (double)proj[k*4+r]*view[c*4+k];
+			vp[c*4+r] = sum;
+		}
+	if(!invertMatrix4(vp, inv))
+		return 0;
+	for(int32 i = 0; i < 16; i++)
+		push->invViewProj[i] = (float32)inv[i];
+	V3d pos = cam->getFrame()->getLTM()->pos;
+	push->camPos[0] = pos.x;
+	push->camPos[1] = pos.y;
+	push->camPos[2] = pos.z;
+	push->camPos[3] = sunRange;
+	memcpy(push->sun, sunDir, sizeof(push->sun));
+	return 1;
+}
+
+// the passes work in the pixels of the camera's viewport
+static void
+setPassPush(RtShadowPush *push, DepthReadPass *pass)
+{
+	Rect r = pass->rect;
+	push->rect[0] = r.x;
+	push->rect[1] = r.y;
+	push->rect[2] = r.w;
+	push->rect[3] = r.h;
+	push->pixelToNdc[0] = 2.0f/r.w;
+	push->pixelToNdc[2] = -1.0f - 2.0f*r.x/r.w;
+	// gl's y is up, the image's rows go down unless they're bottom up
+	if(pass->bottomUp){
+		push->pixelToNdc[1] = 2.0f/r.h;
+		push->pixelToNdc[3] = -1.0f - 2.0f*r.y/r.h;
+	}else{
+		push->pixelToNdc[1] = -2.0f/r.h;
+		push->pixelToNdc[3] = 1.0f + 2.0f*r.y/r.h;
+	}
+}
+
+static VkDescriptorSet
+allocShadowSet(RtFrame *f, VkImageView depthView)
+{
+	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	ainfo.descriptorPool = f->shadowPool;
+	ainfo.descriptorSetCount = 1;
+	ainfo.pSetLayouts = &shadowSetLayout;
+	VkDescriptorSet set;
+	if(vkAllocateDescriptorSets(vkGlobals.device, &ainfo, &set) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	VkWriteDescriptorSetAccelerationStructureKHR as = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR };
+	as.accelerationStructureCount = 1;
+	as.pAccelerationStructures = &f->tlas.as.as;
+	VkDescriptorImageInfo depth;
+	depth.sampler = shadowSampler;
+	depth.imageView = depthView;
+	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	VkDescriptorBufferInfo geometries;
+	geometries.buffer = f->geometryBuf;
+	geometries.offset = f->geometryPos;
+	geometries.range = f->geometrySize;
+	VkDescriptorImageInfo trace;
+	trace.sampler = shadowSampler;
+	trace.imageView = traceImage.view;
+	trace.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	// all but the sampler
+	VkWriteDescriptorSet w[SHADOW_BINDING_SAMPLER] = {};
+	for(int32 i = 0; i < SHADOW_BINDING_SAMPLER; i++){
+		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		w[i].dstSet = set;
+		w[i].dstBinding = i;
+		w[i].descriptorCount = 1;
+	}
+	w[SHADOW_BINDING_TLAS].pNext = &as;
+	w[SHADOW_BINDING_TLAS].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+	w[SHADOW_BINDING_DEPTH].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w[SHADOW_BINDING_DEPTH].pImageInfo = &depth;
+	w[SHADOW_BINDING_GEOMETRIES].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	w[SHADOW_BINDING_GEOMETRIES].pBufferInfo = &geometries;
+	w[SHADOW_BINDING_TRACE].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w[SHADOW_BINDING_TRACE].pImageInfo = &trace;
+	vkUpdateDescriptorSets(vkGlobals.device, SHADOW_BINDING_SAMPLER, w, 0, nil);
+	return set;
+}
+
+void
+rtRenderShadows(void)
+{
+	ZoneScopedN("rtRenderShadows");
+	// rays only through this frame's tlas
+	if(!vkGlobals.rayQuery || sunDir[3] <= 0.0f || builtSerial != frameSerial)
+		return;
+	Camera *cam = (Camera*)engine->currentCamera;
+	RtShadowPush push;
+	if(cam == nil || !setShadowPush(&push, cam))
+		return;
+	VkCommandBuffer cmd = vkGlobals.cmd;
+	TracyVkZone(tracyCtx, cmd, "rt shadows");
+	VkPipeline shadow;
+	{
+		// the camera's pass ends for its depth to be read, then the trace
+		TracyVkZone(tracyCtx, cmd, "rt trace");
+		DepthReadPass pass;
+		if(!beginDepthReadPass(&pass))
+			return;
+		setPassPush(&push, &pass);
+		RtFrame *f = &rtFrames[vkGlobals.frame];
+		// a texel per 2x2 pixels
+		VkExtent2D half = { (uint32)(pass.rect.w+1)/2, (uint32)(pass.rect.h+1)/2 };
+		VkPipeline trace = getTracePipeline(pass.samples > 1);
+		shadow = getShadowPipeline(pass.colorFormat, pass.samples);
+		VkDescriptorSet set = VK_NULL_HANDLE;
+		if(trace && shadow && reserveTraceImage(half.width, half.height))
+			set = allocShadowSet(f, pass.depthView);
+		if(set == VK_NULL_HANDLE){
+			endDepthReadPass(0);
+			return;
+		}
+
+		transitionImage(cmd, traceImage.image, VK_IMAGE_ASPECT_COLOR_BIT, traceLayout,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+		color.imageView = traceImage.view;
+		color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+		info.renderArea.extent = half;
+		info.layerCount = 1;
+		info.colorAttachmentCount = 1;
+		info.pColorAttachments = &color;
+		vkCmdBeginRendering(cmd, &info);
+		VkViewport vp = { 0.0f, 0.0f, (float)half.width, (float)half.height, 0.0f, 1.0f };
+		VkRect2D sc = { { 0, 0 }, half };
+		vkCmdSetViewport(cmd, 0, 1, &vp);
+		vkCmdSetScissor(cmd, 0, 1, &sc);
+		VkDescriptorSet sets[2] = { set, textureSet };
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, trace);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowLayout, 0, 2, sets, 0, nil);
+		vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+		vkCmdDraw(cmd, 3, 1, 0, 0);
+		vkCmdEndRendering(cmd);
+		transitionImage(cmd, traceImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		traceLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}
+
+	beginDepthReadColor();
+	{
+		TracyVkZone(tracyCtx, cmd, "rt shadow");
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow);
+		vkCmdDraw(cmd, 3, 1, 0, 0);
+	}
+	// the render state's pipeline, sets and push constants are bound again
+	dirtyCmdState();
+	endDepthReadPass(1);
+}
+
+}
+}
+
+#endif

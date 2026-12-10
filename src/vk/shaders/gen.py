@@ -29,6 +29,14 @@ variants = [
 	("matfx_env_noAT_frag", "matfx_env.frag", ["-DNO_ALPHATEST"]),
 	("gamma_vert", "gamma.vert", []),
 	("gamma_frag", "gamma.frag", []),
+	# ray traced shadows, with ray queries
+	("rtshadow_vert", "rtshadow.vert", []),
+	("rttrace_frag", "rttrace.frag", []),
+	("rttrace_msaa_frag", "rttrace.frag", ["-DMSAA"]),
+	("rtshadow_frag", "rtshadow.frag", []),
+	("rtshadow_msaa_frag", "rtshadow.frag", ["-DMSAA"]),
+	("rtskin_comp", "rtskin.comp", []),
+	("rtwind_comp", "rtwind.comp", []),
 ]
 
 here = os.path.dirname(os.path.abspath(__file__))

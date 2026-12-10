@@ -115,6 +115,8 @@ if(LIBRW_PLATFORM_VULKAN)
             vk/vkraster.cpp
             vk/vkraster.h
             vk/vkrender.cpp
+            vk/vkrt.cpp
+            vk/vkrt.h
             vk/vkshader.cpp
             vk/vkshader.h
             vk/vkskin.cpp

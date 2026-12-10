@@ -14,6 +14,21 @@ void beginRendering(void);
 void endRendering(void);
 bool inRendering(void);
 
+// full screen passes over what the camera drew: its depth turns shader readable,
+// beginDepthReadColor then renders into the color only. false without a readable depth buffer
+struct DepthReadPass
+{
+	VkImageView depthView;	// multisampled when samples > 1
+	VkFormat colorFormat;
+	uint32 samples;
+	Rect rect;	// the camera's viewport in the image's rows
+	bool32 bottomUp;	// row 0 is gl's bottom one
+};
+bool32 beginDepthReadPass(DepthReadPass *pass);
+void beginDepthReadColor(void);
+void endDepthReadPass(bool32 colorBegun);
+void closeTarget(void);
+
 void layoutMasks(VkImageLayout layout, VkPipelineStageFlags2 *stage, VkAccessFlags2 *access);
 // image layout transition with synchronization2, coarse stage/access masks derived from the layouts
 void transitionImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,

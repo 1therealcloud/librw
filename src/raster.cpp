@@ -400,6 +400,53 @@ copyPal8(uint8 *dst, uint32 dststride, uint8 *src, uint32 srcstride, int32 w, in
 
 // Platform conversion
 
+#ifdef RW_VULKAN
+// no texel of the dxt data has alpha under half, alpha tests keep all of it
+static bool32
+dxtSolidAlpha(int dxt, uint8 *src, int32 w, int32 h)
+{
+	int32 numBlocks = ((w+3)/4) * ((h+3)/4);
+	for(int32 i = 0; i < numBlocks; i++){
+		uint8 *b = src + i*(dxt == 1 ? 8 : 16);
+		if(dxt == 1){
+			// the 3 index is transparent when the colors are in this order
+			uint32 c0 = b[0] | b[1]<<8;
+			uint32 c1 = b[2] | b[3]<<8;
+			if(c0 > c1)
+				continue;
+			uint32 idx = b[4] | b[5]<<8 | b[6]<<16 | (uint32)b[7]<<24;
+			for(int32 j = 0; j < 16; j++)
+				if((idx >> j*2 & 3) == 3)
+					return 0;
+		}else if(dxt == 3){
+			for(int32 j = 0; j < 8; j++)
+				if((b[j] & 0xF) < 8 || (b[j] >> 4) < 8)
+					return 0;
+		}else{
+			uint32 a[8];
+			a[0] = b[0];
+			a[1] = b[1];
+			if(a[0] > a[1]){
+				for(int32 j = 1; j < 7; j++)
+					a[j+1] = ((7-j)*a[0] + j*a[1])/7;
+			}else{
+				for(int32 j = 1; j < 5; j++)
+					a[j+1] = ((5-j)*a[0] + j*a[1])/5;
+				a[6] = 0;
+				a[7] = 255;
+			}
+			uint64 idx = 0;
+			for(int32 j = 0; j < 6; j++)
+				idx |= (uint64)b[2+j] << j*8;
+			for(int32 j = 0; j < 16; j++)
+				if(a[idx >> j*3 & 7] < 128)
+					return 0;
+		}
+	}
+	return 1;
+}
+#endif
+
 static rw::Raster*
 xbox_to_d3d(rw::Raster *ras)
 {
@@ -468,6 +515,10 @@ d3d_to_gl3(rw::Raster *ras)
 	for(int i = 0; i < numLevels; i++){
 		uint8 *srcpx = ras->lock(i, Raster::LOCKREAD);
 		uint8 *dstpx = newras->lock(i, Raster::LOCKWRITE | Raster::LOCKNOFETCH);
+#ifdef RW_VULKAN
+		if(i == 0 && d3dras->hasAlpha)
+			vk::setSolidAlpha(newras, dxtSolidAlpha(dxt, srcpx, ras->width, ras->height));
+#endif
 		// the lock gives ras this level's size
 		flipDXT(dxt, dstpx, srcpx, ras->width, ras->height);
 		ras->unlock(i);

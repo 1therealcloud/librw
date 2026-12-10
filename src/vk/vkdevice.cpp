@@ -24,6 +24,9 @@
 #include "vktarget.h"
 #include "vkimmed.h"
 #include "vkpipe.h"
+#include "vkrt.h"
+#include "vkprofile.h"
+#include <tracy/Tracy.hpp>
 #include <SDL3/SDL_vulkan.h>
 #include <VkBootstrap.h>
 #ifdef _WIN32
@@ -44,6 +47,7 @@ namespace rw {
 namespace vk {
 
 VkGlobals vkGlobals;
+TracyVkCtx tracyCtx;
 VkCaps vkCaps;
 
 // the swapchain can be kept out of the driver's exclusive fullscreen (VK_EXT_full_screen_exclusive)
@@ -1063,12 +1067,15 @@ destroyMsaa(void)
 		vmaDestroyImage(vkGlobals.allocator, vkGlobals.msaaColor, vkGlobals.msaaColorAlloc);
 	if(vkGlobals.msaaDepthView)
 		vkDestroyImageView(vkGlobals.device, vkGlobals.msaaDepthView, nil);
+	if(vkGlobals.msaaDepthReadView)
+		vkDestroyImageView(vkGlobals.device, vkGlobals.msaaDepthReadView, nil);
 	if(vkGlobals.msaaDepth)
 		vmaDestroyImage(vkGlobals.allocator, vkGlobals.msaaDepth, vkGlobals.msaaDepthAlloc);
 	vkGlobals.msaaColorView = VK_NULL_HANDLE;
 	vkGlobals.msaaColor = VK_NULL_HANDLE;
 	vkGlobals.msaaColorAlloc = nil;
 	vkGlobals.msaaDepthView = VK_NULL_HANDLE;
+	vkGlobals.msaaDepthReadView = VK_NULL_HANDLE;
 	vkGlobals.msaaDepth = VK_NULL_HANDLE;
 	vkGlobals.msaaDepthAlloc = nil;
 	vkGlobals.msaaSamples = 1;
@@ -1127,14 +1134,29 @@ updateMsaa(void)
 		return;
 	vkGlobals.msaaSamples = samples;
 	vkGlobals.msaaExtent = vkGlobals.extent;
+	// ray traced shadows sample the depth
+	bool32 readDepth = vkGlobals.rayQuery && vkGlobals.props.limits.sampledImageDepthSampleCounts & samples;
 	if(!createMsaaImage(vkGlobals.colorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
 	                    VK_IMAGE_ASPECT_COLOR_BIT, &vkGlobals.msaaColor, &vkGlobals.msaaColorAlloc,
 	                    &vkGlobals.msaaColorView) ||
-	   !createMsaaImage(vkGlobals.depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+	   !createMsaaImage(vkGlobals.depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+	                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+	                    (readDepth ? VK_IMAGE_USAGE_SAMPLED_BIT : 0),
 	                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, &vkGlobals.msaaDepth,
 	                    &vkGlobals.msaaDepthAlloc, &vkGlobals.msaaDepthView)){
 		destroyMsaa();
 		return;
+	}
+	if(readDepth){
+		VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+		vci.image = vkGlobals.msaaDepth;
+		vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		vci.format = vkGlobals.depthFormat;
+		vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+		vci.subresourceRange.levelCount = 1;
+		vci.subresourceRange.layerCount = 1;
+		if(vkCreateImageView(vkGlobals.device, &vci, nil, &vkGlobals.msaaDepthReadView) != VK_SUCCESS)
+			vkGlobals.msaaDepthReadView = VK_NULL_HANDLE;
 	}
 	// they stay in their attachment layouts
 	VkCommandBuffer cmd = beginOneTimeCmd();
@@ -1201,7 +1223,11 @@ beginFrame(void)
 
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];
 	// the present thread usually got the image already
-	bool32 acquired = takeAcquired();
+	bool32 acquired;
+	{
+		ZoneScopedN("vk acquire wait");
+		acquired = takeAcquired();
+	}
 	bool32 stale;
 	VkResult presentRes;
 	{
@@ -1241,7 +1267,10 @@ beginFrame(void)
 	}
 	updateMsaa();
 
-	vkWaitForFences(vkGlobals.device, 1, &f->fence, VK_TRUE, UINT64_MAX);
+	{
+		ZoneScopedN("vk fence wait");
+		vkWaitForFences(vkGlobals.device, 1, &f->fence, VK_TRUE, UINT64_MAX);
+	}
 	retireStaging(f->stagingEnd);
 	// all that was deferred while the frame was in flight, new ones wait
 	runDeferred(f, f->numDeferred);
@@ -1273,12 +1302,14 @@ beginFrame(void)
 	vkBeginCommandBuffer(f->cmd, &bi);
 	vkGlobals.cmd = f->cmd;
 	vkGlobals.frameStarted = 1;
+	TracyVkCollect(tracyCtx, f->cmd);
 
 	// contents of the last frame are not kept, as with a flip swap effect
 	*getSwapchainLayout() = VK_IMAGE_LAYOUT_UNDEFINED;
 	// nothing was acquired while minimized
 	vkGlobals.acquireWaited = vkGlobals.minimized;
 	beginFrameState();
+	rtNewFrame();
 }
 
 VkImage
@@ -1748,7 +1779,10 @@ showRaster(Raster *raster, uint32 flags)
 	vkEndCommandBuffer(f->cmd);
 
 	// one job at a time, the last present is normally done by now
-	waitPresent();
+	{
+		ZoneScopedN("vk present wait");
+		waitPresent();
+	}
 	int next = (vkGlobals.frame+1) % vkGlobals.numFrames;
 	PresentJob *j = &presentJob;
 	j->numCmds = recordUploads(f, &j->cbi[0]);
@@ -2014,6 +2048,47 @@ startVulkan(void)
 	vi.vertexInputDynamicState = VK_TRUE;
 	vkGlobals.vertexInputDynamic = phys.enable_extension_if_present(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME) &&
 		phys.enable_extension_features_if_present(vi);
+	// ray traced shadows where we have it
+	static const char *rtExts[] = {
+		VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+		VK_KHR_RAY_QUERY_EXTENSION_NAME,
+		VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
+	};
+	VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+	VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
+	VkPhysicalDeviceRayQueryFeaturesKHR rqf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+	vkGlobals.rayQuery = 0;
+	if(phys.is_extension_present(rtExts[0]) && phys.is_extension_present(rtExts[1]) &&
+	   phys.is_extension_present(rtExts[2])){
+		VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+		f2.pNext = &f12;
+		f12.pNext = &asf;
+		asf.pNext = &rqf;
+		vkGetPhysicalDeviceFeatures2(phys.physical_device, &f2);
+		// alpha tested casters sample their textures from one big array
+		vkGlobals.rayQuery = f12.bufferDeviceAddress && asf.accelerationStructure && rqf.rayQuery &&
+			f12.runtimeDescriptorArray && f12.descriptorBindingPartiallyBound &&
+			f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingUpdateUnusedWhilePending &&
+			f12.shaderSampledImageArrayNonUniformIndexing;
+	}
+	if(vkGlobals.rayQuery){
+		// only what is used
+		f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+		f12.bufferDeviceAddress = VK_TRUE;
+		f12.runtimeDescriptorArray = VK_TRUE;
+		f12.descriptorBindingPartiallyBound = VK_TRUE;
+		f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+		f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+		f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+		asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
+		asf.accelerationStructure = VK_TRUE;
+		rqf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+		rqf.rayQuery = VK_TRUE;
+		vkGlobals.rayQuery = phys.enable_extensions_if_present(nelem(rtExts), rtExts) &&
+			phys.enable_extension_features_if_present(f12) &&
+			phys.enable_extension_features_if_present(asf) &&
+			phys.enable_extension_features_if_present(rqf);
+	}
 #ifdef _WIN32
 	fullScreenExclusiveControl = surfaceCaps2 &&
 		phys.enable_extension_if_present(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
@@ -2069,6 +2144,8 @@ startVulkan(void)
 	aci.pVulkanFunctions = &vf;
 	// fewer, bigger blocks, so streaming rarely allocates device memory
 	aci.preferredLargeHeapBlockSize = 64*1024*1024;
+	if(vkGlobals.rayQuery)
+		aci.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 	if(!VKCHECK(vmaCreateAllocator(&aci, &vkGlobals.allocator)))
 		return 0;
 
@@ -2105,6 +2182,7 @@ startVulkan(void)
 	vkCreateFence(vkGlobals.device, &fci, nil, &vkGlobals.oneTimeFence);
 	if(vkGlobals.lowLatency && !createLatencySem())
 		vkGlobals.lowLatency = 0;
+	tracyCtx = TracyVkContext(vkGlobals.physDevice, vkGlobals.device, vkGlobals.queue, vkGlobals.oneTimeCmd);
 	if(!createStagingRing())
 		return 0;
 	// mips are blitted from the level above
@@ -2152,6 +2230,8 @@ stopVulkan(void)
 		vkDestroyCommandPool(vkGlobals.device, f->pool, nil);
 	}
 	destroyBufferArena();
+	TracyVkDestroy(tracyCtx);
+	tracyCtx = nil;
 	vkDestroyFence(vkGlobals.device, vkGlobals.oneTimeFence, nil);
 	destroyLatencySem();
 	vkDestroyCommandPool(vkGlobals.device, vkGlobals.uploadPool, nil);
@@ -2182,6 +2262,7 @@ initVulkan(void)
 	if(!openShaders())
 		return 0;
 	openState();
+	openRt();
 	openGamma();
 	openIm2D();
 	openIm3D();
@@ -2199,6 +2280,8 @@ termVulkan(void)
 	closeIm2D();
 	closeGamma();
 	closeState();
+	closeRt();
+	closeTarget();
 	closeShaders();
 	deviceWaitIdle();
 	for(int i = 0; i < vkGlobals.numFrames; i++)
