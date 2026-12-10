@@ -52,6 +52,7 @@ const int AO_DIRECTIONS = 16*AO_RAYS;
 // the air the sun shines through: its samples along the view of a texel, a frame. optimisation: one, the frames
 // gather them
 const int SCATTER_STEPS = 1;
+const float SCATTER_REACH = 120.0;
 // the cloud layer's shadow: its samples towards the sun, how dark it gets. lighter than the clouds look, the
 // light scatters on through them
 const int CLOUD_STEPS = 8;
@@ -192,7 +193,8 @@ Scatter(ivec2 block, vec3 pos, float dist)
 {
 	if(u_scatter.w <= 0.0 || u_sun.w <= 0.0)
 		return 0.0;
-	float range = u_camPos.w > 0.0 ? u_camPos.w : 1000.0;
+	// optimisation: only the casters near the view, past them the sun's rays seldom meet anything
+	float range = min(u_camPos.w > 0.0 ? u_camPos.w : 1000.0, SCATTER_REACH);
 	float len = min(dist, u_frame.w);
 	vec3 dir = pos/max(dist, 0.001);
 	float lit = 0.0;
