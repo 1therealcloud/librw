@@ -4,9 +4,9 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 
-// the sun's shadow at half resolution, one ray per 2x2 block of the camera's depth: from its nearest pixel or,
-// in a checkerboard, its farthest, so both sides of an edge get traced. r is how lit it is, g the distance from
-// the camera that rtshadow.frag upsamples by
+// the sun's shadow and the ambient occlusion at half resolution, for one pixel of each 2x2 block of the camera's
+// depth: its nearest or, in a checkerboard, its farthest, so both sides of an edge get traced. r is how lit it
+// is, g the distance from the camera that rtshadow.frag upsamples by, b how unoccluded it is
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 #include "rtcommon.glsl"
@@ -28,9 +28,13 @@ layout(set = 0, binding = 2, std430) readonly buffer Geometries { AlphaGeometry 
 layout(set = 0, binding = 4) uniform sampler u_alphaSampler;
 layout(set = 1, binding = 0) uniform texture2D u_textures[];
 
-layout(location = 0) out vec2 fragData;
+layout(location = 0) out vec4 fragData;
 
 const float SKY = 60000.0;
+// the occlusion's rays of a texel. a 4x4 block of texels takes 16 times as many directions, which
+// rtshadow.frag averages
+const int AO_RAYS = 2;
+const int AO_DIRECTIONS = 16*AO_RAYS;
 
 bool
 Inside(ivec2 p)
@@ -77,6 +81,37 @@ AlphaKeeps(uint geometry, uint tri, vec2 b)
 	return textureLod(sampler2D(u_textures[nonuniformEXT(g.texture)], u_alphaSampler), uv, g.lod).a >= 0.5;
 }
 
+// the nearest hit along the ray within tmax, or tmax. only alpha tested triangles come to the loop, the
+// opaque ones commit by themselves
+float
+Trace(vec3 origin, vec3 dir, float tmax, uint flags)
+{
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, u_tlas, flags, 0xFF, origin, 0.0, dir, tmax);
+	while(rayQueryProceedEXT(rq)){
+		if(AlphaKeeps(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false) +
+		              rayQueryGetIntersectionGeometryIndexEXT(rq, false),
+		              rayQueryGetIntersectionPrimitiveIndexEXT(rq, false),
+		              rayQueryGetIntersectionBarycentricsEXT(rq, false)))
+			rayQueryConfirmIntersectionEXT(rq);
+	}
+	if(rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+		return rayQueryGetIntersectionTEXT(rq, true);
+	return tmax;
+}
+
+// cosine weighted around the normal, spread evenly over the hemisphere by the index
+vec3
+AoDirection(int i, vec3 n)
+{
+	float u = (float(i) + 0.5)/float(AO_DIRECTIONS);
+	float phi = 6.2831853*fract(float(i)*0.6180340);
+	float r = sqrt(u);
+	vec3 t = normalize(abs(n.z) < 0.9 ? cross(n, vec3(0.0, 0.0, 1.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+	vec3 b = cross(n, t);
+	return (t*cos(phi) + b*sin(phi))*r + n*sqrt(1.0 - u);
+}
+
 void
 main(void)
 {
@@ -96,7 +131,7 @@ main(void)
 		}
 	}
 	if(depth < 0.0 || depth > 1.0){
-		fragData = vec2(1.0, SKY);
+		fragData = vec4(1.0, SKY, 1.0, 0.0);
 		return;
 	}
 
@@ -105,7 +140,7 @@ main(void)
 	vec3 n = cross(Tangent(px, pos, depth, ivec2(1, 0)), Tangent(px, pos, depth, ivec2(0, 1)));
 	float len = length(n);
 	if(len == 0.0){
-		fragData = vec2(1.0, dist);
+		fragData = vec4(1.0, dist, 1.0, 0.0);
 		return;
 	}
 	n /= len;
@@ -116,26 +151,29 @@ main(void)
 	// how much of the traced shadow shows: none on faces turned away from the sun, their lighting has them dark
 	// already. it comes in with the light at grazing angles, where the normal is least sure, and goes before
 	// the casters' range ends, past which casters are missing
-	float amount = smoothstep(0.0, 0.15, dot(n, u_sun.xyz));
 	float range = u_camPos.w > 0.0 ? u_camPos.w : 1000.0;
+	float amount = u_sun.w > 0.0 ? smoothstep(0.0, 0.15, dot(n, u_sun.xyz)) : 0.0;
 	amount *= 1.0 - smoothstep(0.8*range, range, dist);
+	// the depth buffer is coarser further away, so is the offset
+	float bias = 0.02 + 0.002*dist;
+	vec3 origin = u_camPos.xyz + pos + n*bias;
 	float lit = 1.0;
-	if(amount > 0.0){
-		// the depth buffer is coarser further away, so is the offset
-		float bias = 0.02 + 0.002*dist;
-		rayQueryEXT rq;
-		rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF,
-			u_camPos.xyz + pos + n*bias, 0.0, u_sun.xyz, range);
-		// only alpha tested triangles come here, the opaque ones commit by themselves
-		while(rayQueryProceedEXT(rq)){
-			if(AlphaKeeps(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false) +
-			              rayQueryGetIntersectionGeometryIndexEXT(rq, false),
-			              rayQueryGetIntersectionPrimitiveIndexEXT(rq, false),
-			              rayQueryGetIntersectionBarycentricsEXT(rq, false)))
-				rayQueryConfirmIntersectionEXT(rq);
+	if(amount > 0.0 && Trace(origin, u_sun.xyz, range, gl_RayFlagsTerminateOnFirstHitEXT) < range)
+		lit = 1.0 - amount;
+
+	// the occlusion of short rays, nearer hits occlude more. the texel's place in its 4x4 block picks its
+	// directions. optimisation: alpha tested casters, mostly see-through leaves and fences, don't occlude
+	float open = 1.0;
+	float aoAmount = u_ao.x > 0.0 ? 1.0 - smoothstep(0.75*u_ao.z, u_ao.z, dist) : 0.0;
+	if(aoAmount > 0.0){
+		int first = (block.x & 3) + (block.y & 3)*4;
+		float occlusion = 0.0;
+		for(int i = 0; i < AO_RAYS; i++){
+			float t = Trace(origin, AoDirection(first + i*16, n), u_ao.y,
+				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT)/u_ao.y;
+			occlusion += 1.0 - t*t;
 		}
-		if(rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
-			lit = 1.0 - amount;
+		open = 1.0 - occlusion/float(AO_RAYS)*aoAmount;
 	}
-	fragData = vec2(lit, dist);
+	fragData = vec4(lit, dist, open, 0.0);
 }

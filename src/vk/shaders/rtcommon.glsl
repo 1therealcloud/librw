@@ -15,6 +15,7 @@ layout(push_constant) uniform Push
 	vec4 u_sun;	// towards the sun, w strength
 	vec4 u_pixelToNdc;	// a pixel's centre to gl's ndc: xy scale, zw offset
 	ivec4 u_rect;	// the camera's viewport in the image's rows
+	vec4 u_ao;	// the occlusion's strength, its rays' length, the range it fades out to
 };
 
 float

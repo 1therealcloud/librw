@@ -59,8 +59,9 @@ bool32 reflexSleep(void);
 // the end of the frame's submit and its present are marked by the device
 void reflexMarker(int32 marker);
 
-// ray traced sun shadows, only with ray queries. each frame: rtBeginFrame, rtAddAtomic
-// for every caster, rtSetSun, then rtBuild before the scene is drawn.
+// ray traced sun shadows and ambient occlusion, only with ray queries. each frame:
+// rtBeginFrame, rtAddAtomic for every caster, rtSetSun, rtSetAo, then rtBuild before
+// the scene is drawn.
 // the atomics must stay alive until rtBuild
 bool32 rtSupported(void);
 void rtBeginFrame(void);
@@ -72,8 +73,12 @@ void rtAddWindAtomic(Atomic *atomic, const float32 *wind);
 // dir towards the sun, strength 0 casts no rays. range is how far from the camera the
 // casters were added, the shadows fade out before it
 void rtSetSun(const V3d *dir, float32 strength, float32 range);
+// how dark the fully occluded is, 0 for none. radius is how far its rays go, it fades out
+// up to range from the camera
+void rtSetAo(float32 strength, float32 radius, float32 range);
 void rtBuild(void);
-// darkens what the current camera drew where the sun doesn't reach, by the strength.
+// darkens what the current camera drew where the sun doesn't reach, by the strength, and
+// where it's occluded.
 // after the opaque scene, it traces from the depth buffer. needs this frame's rtBuild
 void rtRenderShadows(void);
 

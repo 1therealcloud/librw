@@ -68,8 +68,8 @@ enum {
 	NUM_SHADOW_BINDINGS = 5
 };
 
-// how far it is lit and the distance, per 2x2 pixels
-static const VkFormat TRACE_FORMAT = VK_FORMAT_R16G16_SFLOAT;
+// how far it is lit, the distance and how unoccluded, per 2x2 pixels
+static const VkFormat TRACE_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 
 static const uint32 ID_RTSKIN = MAKEPLUGINID(VEND_DRIVER, PLATFORM_VULKAN);
 
@@ -196,6 +196,7 @@ struct RtShadowPush
 	float32 sun[4];
 	float32 pixelToNdc[4];
 	int32 rect[4];
+	float32 ao[4];	// strength, radius, range
 };
 
 // keep in sync with rttrace.frag
@@ -297,6 +298,7 @@ static uint32 addSerial;	// bumped by rtBeginFrame
 static uint32 headerSerial;
 static float32 sunDir[4];	// as rtSetSun gave it
 static float32 sunRange;
+static float32 aoParams[4];	// as rtSetAo gave them
 
 // what was added since rtBeginFrame
 static RtInstance *instances;
@@ -1342,8 +1344,7 @@ createPassPipeline(VkShaderModule frag, VkFormat format, uint32 samples, bool32 
 	att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
 	att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 	att.alphaBlendOp = VK_BLEND_OP_ADD;
-	att.colorWriteMask = blend ? VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT :
-		VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+	att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
 	VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
 	cb.attachmentCount = 1;
 	cb.pAttachments = &att;
@@ -1409,6 +1410,9 @@ startRt(void)
 	scratchAlign = asProps.minAccelerationStructureScratchOffsetAlignment;
 	if(scratchAlign < 1)
 		scratchAlign = 1;
+	// more than the 128 every device has
+	if(props.properties.limits.maxPushConstantsSize < sizeof(RtShadowPush))
+		return 0;
 
 	if(!createComputePipeline(rtskin_comp_spv, sizeof(rtskin_comp_spv), sizeof(RtSkinPush), &skinLayout, &skinPipeline) ||
 	   !createComputePipeline(rtwind_comp_spv, sizeof(rtwind_comp_spv), sizeof(RtWindPush), &windLayout, &windPipeline) ||
@@ -1487,6 +1491,15 @@ rtSetSun(const V3d *dir, float32 strength, float32 range)
 		sunDir[3] = strength < 0.0f ? 0.0f : strength > 1.0f ? 1.0f : strength;
 	}else
 		sunDir[3] = 0.0f;
+}
+
+void
+rtSetAo(float32 strength, float32 radius, float32 range)
+{
+	aoParams[0] = strength < 0.0f ? 0.0f : strength > 1.0f ? 1.0f : strength;
+	aoParams[1] = radius;
+	aoParams[2] = range;
+	aoParams[3] = 0.0f;
 }
 
 void
@@ -2200,6 +2213,7 @@ setShadowPush(RtShadowPush *push, Camera *cam)
 	push->camPos[2] = pos.z;
 	push->camPos[3] = sunRange;
 	memcpy(push->sun, sunDir, sizeof(push->sun));
+	memcpy(push->ao, aoParams, sizeof(push->ao));
 	return 1;
 }
 
@@ -2274,7 +2288,7 @@ rtRenderShadows(void)
 {
 	ZoneScopedN("rtRenderShadows");
 	// rays only through this frame's tlas
-	if(!vkGlobals.rayQuery || sunDir[3] <= 0.0f || builtSerial != frameSerial)
+	if(!vkGlobals.rayQuery || (sunDir[3] <= 0.0f && aoParams[0] <= 0.0f) || builtSerial != frameSerial)
 		return;
 	Camera *cam = (Camera*)engine->currentCamera;
 	RtShadowPush push;
