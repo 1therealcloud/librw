@@ -2330,7 +2330,8 @@ rtBuild(void)
 			continue;
 		out[n].transform = inst->transform;
 		out[n].instanceCustomIndex = numGeometries ? numTable : 0;
-		out[n].mask = 0xFF;
+		// keep in sync with rttrace.frag's MASK_
+		out[n].mask = inst->skin ? 0x02 : 0x01;
 		out[n].instanceShaderBindingTableRecordOffset = 0;
 		out[n].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
 			(numGeometries ? 0 : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);

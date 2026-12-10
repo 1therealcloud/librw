@@ -81,12 +81,16 @@ AlphaKeeps(uint geometry, uint tri, vec2 b)
 }
 
 // the nearest hit along the ray within tmax, or tmax. only alpha tested triangles come to the loop, the
-// opaque ones commit by themselves
+// the instances' masks, vkrt.cpp's: the rigid ones and the skinned ones, the peds
+const uint MASK_RIGID = 0x01u;
+const uint MASK_SKINNED = 0x02u;
+
+// opaque ones commit by themselves. only the instances in mask
 float
-Trace(vec3 origin, vec3 dir, float tmax, uint flags)
+TraceMask(vec3 origin, vec3 dir, float tmax, uint flags, uint mask)
 {
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, u_tlas, flags, 0xFF, origin, 0.0, dir, tmax);
+	rayQueryInitializeEXT(rq, u_tlas, flags, mask, origin, 0.0, dir, tmax);
 	while(rayQueryProceedEXT(rq)){
 		if(AlphaKeeps(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false) +
 		              rayQueryGetIntersectionGeometryIndexEXT(rq, false),
@@ -97,6 +101,12 @@ Trace(vec3 origin, vec3 dir, float tmax, uint flags)
 	if(rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
 		return rayQueryGetIntersectionTEXT(rq, true);
 	return tmax;
+}
+
+float
+Trace(vec3 origin, vec3 dir, float tmax, uint flags)
+{
+	return TraceMask(origin, dir, tmax, flags, 0xFFu);
 }
 
 // cosine weighted round axis, the index's of count spread evenly over the hemisphere
@@ -197,12 +207,13 @@ main(void)
 
 		// how much of the sky it sees: a longer ray up, between the normal and straight up, a wall's looks out from
 		// it. under bridges, in tunnels and alleys it's darker, in the open as it was. it goes with the occlusion,
-		// at most as dark as its strength
+		// at most as dark as its strength. the peds don't hide it: their thin legs, a long ray each way, streaked a
+		// star round their feet
 		if(u_sky.x > 0.0){
 			vec3 axis = n + vec3(0.0, 0.0, 1.0);
 			axis = dot(axis, axis) > 0.01 ? normalize(axis) : n;
-			float t = Trace(origin, HemisphereDirection(first, 16, axis), u_sky.y,
-				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT)/u_sky.y;
+			float t = TraceMask(origin, HemisphereDirection(first, 16, axis), u_sky.y,
+				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_RIGID)/u_sky.y;
 			float hidden = (1.0 - t*t)*aoAmount;
 			float dark = 1.0 - (1.0 - (1.0 - open)*u_ao.x)*(1.0 - hidden*u_sky.x);
 			open = max(1.0 - dark/u_ao.x, 0.0);
@@ -210,7 +221,7 @@ main(void)
 	}
 	fragData = vec4(lit, dist, open, clouds);
 
-	// each light's ray stops short of it, its lamp's own model is round it. wrapped and a soft falloff with the
+	// each light's ray stops short of it, its lamp's own model is round it, further if it says (w). wrapped and a soft falloff with the
 	// angle: headlights graze the road, its camber turns it away from them. their rays start further off it
 	vec3 lightOrigin = origin + n*(0.1 + 0.004*dist);
 	vec3 light = vec3(0.0);
@@ -231,7 +242,7 @@ main(void)
 		}
 		if(amount*max(l.color.r, max(l.color.g, l.color.b)) < 1.0/255.0)
 			continue;
-		float tmax = d - 0.5;
+		float tmax = d - max(0.5, l.color.w);
 		if(tmax > 0.0 && Trace(lightOrigin, to, tmax, gl_RayFlagsTerminateOnFirstHitEXT) < tmax)
 			continue;
 		light += l.color.rgb*amount;

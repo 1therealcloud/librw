@@ -91,7 +91,7 @@ struct RtLight
 	V3d dir;	// spot lights
 	float32 spotCos;
 	float32 color[3];	// what's lit is scaled by 1 plus this
-	float32 pad;
+	float32 clear;	// how far short of it its shadow rays stop, what's nearer doesn't shadow it. 0 for the least
 };
 enum { RT_MAX_LIGHTS = 32 };
 // the frame's lights, at most RT_MAX_LIGHTS, before rtBuild
