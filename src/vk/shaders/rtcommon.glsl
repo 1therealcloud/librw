@@ -20,7 +20,9 @@ layout(push_constant) uniform Push
 	uint u_numLights;
 	uint u_stage;	// the lights' blend's, rtshadow.frag
 	vec4 u_clouds;	// the cloud layer's drift, its bottom, its thickness
-	vec4 u_cloudCover;	// x its coverage, 0 without it
+	vec4 u_cloudCover;	// x its coverage, 0 without it, y how dark its shadow
+	vec4 u_sky;	// how dark where the sky's hidden, 0 for none, how far its rays look for what hides it
+	vec4 u_skyTint;	// the sky's colour at a brightness of 1, w how much it tints the sun's shadows
 };
 
 float

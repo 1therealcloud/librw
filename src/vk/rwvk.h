@@ -76,6 +76,11 @@ void rtSetSun(const V3d *dir, float32 strength, float32 range);
 // how dark the fully occluded is, 0 for none. radius is how far its rays go, it fades out
 // up to range from the camera
 void rtSetAo(float32 strength, float32 radius, float32 range);
+// with the occlusion, how dark where the sky's hidden, 0 for none: under bridges, in tunnels
+// and alleys. length is how far its rays look for what hides it
+void rtSetSky(float32 strength, float32 length);
+// the sky's colour the sun's shadows take, it lights them, by strength, 0 for none
+void rtSetSkyTint(const RGBAf *colour, float32 strength);
 // a light that rtRenderShadows adds where its ray reaches: a point light, or a spot light
 // when spotCos, the cosine of its cone's half angle, isn't 0. it fades out to range.
 // keep in sync with rttrace.frag
@@ -114,6 +119,7 @@ struct CloudParams
 	float32 bottom;	// the layer's height
 	float32 thickness;
 	float32 drift[2];	// how far they moved with the wind
+	float32 shadow;	// how much their shadow darkens the ground, 0 to 1
 };
 bool32 cloudsSupported(void);
 // high marches more, lights them through more and erodes their edges

@@ -49,8 +49,8 @@ const int AO_RAYS = 2;
 const int AO_DIRECTIONS = 16*AO_RAYS;
 // the cloud layer's shadow: its samples towards the sun, how dark it gets. lighter than the clouds look, the
 // light scatters on through them
-const int CLOUD_STEPS = 4;
-const float CLOUD_SIGMA = 0.006;
+const int CLOUD_STEPS = 8;
+const float CLOUD_SIGMA = 0.02;	// as clouds.frag's, the shadow's as dense as what's seen
 const float CLOUD_MAX_MARCH = 3000.0;
 
 uint
@@ -97,6 +97,18 @@ Trace(vec3 origin, vec3 dir, float tmax, uint flags)
 	if(rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
 		return rayQueryGetIntersectionTEXT(rq, true);
 	return tmax;
+}
+
+// cosine weighted round axis, the index's of count spread evenly over the hemisphere
+vec3
+HemisphereDirection(int i, int count, vec3 axis)
+{
+	float u = (float(i) + 0.5)/float(count);
+	float phi = 6.2831853*fract(float(i)*0.6180340);
+	float r = sqrt(u);
+	vec3 t = normalize(abs(axis.z) < 0.9 ? cross(axis, vec3(0.0, 0.0, 1.0)) : cross(axis, vec3(1.0, 0.0, 0.0)));
+	vec3 b = cross(axis, t);
+	return (t*cos(phi) + b*sin(phi))*r + axis*sqrt(1.0 - u);
 }
 
 // cosine weighted around the normal, spread evenly over the hemisphere by the index
@@ -165,9 +177,9 @@ main(void)
 	float lit = 1.0;
 	if(amount > 0.0 && Trace(origin, u_sun.xyz, range, gl_RayFlagsTerminateOnFirstHitEXT) < range)
 		lit = 1.0 - amount;
-	// the clouds' shadow reaches past the casters' range
-	if(u_cloudCover.x > 0.0 && u_sun.w > 0.0 && lit > 0.0)
-		lit *= 1.0 - smoothstep(0.0, 0.15, dot(n, u_sun.xyz))*(1.0 - CloudLight(pos));
+	// the clouds' shadow reaches past the casters' range, as strong as the layer says, not the casters'. on
+	// every face alike: the far terrain's normals from the depth are a face's, they'd shadow it triangle by triangle
+	float clouds = u_cloudCover.y > 0.0 ? CloudLight(pos) : 1.0;
 
 	// the occlusion of short rays, nearer hits occlude more. the texel's place in its 4x4 block picks its
 	// directions. optimisation: alpha tested casters, mostly see-through leaves and fences, don't occlude
@@ -182,8 +194,21 @@ main(void)
 			occlusion += 1.0 - t*t;
 		}
 		open = 1.0 - occlusion/float(AO_RAYS)*aoAmount;
+
+		// how much of the sky it sees: a longer ray up, between the normal and straight up, a wall's looks out from
+		// it. under bridges, in tunnels and alleys it's darker, in the open as it was. it goes with the occlusion,
+		// at most as dark as its strength
+		if(u_sky.x > 0.0){
+			vec3 axis = n + vec3(0.0, 0.0, 1.0);
+			axis = dot(axis, axis) > 0.01 ? normalize(axis) : n;
+			float t = Trace(origin, HemisphereDirection(first, 16, axis), u_sky.y,
+				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT)/u_sky.y;
+			float hidden = (1.0 - t*t)*aoAmount;
+			float dark = 1.0 - (1.0 - (1.0 - open)*u_ao.x)*(1.0 - hidden*u_sky.x);
+			open = max(1.0 - dark/u_ao.x, 0.0);
+		}
 	}
-	fragData = vec4(lit, dist, open, 0.0);
+	fragData = vec4(lit, dist, open, clouds);
 
 	// each light's ray stops short of it, its lamp's own model is round it. wrapped and a soft falloff with the
 	// angle: headlights graze the road, its camber turns it away from them. their rays start further off it

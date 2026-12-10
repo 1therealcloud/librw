@@ -34,21 +34,24 @@ main(void)
 	float tolerance = 0.02*dist + 0.05;
 	// the sun and the lights bilinearly
 	float lit = 0.0;
+	float clouds = 0.0;
 	vec3 light = vec3(0.0);
 	float sum = 0.0;
 	for(int i = 0; i < 4; i++){
 		ivec2 o = ivec2(i & 1, i >> 1);
 		ivec2 t = clamp(h0 + o, ivec2(0), last);
-		vec2 v = texelFetch(u_trace, t, 0).rg;
+		vec3 v = texelFetch(u_trace, t, 0).rga;
 		vec2 b = mix(1.0 - f, f, vec2(o));
 		float w = b.x*b.y/(tolerance + abs(v.g - dist));
 		lit += v.r*w;
+		clouds += v.b*w;
 #ifdef LIGHTS
 		light += texelFetch(u_light, t, 0).rgb*w;
 #endif
 		sum += w;
 	}
 	lit = sum > 0.0 ? lit/sum : 1.0;
+	clouds = sum > 0.0 ? clouds/sum : 1.0;
 	light = sum > 0.0 ? light/sum : vec3(0.0);
 	// optimisation: the later stages only where the first's not enough
 	if(u_stage > 0u && max(light.r, max(light.g, light.b)) <= 1.0)
@@ -69,12 +72,18 @@ main(void)
 		open = aoSum > 0.0 ? open/aoSum : 1.0;
 	}
 	// both darken what's under them, the lights add to it
-	float a = 1.0 - (1.0 - (1.0 - lit)*u_sun.w)*(1.0 - (1.0 - open)*u_ao.x);
+	// under a cloud there's no sun for the casters to shadow
+	float shadow = (1.0 - lit)*u_sun.w*clouds;
+	float a = 1.0 - (1.0 - shadow)*(1.0 - (1.0 - clouds)*u_cloudCover.y)*(1.0 - (1.0 - open)*u_ao.x);
+	// only the sky lights the sun's shadows, they take its colour, less where it's hidden. the blend scales
+	// what's there by the alpha and the colour, the alpha's the least of it
+	vec3 keep = (1.0 - a)*mix(vec3(1.0), u_skyTint.rgb, shadow*open*u_skyTint.w);
+	float least = min(keep.r, min(keep.g, keep.b));
 	// the blend's colour is at most 1, what's there at most doubles. brighter lights over more stages, each
 	// scaling what the last left by up to 2, 8 times in all
 	vec3 l = min(light, 1.0);
 	if(u_stage > 0u){
-		vec3 scale = vec3(1.0 - a) + l;
+		vec3 scale = keep + l;
 		vec3 rest = light - l;
 		for(uint i = 1u; i <= u_stage; i++){
 			l = min(rest/max(scale, 1.0/255.0), 1.0);
@@ -88,5 +97,5 @@ main(void)
 	}
 	if(a < 1.0/255.0 && max(l.r, max(l.g, l.b)) < 1.0/255.0)
 		discard;
-	fragColor = vec4(l, 1.0 - a);
+	fragColor = vec4(min(l + keep - least, 1.0), least);
 }

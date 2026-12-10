@@ -238,7 +238,9 @@ struct RtShadowPush
 	uint32 numLights;
 	uint32 stage;	// the lights' blend's
 	float32 clouds[4];	// the cloud layer's drift, its bottom, its thickness
-	float32 cloudCover[4];	// its coverage, 0 without it
+	float32 cloudCover[4];	// its coverage, 0 without it, how dark its shadow
+	float32 sky[4];	// how dark where the sky's hidden, how far its rays look
+	float32 skyTint[4];	// the sky's colour at a brightness of 1, how much it tints the sun's shadows
 };
 
 // keep in sync with rttrace.frag
@@ -372,6 +374,8 @@ static uint32 headerSerial;
 static float32 sunDir[4];	// as rtSetSun gave it
 static float32 sunRange;
 static float32 aoParams[4];	// as rtSetAo gave them
+static float32 skyParams[4];	// as rtSetSky gave them
+static float32 skyTint[4] = { 1.0f, 1.0f, 1.0f, 0.0f };	// as rtSetSkyTint gave it
 static RtLight lights[RT_MAX_LIGHTS];	// as rtSetLights gave them
 static int32 numLights;
 
@@ -1690,6 +1694,27 @@ rtSetAo(float32 strength, float32 radius, float32 range)
 }
 
 void
+rtSetSky(float32 strength, float32 length)
+{
+	skyParams[0] = strength < 0.0f ? 0.0f : strength > 1.0f ? 1.0f : strength;
+	skyParams[1] = length;
+	skyParams[2] = skyParams[3] = 0.0f;
+}
+
+void
+rtSetSkyTint(const RGBAf *colour, float32 strength)
+{
+	// only its colour, the brightness stays. not past twice it, so one channel doesn't blow up
+	float32 lum = 0.2126f*colour->red + 0.7152f*colour->green + 0.0722f*colour->blue;
+	if(lum < 0.001f)
+		lum = 0.001f;
+	skyTint[0] = colour->red/lum < 2.0f ? colour->red/lum : 2.0f;
+	skyTint[1] = colour->green/lum < 2.0f ? colour->green/lum : 2.0f;
+	skyTint[2] = colour->blue/lum < 2.0f ? colour->blue/lum : 2.0f;
+	skyTint[3] = strength < 0.0f ? 0.0f : strength > 1.0f ? 1.0f : strength;
+}
+
+void
 rtSetLights(const RtLight *l, int32 num)
 {
 	numLights = num < 0 ? 0 : num > RT_MAX_LIGHTS ? RT_MAX_LIGHTS : num;
@@ -2414,6 +2439,8 @@ setShadowPush(RtShadowPush *push, Camera *cam)
 	push->camPos[3] = sunRange;
 	memcpy(push->sun, sunDir, sizeof(push->sun));
 	memcpy(push->ao, aoParams, sizeof(push->ao));
+	memcpy(push->sky, skyParams, sizeof(push->sky));
+	memcpy(push->skyTint, skyTint, sizeof(push->skyTint));
 	push->lights[0] = push->lights[1] = 0;
 	push->numLights = 0;
 	push->stage = 0;
@@ -2425,6 +2452,7 @@ setShadowPush(RtShadowPush *push, Camera *cam)
 		push->clouds[2] = cloudLayer.bottom;
 		push->clouds[3] = cloudLayer.thickness;
 		push->cloudCover[0] = cloudLayer.coverage;
+		push->cloudCover[1] = cloudLayer.shadow;
 	}
 	return 1;
 }
@@ -2614,7 +2642,7 @@ rtRenderShadows(void)
 	if(!vkGlobals.rayQuery || builtSerial != frameSerial)
 		return;
 	RtFrame *f = &rtFrames[vkGlobals.frame];
-	if(sunDir[3] <= 0.0f && aoParams[0] <= 0.0f && f->numLights == 0)
+	if(sunDir[3] <= 0.0f && aoParams[0] <= 0.0f && f->numLights == 0 && !(cloudLayerSet && cloudLayer.shadow > 0.0f))
 		return;
 	Camera *cam = (Camera*)engine->currentCamera;
 	RtShadowPush push;
