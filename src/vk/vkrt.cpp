@@ -48,6 +48,10 @@ namespace vk {
 #include "shaders/spv/clouds_frag.spv.inc"
 #include "shaders/spv/clouds_high_frag.spv.inc"
 #include "shaders/spv/cloudsblend_frag.spv.inc"
+#include "shaders/spv/rtaccum_frag.spv.inc"
+#include "shaders/spv/rtaccum_msaa_frag.spv.inc"
+#include "shaders/spv/rtscatter_frag.spv.inc"
+#include "shaders/spv/rtscatter_msaa_frag.spv.inc"
 
 enum {
 	TLAS_MIN_INSTANCES = 1024,
@@ -60,8 +64,8 @@ enum {
 	WIND_GROUP_SIZE = 64,	// local_size_x of rtwind.comp
 	// a wind atomic's blas outlives its last add by this many frames
 	WIND_KEEP_FRAMES = 300,
-	// shadow passes of a frame, one per camera
-	MAX_SHADOW_SETS = 8,
+	// sets of the shadow passes of a frame, a few per camera
+	MAX_SHADOW_SETS = 16,
 	// color formats, sample counts and kinds the blends have a pipeline for
 	MAX_SHADOW_PIPES = 12,
 	NUM_LIGHT_STAGES = 3,	// keep in sync with rtshadow.frag
@@ -78,7 +82,9 @@ enum {
 	SHADOW_BINDING_SAMPLER = 4,
 	SHADOW_BINDING_LIGHT = 5,
 	SHADOW_BINDING_NOISE = 6,
-	NUM_SHADOW_BINDINGS = 7,
+	SHADOW_BINDING_HIST_TRACE = 7,	// rtaccum.frag's last frame
+	SHADOW_BINDING_HIST_LIGHT = 8,
+	NUM_SHADOW_BINDINGS = 9,
 
 	// the clouds' noise, a tile of it on each side
 	CLOUD_NOISE_SIZE = 64
@@ -100,7 +106,8 @@ enum ShadowPipeKind
 {
 	PIPE_SHADOW,
 	PIPE_LIGHTS,	// with the ray traced lights' image
-	PIPE_CLOUDS
+	PIPE_CLOUDS,
+	PIPE_SCATTER	// the sun's light the air scatters, added
 };
 
 // how far it is lit, the distance and how unoccluded, per 2x2 pixels
@@ -241,6 +248,21 @@ struct RtShadowPush
 	float32 cloudCover[4];	// its coverage, 0 without it, how dark its shadow
 	float32 sky[4];	// how dark where the sky's hidden, how far its rays look
 	float32 skyTint[4];	// the sky's colour at a brightness of 1, how much it tints the sun's shadows
+	float32 frame[4];	// the frame's number, the sun's radius (its tangent), the lights', how far the air scatters
+	float32 scatter[4];	// the sun's colour the air scatters, how dense the air is
+};
+
+// rtaccum.frag's, the same as RtShadowPush up to rect. keep in sync with rtcommon.glsl
+struct RtAccumPush
+{
+	float32 invViewProj[16];
+	float32 camPos[4];
+	float32 sun[4];
+	float32 pixelToNdc[4];
+	int32 rect[4];
+	float32 reproject[16];	// relative to the camera's last position to its gl clip space then
+	float32 camDelta[4];	// the camera's position relative to its last one, 0 without a history
+	float32 accum[4];	// how much of this frame goes in: the sun's, the occlusion's and the clouds', the lights'
 };
 
 // keep in sync with rttrace.frag
@@ -319,6 +341,9 @@ static VkPipeline ssaoPipes[2];
 static VkShaderModule cloudFrags[2];	// low and high
 static VkShaderModule cloudBlendFrag;
 static VkPipeline cloudPipes[2];
+static VkShaderModule accumFrags[2];	// single sampled and multisampled depth
+static VkShaderModule scatterFrags[2];
+static VkPipeline accumPipes[2];
 // the passes over the camera's depth, the ray traced ones too with ray queries
 static bool32 passesOpen;
 static RtShadowPipe shadowPipes[MAX_SHADOW_PIPES];
@@ -337,6 +362,19 @@ static VkImageLayout traceLayout;
 // the ray traced pass's second target
 static RtImage lightImage;
 static VkImageLayout lightLayout;
+// rtaccum.frag's, the ray traced pass gathered over the frames: this frame's and the last's, they take turns
+static RtImage histTrace[2];
+static RtImage histLight[2];
+static VkImageLayout histTraceLayout[2];
+static VkImageLayout histLightLayout[2];
+static int32 histCur;	// the last frame's
+static uint32 histSerial;	// frameSerial of the last frame's
+static double histViewProj[16];	// the last frame's camera, without its position
+static float32 histCamPos[3];
+static int32 histRect[4];
+static bool32 histValid;
+// the camera's this frame, setShadowPush's
+static double shadowViewProj[16];
 // the clouds' noise, made on their first frame
 static RtImage noiseImage;
 // its shape on the cpu, to see how much of the sun gets through
@@ -376,6 +414,9 @@ static float32 sunRange;
 static float32 aoParams[4];	// as rtSetAo gave them
 static float32 skyParams[4];	// as rtSetSky gave them
 static float32 skyTint[4] = { 1.0f, 1.0f, 1.0f, 0.0f };	// as rtSetSkyTint gave it
+static float32 softness[2];	// as rtSetSoftness gave it
+static float32 scatterParams[4];	// as rtSetScatter gave them
+static float32 scatterLength;
 static RtLight lights[RT_MAX_LIGHTS];	// as rtSetLights gave them
 static int32 numLights;
 
@@ -1197,6 +1238,11 @@ closeRt(void)
 	}
 	destroyTraceImage(&traceImage);
 	destroyTraceImage(&lightImage);
+	for(int32 i = 0; i < 2; i++){
+		destroyTraceImage(&histTrace[i]);
+		destroyTraceImage(&histLight[i]);
+	}
+	histValid = 0;
 	destroyTraceImage(&noiseImage);
 	destroyTraceImage(&blankVolume);
 	rwFree(cloudShape);
@@ -1209,6 +1255,9 @@ closeRt(void)
 			vkDestroyPipeline(dev, ssaoPipes[i], nil);
 		if(cloudPipes[i])
 			vkDestroyPipeline(dev, cloudPipes[i], nil);
+		if(accumPipes[i])
+			vkDestroyPipeline(dev, accumPipes[i], nil);
+		accumPipes[i] = VK_NULL_HANDLE;
 		tracePipes[i] = VK_NULL_HANDLE;
 		ssaoPipes[i] = VK_NULL_HANDLE;
 		cloudPipes[i] = VK_NULL_HANDLE;
@@ -1241,10 +1290,10 @@ closeRt(void)
 	for(int32 i = 0; i < numShadowPipes; i++)
 		vkDestroyPipeline(dev, shadowPipes[i].pipeline, nil);
 	numShadowPipes = 0;
-	VkShaderModule *mods[12] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa,
+	VkShaderModule *mods[16] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa,
 		&shadowFragLights, &shadowFragLightsMsaa, &ssaoFrag, &ssaoFragMsaa, &cloudFrags[0], &cloudFrags[1],
-		&cloudBlendFrag };
-	for(int32 i = 0; i < 12; i++){
+		&cloudBlendFrag, &accumFrags[0], &accumFrags[1], &scatterFrags[0], &scatterFrags[1] };
+	for(int32 i = 0; i < 16; i++){
 		if(*mods[i])
 			vkDestroyShaderModule(dev, *mods[i], nil);
 		*mods[i] = VK_NULL_HANDLE;
@@ -1376,7 +1425,9 @@ createShadowLayout(void)
 		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_TRACE
 		VK_DESCRIPTOR_TYPE_SAMPLER,	// SHADOW_BINDING_SAMPLER
 		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_LIGHT
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER	// SHADOW_BINDING_NOISE
+		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_NOISE
+		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,	// SHADOW_BINDING_HIST_TRACE
+		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER	// SHADOW_BINDING_HIST_LIGHT
 	};
 	VkDescriptorSetLayoutBinding binds[NUM_SHADOW_BINDINGS] = {};
 	uint32 numBinds = 0;
@@ -1417,7 +1468,11 @@ createShadowLayout(void)
 	   (!createModule(rttrace_frag_spv, sizeof(rttrace_frag_spv), &traceFrag) ||
 	    !createModule(rttrace_msaa_frag_spv, sizeof(rttrace_msaa_frag_spv), &traceFragMsaa) ||
 	    !createModule(rtshadow_lights_frag_spv, sizeof(rtshadow_lights_frag_spv), &shadowFragLights) ||
-	    !createModule(rtshadow_lights_msaa_frag_spv, sizeof(rtshadow_lights_msaa_frag_spv), &shadowFragLightsMsaa)))
+	    !createModule(rtshadow_lights_msaa_frag_spv, sizeof(rtshadow_lights_msaa_frag_spv), &shadowFragLightsMsaa) ||
+	    !createModule(rtaccum_frag_spv, sizeof(rtaccum_frag_spv), &accumFrags[0]) ||
+	    !createModule(rtaccum_msaa_frag_spv, sizeof(rtaccum_msaa_frag_spv), &accumFrags[1]) ||
+	    !createModule(rtscatter_frag_spv, sizeof(rtscatter_frag_spv), &scatterFrags[0]) ||
+	    !createModule(rtscatter_msaa_frag_spv, sizeof(rtscatter_msaa_frag_spv), &scatterFrags[1])))
 		return 0;
 	return createModule(rtshadow_vert_spv, sizeof(rtshadow_vert_spv), &shadowVert) &&
 		createModule(ssao_frag_spv, sizeof(ssao_frag_spv), &ssaoFrag) &&
@@ -1523,6 +1578,16 @@ getTracePipeline(bool32 msaa)
 }
 
 static VkPipeline
+getAccumPipeline(bool32 msaa)
+{
+	if(accumPipes[msaa] == VK_NULL_HANDLE){
+		static const VkFormat formats[2] = { TRACE_FORMAT, LIGHT_FORMAT };
+		accumPipes[msaa] = createPassPipeline(accumFrags[msaa], formats, 2, VK_FORMAT_UNDEFINED, 1, BLEND_NONE);
+	}
+	return accumPipes[msaa];
+}
+
+static VkPipeline
 getSsaoPipeline(bool32 msaa)
 {
 	if(ssaoPipes[msaa] == VK_NULL_HANDLE)
@@ -1554,10 +1619,11 @@ getShadowPipeline(VkFormat format, VkFormat depthFormat, uint32 samples, int32 k
 	switch(kind){
 	case PIPE_LIGHTS: frag = samples > 1 ? shadowFragLightsMsaa : shadowFragLights; break;
 	case PIPE_CLOUDS: frag = cloudBlendFrag; break;
+	case PIPE_SCATTER: frag = scatterFrags[samples > 1]; break;
 	default: frag = samples > 1 ? shadowFragMsaa : shadowFrag; break;
 	}
 	VkPipeline pipeline = createPassPipeline(frag, &format, 1, depthFormat, samples,
-		kind == PIPE_CLOUDS ? BLEND_OVER : BLEND_SHADOW);
+		kind == PIPE_CLOUDS || kind == PIPE_SCATTER ? BLEND_OVER : BLEND_SHADOW);
 	if(pipeline == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 	RtShadowPipe *p = &shadowPipes[numShadowPipes++];
@@ -1582,7 +1648,7 @@ startPasses(void)
 	for(int32 i = 0; i < vkGlobals.numFrames; i++){
 		RtFrame *f = &rtFrames[i];
 		VkDescriptorPoolSize sizes[4] = {
-			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4*MAX_SHADOW_SETS },
+			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6*MAX_SHADOW_SETS },
 			{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, MAX_SHADOW_SETS },
 			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2*MAX_SHADOW_SETS },
 			{ VK_DESCRIPTOR_TYPE_SAMPLER, MAX_SHADOW_SETS }
@@ -1699,6 +1765,23 @@ rtSetSky(float32 strength, float32 length)
 	skyParams[0] = strength < 0.0f ? 0.0f : strength > 1.0f ? 1.0f : strength;
 	skyParams[1] = length;
 	skyParams[2] = skyParams[3] = 0.0f;
+}
+
+void
+rtSetSoftness(float32 sun, float32 lights)
+{
+	softness[0] = sun < 0.0f ? 0.0f : sun;
+	softness[1] = lights < 0.0f ? 0.0f : lights;
+}
+
+void
+rtSetScatter(const RGBAf *colour, float32 density, float32 length)
+{
+	scatterParams[0] = colour->red;
+	scatterParams[1] = colour->green;
+	scatterParams[2] = colour->blue;
+	scatterParams[3] = density < 0.0f ? 0.0f : density;
+	scatterLength = length;
 }
 
 void
@@ -2431,6 +2514,7 @@ setShadowPush(RtShadowPush *push, Camera *cam)
 		}
 	if(!invertMatrix4(vp, inv))
 		return 0;
+	memcpy(shadowViewProj, vp, sizeof(shadowViewProj));
 	for(int32 i = 0; i < 16; i++)
 		push->invViewProj[i] = (float32)inv[i];
 	V3d pos = cam->getFrame()->getLTM()->pos;
@@ -2442,6 +2526,11 @@ setShadowPush(RtShadowPush *push, Camera *cam)
 	memcpy(push->ao, aoParams, sizeof(push->ao));
 	memcpy(push->sky, skyParams, sizeof(push->sky));
 	memcpy(push->skyTint, skyTint, sizeof(push->skyTint));
+	push->frame[0] = (float32)(frameSerial & 1023);
+	push->frame[1] = softness[0];
+	push->frame[2] = softness[1];
+	push->frame[3] = scatterLength;
+	memcpy(push->scatter, scatterParams, sizeof(push->scatter));
 	push->lights[0] = push->lights[1] = 0;
 	push->numLights = 0;
 	push->stage = 0;
@@ -2479,9 +2568,10 @@ setPassPush(RtShadowPush *push, DepthReadPass *pass)
 	}
 }
 
-// rays: the ray traced passes' bindings too
+// rays: the ray traced passes' bindings too. what's read as the trace and the lights, and the history
 static VkDescriptorSet
-allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays)
+allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays, VkImageView traceView, VkImageView lightView,
+	VkImageView histTraceView, VkImageView histLightView)
 {
 	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	ainfo.descriptorPool = f->shadowPool;
@@ -2503,12 +2593,18 @@ allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays)
 	geometries.range = f->geometrySize;
 	VkDescriptorImageInfo trace;
 	trace.sampler = shadowSampler;
-	trace.imageView = traceImage.view;
+	trace.imageView = traceView;
 	trace.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	VkDescriptorImageInfo light;
 	light.sampler = shadowSampler;
-	light.imageView = lightImage.view;
+	light.imageView = lightView;
 	light.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	VkDescriptorImageInfo hist[2];
+	hist[0].sampler = shadowSampler;
+	hist[0].imageView = histTraceView;
+	hist[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	hist[1] = hist[0];
+	hist[1].imageView = histLightView;
 	// the clouds' shadows, a blank volume before they have their noise
 	if(rays && noiseImage.view == VK_NULL_HANDLE && blankVolume.view == VK_NULL_HANDLE){
 		static const uint8 blank[2] = { 0, 0 };
@@ -2520,12 +2616,12 @@ allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays)
 	noise.imageView = noiseImage.view ? noiseImage.view : blankVolume.view;
 	noise.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	// all but the sampler, the depth and the trace first
-	VkWriteDescriptorSet w[6] = {};
-	static const uint32 bindings[6] = {
+	VkWriteDescriptorSet w[8] = {};
+	static const uint32 bindings[8] = {
 		SHADOW_BINDING_DEPTH, SHADOW_BINDING_TRACE, SHADOW_BINDING_TLAS, SHADOW_BINDING_GEOMETRIES,
-		SHADOW_BINDING_LIGHT, SHADOW_BINDING_NOISE
+		SHADOW_BINDING_LIGHT, SHADOW_BINDING_NOISE, SHADOW_BINDING_HIST_TRACE, SHADOW_BINDING_HIST_LIGHT
 	};
-	for(int32 i = 0; i < 6; i++){
+	for(int32 i = 0; i < 8; i++){
 		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		w[i].dstSet = set;
 		w[i].dstBinding = bindings[i];
@@ -2543,16 +2639,126 @@ allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays)
 	w[4].pImageInfo = &light;
 	w[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	w[5].pImageInfo = &noise;
-	vkUpdateDescriptorSets(vkGlobals.device, rays ? 6 : 2, w, 0, nil);
+	w[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w[6].pImageInfo = &hist[0];
+	w[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w[7].pImageInfo = &hist[1];
+	vkUpdateDescriptorSets(vkGlobals.device, rays ? 8 : 2, w, 0, nil);
 	return set;
 }
 
-// the half resolution pass, traced with rays or not, then its blend onto the camera's pixels
+// how much of a frame goes into the history: the sun's shadow, the occlusion and the clouds', the lights' and the
+// scattered light's, they change faster
+static const float32 ACCUM_SHADOW = 0.15f;
+static const float32 ACCUM_LIGHTS = 0.3f;
+// a camera that jumped further has no history
+static const float32 ACCUM_MAX_MOVE = 20.0f;
+
+// both frames' history images, a new one has none
+static bool32
+reserveHistory(VkCommandBuffer cmd, uint32 width, uint32 height)
+{
+	for(int32 i = 0; i < 2; i++){
+		if(!reserveImage(&histTrace[i], &histTraceLayout[i], TRACE_FORMAT, width, height) ||
+		   !reserveImage(&histLight[i], &histLightLayout[i], LIGHT_FORMAT, width, height))
+			return 0;
+		// they're bound before they're written
+		if(histTraceLayout[i] == VK_IMAGE_LAYOUT_UNDEFINED || histLightLayout[i] == VK_IMAGE_LAYOUT_UNDEFINED){
+			histValid = 0;
+			transitionImage(cmd, histTrace[i].image, VK_IMAGE_ASPECT_COLOR_BIT, histTraceLayout[i],
+				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			transitionImage(cmd, histLight[i].image, VK_IMAGE_ASPECT_COLOR_BIT, histLightLayout[i],
+				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			histTraceLayout[i] = histLightLayout[i] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		}
+	}
+	return 1;
+}
+
+// the trace's targets, written in a half resolution pass
+static void
+beginHalfPass(VkCommandBuffer cmd, VkExtent2D half, RtImage **images, VkImageLayout **layouts, uint32 num)
+{
+	VkRenderingAttachmentInfo color[2];
+	for(uint32 i = 0; i < num; i++){
+		transitionImage(cmd, images[i]->image, VK_IMAGE_ASPECT_COLOR_BIT, *layouts[i],
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		color[i] = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+		color[i].imageView = images[i]->view;
+		color[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		color[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		color[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	}
+	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+	info.renderArea.extent = half;
+	info.layerCount = 1;
+	info.colorAttachmentCount = num;
+	info.pColorAttachments = color;
+	vkCmdBeginRendering(cmd, &info);
+	VkViewport vp = { 0.0f, 0.0f, (float)half.width, (float)half.height, 0.0f, 1.0f };
+	VkRect2D sc = { { 0, 0 }, half };
+	vkCmdSetViewport(cmd, 0, 1, &vp);
+	vkCmdSetScissor(cmd, 0, 1, &sc);
+}
+
+static void
+endHalfPass(VkCommandBuffer cmd, RtImage **images, VkImageLayout **layouts, uint32 num)
+{
+	vkCmdEndRendering(cmd);
+	for(uint32 i = 0; i < num; i++){
+		transitionImage(cmd, images[i]->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		*layouts[i] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}
+}
+
+// this frame's trace into the history, where the last frame's was: the blend reads it
+static void
+accumulate(VkCommandBuffer cmd, RtShadowPush *push, VkExtent2D half, VkPipeline pipeline)
+{
+	TracyVkZone(tracyCtx, cmd, "rt accumulate");
+	int32 cur = histCur ^ 1;
+	RtAccumPush ap;
+	memcpy(&ap, push, offsetof(RtAccumPush, reproject));
+	for(int32 i = 0; i < 16; i++)
+		ap.reproject[i] = (float32)histViewProj[i];
+	float32 move = 0.0f;
+	for(int32 i = 0; i < 3; i++){
+		ap.camDelta[i] = push->camPos[i] - histCamPos[i];
+		move += ap.camDelta[i]*ap.camDelta[i];
+	}
+	bool32 valid = histValid && histSerial + 1 == frameSerial && memcmp(histRect, push->rect, sizeof(histRect)) == 0 &&
+		move < ACCUM_MAX_MOVE*ACCUM_MAX_MOVE;
+	ap.camDelta[3] = valid ? 1.0f : 0.0f;
+	ap.accum[0] = ACCUM_SHADOW;
+	ap.accum[1] = ACCUM_LIGHTS;
+	ap.accum[2] = ap.accum[3] = 0.0f;
+
+	RtImage *images[2] = { &histTrace[cur], &histLight[cur] };
+	VkImageLayout *layouts[2] = { &histTraceLayout[cur], &histLightLayout[cur] };
+	beginHalfPass(cmd, half, images, layouts, 2);
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ap), &ap);
+	vkCmdDraw(cmd, 3, 1, 0, 0);
+	endHalfPass(cmd, images, layouts, 2);
+
+	histCur = cur;
+	histSerial = frameSerial;
+	memcpy(histViewProj, shadowViewProj, sizeof(histViewProj));
+	memcpy(histCamPos, push->camPos, sizeof(histCamPos));
+	memcpy(histRect, push->rect, sizeof(histRect));
+	histValid = 1;
+}
+
+// the half resolution pass, traced with rays or not, then its blend onto the camera's pixels. the traced one is
+// gathered over the frames first, the blend reads that, and the air's scattered light is added after
 static void
 renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 {
 	VkCommandBuffer cmd = vkGlobals.cmd;
 	VkPipeline shadow;
+	VkPipeline scatter = VK_NULL_HANDLE;
+	VkDescriptorSet blendSet;
 	{
 		// the camera's pass ends for its depth to be read, then the half resolution one
 		TracyVkZone(tracyCtx, cmd, "depth pass half res");
@@ -2565,60 +2771,55 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 		RtFrame *f = &rtFrames[vkGlobals.frame];
 		// a texel per 2x2 pixels
 		VkExtent2D half = { (uint32)(pass.rect.w+1)/2, (uint32)(pass.rect.h+1)/2 };
-		VkPipeline trace = rays ? getTracePipeline(pass.samples > 1) : getSsaoPipeline(pass.samples > 1);
+		bool32 msaa = pass.samples > 1;
+		VkPipeline trace = rays ? getTracePipeline(msaa) : getSsaoPipeline(msaa);
+		VkPipeline accum = rays ? getAccumPipeline(msaa) : VK_NULL_HANDLE;
 		shadow = getShadowPipeline(pass.colorFormat, pass.depthFormat, pass.samples,
 			push->numLights > 0 ? PIPE_LIGHTS : PIPE_SHADOW);
+		if(rays && push->scatter[3] > 0.0f && push->sun[3] > 0.0f)
+			scatter = getShadowPipeline(pass.colorFormat, pass.depthFormat, pass.samples, PIPE_SCATTER);
 		VkDescriptorSet set = VK_NULL_HANDLE;
-		if(trace && shadow && reserveImage(&traceImage, &traceLayout, TRACE_FORMAT, half.width, half.height) &&
-		   (!rays || reserveImage(&lightImage, &lightLayout, LIGHT_FORMAT, half.width, half.height)))
-			set = allocShadowSet(f, pass.depthView, rays);
-		if(set == VK_NULL_HANDLE){
+		blendSet = VK_NULL_HANDLE;
+		if(trace && shadow && (!rays || accum) &&
+		   reserveImage(&traceImage, &traceLayout, TRACE_FORMAT, half.width, half.height)){
+			if(!rays)
+				set = blendSet = allocShadowSet(f, pass.depthView, 0, traceImage.view, VK_NULL_HANDLE,
+					VK_NULL_HANDLE, VK_NULL_HANDLE);
+			else if(reserveImage(&lightImage, &lightLayout, LIGHT_FORMAT, half.width, half.height) &&
+			        reserveHistory(cmd, half.width, half.height)){
+				int32 cur = histCur ^ 1;
+				// the trace and the accumulation read this frame's trace and the last frame's history
+				set = allocShadowSet(f, pass.depthView, 1, traceImage.view, lightImage.view,
+					histTrace[histCur].view, histLight[histCur].view);
+				blendSet = allocShadowSet(f, pass.depthView, 1, histTrace[cur].view, histLight[cur].view,
+					histTrace[histCur].view, histLight[histCur].view);
+			}
+		}
+		if(set == VK_NULL_HANDLE || blendSet == VK_NULL_HANDLE){
 			endDepthReadPass(0);
 			return;
 		}
 
-		transitionImage(cmd, traceImage.image, VK_IMAGE_ASPECT_COLOR_BIT, traceLayout,
-			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-		if(rays)
-			transitionImage(cmd, lightImage.image, VK_IMAGE_ASPECT_COLOR_BIT, lightLayout,
-				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-		VkRenderingAttachmentInfo color[2];
-		for(int32 i = 0; i < 2; i++){
-			color[i] = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-			color[i].imageView = i ? lightImage.view : traceImage.view;
-			color[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-			color[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-			color[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-		}
-		VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
-		info.renderArea.extent = half;
-		info.layerCount = 1;
-		info.colorAttachmentCount = rays ? 2 : 1;
-		info.pColorAttachments = color;
-		vkCmdBeginRendering(cmd, &info);
-		VkViewport vp = { 0.0f, 0.0f, (float)half.width, (float)half.height, 0.0f, 1.0f };
-		VkRect2D sc = { { 0, 0 }, half };
-		vkCmdSetViewport(cmd, 0, 1, &vp);
-		vkCmdSetScissor(cmd, 0, 1, &sc);
+		RtImage *images[2] = { &traceImage, &lightImage };
+		VkImageLayout *layouts[2] = { &traceLayout, &lightLayout };
+		beginHalfPass(cmd, half, images, layouts, rays ? 2 : 1);
 		VkDescriptorSet sets[2] = { set, textureSet };
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, trace);
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowLayout, 0, rays ? 2 : 1, sets, 0, nil);
 		vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*push), push);
 		vkCmdDraw(cmd, 3, 1, 0, 0);
-		vkCmdEndRendering(cmd);
-		transitionImage(cmd, traceImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-		traceLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		endHalfPass(cmd, images, layouts, rays ? 2 : 1);
 		if(rays){
-			transitionImage(cmd, lightImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-			lightLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			accumulate(cmd, push, half, accum);
+			vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*push), push);
 		}
 	}
 
 	beginDepthReadColor(0);
 	{
 		TracyVkZone(tracyCtx, cmd, "depth pass blend");
+		VkDescriptorSet sets[2] = { blendSet, textureSet };
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowLayout, 0, rays ? 2 : 1, sets, 0, nil);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow);
 		vkCmdDraw(cmd, 3, 1, 0, 0);
 		// the blend at most doubles what's there, the lights brighten it further in more
@@ -2629,6 +2830,10 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 					offsetof(RtShadowPush, stage), sizeof(push->stage), &push->stage);
 				vkCmdDraw(cmd, 3, 1, 0, 0);
 			}
+		if(scatter){
+			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scatter);
+			vkCmdDraw(cmd, 3, 1, 0, 0);
+		}
 	}
 	// the render state's pipeline, sets and push constants are bound again
 	dirtyCmdState();

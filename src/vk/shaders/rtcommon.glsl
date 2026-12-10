@@ -7,7 +7,7 @@ layout(set = 0, binding = 1) uniform sampler2DMS u_depth;
 layout(set = 0, binding = 1) uniform sampler2D u_depth;
 #endif
 
-// keep in sync with RtShadowPush
+// keep in sync with RtShadowPush, and RtAccumPush for ACCUMULATE, rtaccum.frag's
 layout(push_constant) uniform Push
 {
 	mat4 u_invViewProj;	// gl's clip space to the world, relative to the camera
@@ -15,6 +15,11 @@ layout(push_constant) uniform Push
 	vec4 u_sun;	// towards the sun, w strength
 	vec4 u_pixelToNdc;	// a pixel's centre to gl's ndc: xy scale, zw offset
 	ivec4 u_rect;	// the camera's viewport in the image's rows
+#ifdef ACCUMULATE
+	mat4 u_reproject;	// relative to the camera's last position to its gl clip space then
+	vec4 u_camDelta;	// the camera's position relative to its last one, w 0 without a history
+	vec4 u_accum;	// how much of this frame goes in: x the sun's, the occlusion's and the clouds', y the lights'
+#else
 	vec4 u_ao;	// the occlusion's strength, its rays' length, the range it fades out to, pixels per unit at a distance of 1
 	uvec2 u_lights;	// the RtLights' address
 	uint u_numLights;
@@ -23,6 +28,9 @@ layout(push_constant) uniform Push
 	vec4 u_cloudCover;	// x its coverage, 0 without it, y how dark its shadow
 	vec4 u_sky;	// how dark where the sky's hidden, 0 for none, how far its rays look for what hides it
 	vec4 u_skyTint;	// the sky's colour at a brightness of 1, w how much it tints the sun's shadows
+	vec4 u_frame;	// x the frame's number, it turns the rays, y the sun's radius (its tangent), z the lights', w how far the air scatters the sun
+	vec4 u_scatter;	// the sun's colour the air scatters, w how dense the air is, 0 for none
+#endif
 };
 
 float

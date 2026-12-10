@@ -81,6 +81,12 @@ void rtSetAo(float32 strength, float32 radius, float32 range);
 void rtSetSky(float32 strength, float32 length);
 // the sky's colour the sun's shadows take, it lights them, by strength, 0 for none
 void rtSetSkyTint(const RGBAf *colour, float32 strength);
+// how big the sun and the lights are, their shadows soften away from what casts them: the sun's radius as
+// its tangent, the lights' in units
+void rtSetSoftness(float32 sun, float32 lights);
+// the sun's light the air scatters towards the camera, its shafts between what casts shadows: its colour, how
+// dense the air is (0 for none) and how far along the view it's looked for
+void rtSetScatter(const RGBAf *colour, float32 density, float32 length);
 // a light that rtRenderShadows adds where its ray reaches: a point light, or a spot light
 // when spotCos, the cosine of its cone's half angle, isn't 0. it fades out to range.
 // keep in sync with rttrace.frag

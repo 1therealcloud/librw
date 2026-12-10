@@ -7,7 +7,9 @@
 
 // the sun's shadow, the ambient occlusion and the lights at half resolution, for one pixel of each 2x2 block of the
 // camera's depth (BlockPixel). r is how lit it is by the sun, g the distance from the camera that rtshadow.frag
-// upsamples by, b how unoccluded it is. the second target is the colour of the lights that reach it
+// upsamples by, b how unoccluded it is, a how much sun gets through the clouds. the second target is the colour of
+// the lights that reach it, a how far along the view the air in the sun was. the rays turn every frame, rtaccum.frag
+// gathers the frames: the sun and the lights have a size, their shadows soften away from what casts them
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 #include "rtcommon.glsl"
@@ -47,6 +49,9 @@ const float SKY = 60000.0;
 // rtshadow.frag averages
 const int AO_RAYS = 2;
 const int AO_DIRECTIONS = 16*AO_RAYS;
+// the air the sun shines through: its samples along the view of a texel, a frame. optimisation: one, the frames
+// gather them
+const int SCATTER_STEPS = 1;
 // the cloud layer's shadow: its samples towards the sun, how dark it gets. lighter than the clouds look, the
 // light scatters on through them
 const int CLOUD_STEPS = 8;
@@ -111,28 +116,53 @@ Trace(vec3 origin, vec3 dir, float tmax, uint flags)
 	return TraceMask(origin, dir, tmax, flags, 0xFFu);
 }
 
-// cosine weighted round axis, the index's of count spread evenly over the hemisphere
-vec3
-HemisphereDirection(int i, int count, vec3 axis)
+// 0 to 1, a pattern that changes every frame, a different one for each k
+float
+Noise(ivec2 block, float k)
 {
-	float u = (float(i) + 0.5)/float(count);
-	float phi = 6.2831853*fract(float(i)*0.6180340);
-	float r = sqrt(u);
-	vec3 t = normalize(abs(axis.z) < 0.9 ? cross(axis, vec3(0.0, 0.0, 1.0)) : cross(axis, vec3(1.0, 0.0, 0.0)));
-	vec3 b = cross(axis, t);
-	return (t*cos(phi) + b*sin(phi))*r + axis*sqrt(1.0 - u);
+	vec2 p = vec2(block) + (u_frame.x + k*13.0)*5.588238;
+	return fract(52.9829189*fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-// cosine weighted around the normal, spread evenly over the hemisphere by the index
-vec3
-AoDirection(int i, vec3 n)
+// any two directions square to axis
+void
+Basis(vec3 axis, out vec3 t, out vec3 b)
 {
-	float u = (float(i) + 0.5)/float(AO_DIRECTIONS);
-	float phi = 6.2831853*fract(float(i)*0.6180340);
-	float r = sqrt(u);
-	vec3 t = normalize(abs(n.z) < 0.9 ? cross(n, vec3(0.0, 0.0, 1.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
-	vec3 b = cross(n, t);
-	return (t*cos(phi) + b*sin(phi))*r + n*sqrt(1.0 - u);
+	t = normalize(abs(axis.z) < 0.9 ? cross(axis, vec3(0.0, 0.0, 1.0)) : cross(axis, vec3(1.0, 0.0, 0.0)));
+	b = cross(axis, t);
+}
+
+// cosine weighted round axis, the index's of count spread evenly over the hemisphere, r turning them and moving
+// them in their band
+vec3
+HemisphereDirection(int i, int count, vec3 axis, vec2 r)
+{
+	float u = (float(i) + r.y)/float(count);
+	float phi = 6.2831853*fract(float(i)*0.6180340 + r.x);
+	vec3 t, b;
+	Basis(axis, t, b);
+	return (t*cos(phi) + b*sin(phi))*sqrt(u) + axis*sqrt(1.0 - u);
+}
+
+// a point of a disc of radius 1 square to axis
+vec3
+DiscPoint(vec3 axis, vec2 r)
+{
+	vec3 t, b;
+	Basis(axis, t, b);
+	float a = 6.2831853*r.y;
+	return (t*cos(a) + b*sin(a))*sqrt(r.x);
+}
+
+// cosine weighted around the normal, spread evenly over the hemisphere by the index, r as HemisphereDirection's
+vec3
+AoDirection(int i, vec3 n, vec2 r)
+{
+	float u = (float(i) + r.y)/float(AO_DIRECTIONS);
+	float phi = 6.2831853*fract(float(i)*0.6180340 + r.x);
+	vec3 t, b;
+	Basis(n, t, b);
+	return (t*cos(phi) + b*sin(phi))*sqrt(u) + n*sqrt(1.0 - u);
 }
 
 // how much of the sun gets through the cloud layer to p, relative to the camera
@@ -156,6 +186,26 @@ CloudLight(vec3 p)
 	return exp(-density*dt*CLOUD_SIGMA);
 }
 
+// how far along the view to pos the air's in the sun: samples at random along it, as far as the air's looked at
+float
+Scatter(ivec2 block, vec3 pos, float dist)
+{
+	if(u_scatter.w <= 0.0 || u_sun.w <= 0.0)
+		return 0.0;
+	float range = u_camPos.w > 0.0 ? u_camPos.w : 1000.0;
+	float len = min(dist, u_frame.w);
+	vec3 dir = pos/max(dist, 0.001);
+	float lit = 0.0;
+	for(int i = 0; i < SCATTER_STEPS; i++){
+		float t = len*(float(i) + Noise(block, 8.0 + float(i)))/float(SCATTER_STEPS);
+		vec2 r = vec2(Noise(block, 10.0 + float(i)), Noise(block, 12.0 + float(i)));
+		vec3 sun = normalize(u_sun.xyz + DiscPoint(u_sun.xyz, r)*u_frame.y);
+		if(Trace(u_camPos.xyz + dir*t, sun, range, gl_RayFlagsTerminateOnFirstHitEXT) >= range)
+			lit += 1.0;
+	}
+	return lit*len/float(SCATTER_STEPS);
+}
+
 void
 main(void)
 {
@@ -163,17 +213,20 @@ main(void)
 	ivec2 px;
 	float depth = BlockPixel(block, px);
 	if(depth >= 1.0){
+		// the air in front of the sky, as far as it's looked at
+		vec3 far = Position(px, 1.0);
 		fragData = vec4(1.0, SKY, 1.0, 0.0);
-		lightData = vec4(0.0);
+		lightData = vec4(0.0, 0.0, 0.0, Scatter(block, far, SKY));
 		return;
 	}
 
 	vec3 pos = Position(px, depth);
 	float dist = length(pos);
+	float scatter = Scatter(block, pos, dist);
 	vec3 n = Normal(px, pos, depth);
 	if(n == vec3(0.0)){
 		fragData = vec4(1.0, dist, 1.0, 0.0);
-		lightData = vec4(0.0);
+		lightData = vec4(0.0, 0.0, 0.0, scatter);
 		return;
 	}
 
@@ -186,22 +239,27 @@ main(void)
 	// the depth buffer is coarser further away, so is the offset
 	float bias = 0.02 + 0.002*dist;
 	vec3 origin = u_camPos.xyz + pos + n*bias;
+	// towards a point of the sun's disc
 	float lit = 1.0;
-	if(amount > 0.0 && Trace(origin, u_sun.xyz, range, gl_RayFlagsTerminateOnFirstHitEXT) < range)
+	vec3 sun = normalize(u_sun.xyz + DiscPoint(u_sun.xyz, vec2(Noise(block, 0.0), Noise(block, 1.0)))*u_frame.y);
+	if(amount > 0.0 && Trace(origin, sun, range, gl_RayFlagsTerminateOnFirstHitEXT) < range)
 		lit = 1.0 - amount;
 	// the clouds' shadow reaches past the casters' range, as strong as the layer says, not the casters'. on
 	// every face alike: the far terrain's normals from the depth are a face's, they'd shadow it triangle by triangle
 	float clouds = u_cloudCover.y > 0.0 ? CloudLight(pos) : 1.0;
 
 	// the occlusion of short rays, nearer hits occlude more. the texel's place in its 4x4 block picks its
-	// directions. optimisation: alpha tested casters, mostly see-through leaves and fences, don't occlude
+	// directions, turned each frame. optimisation: alpha tested casters, mostly see-through leaves and fences,
+	// don't occlude
 	float open = 1.0;
 	float aoAmount = u_ao.x > 0.0 ? 1.0 - smoothstep(0.75*u_ao.z, u_ao.z, dist) : 0.0;
 	if(aoAmount > 0.0){
 		int first = (block.x & 3) + (block.y & 3)*4;
+		// the same turn over the block, so its directions stay spread
+		vec2 turn = vec2(Noise(block >> 2, 2.0), Noise(block >> 2, 3.0));
 		float occlusion = 0.0;
 		for(int i = 0; i < AO_RAYS; i++){
-			vec3 dir = AoDirection(first + i*16, n);
+			vec3 dir = AoDirection(first + i*16, n, turn);
 			float t = TraceMask(origin, dir, u_ao.y,
 				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_RIGID)/u_ao.y;
 			float r = min(PED_AO_RADIUS, u_ao.y);
@@ -217,7 +275,7 @@ main(void)
 		if(u_sky.x > 0.0){
 			vec3 axis = n + vec3(0.0, 0.0, 1.0);
 			axis = dot(axis, axis) > 0.01 ? normalize(axis) : n;
-			float t = TraceMask(origin, HemisphereDirection(first, 16, axis), u_sky.y,
+			float t = TraceMask(origin, HemisphereDirection(first, 16, axis, turn), u_sky.y,
 				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_RIGID)/u_sky.y;
 			float hidden = (1.0 - t*t)*aoAmount;
 			float dark = 1.0 - (1.0 - (1.0 - open)*u_ao.x)*(1.0 - hidden*u_sky.x);
@@ -226,8 +284,9 @@ main(void)
 	}
 	fragData = vec4(lit, dist, open, clouds);
 
-	// each light's ray stops short of it, its lamp's own model is round it, further if it says (w). wrapped and a soft falloff with the
-	// angle: headlights graze the road, its camber turns it away from them. their rays start further off it
+	// each light's ray goes to a point of its disc, the light's size, and stops short of it, its lamp's own model is
+	// round it, further if it says (w). wrapped and a soft falloff with the angle: headlights graze the road, its
+	// camber turns it away from them. their rays start further off it
 	vec3 lightOrigin = origin + n*(0.1 + 0.004*dist);
 	vec3 light = vec3(0.0);
 	Lights ls = Lights(u_lights);
@@ -247,10 +306,13 @@ main(void)
 		}
 		if(amount*max(l.color.r, max(l.color.g, l.color.b)) < 1.0/255.0)
 			continue;
-		float tmax = d - max(0.5, l.color.w);
-		if(tmax > 0.0 && Trace(lightOrigin, to, tmax, gl_RayFlagsTerminateOnFirstHitEXT) < tmax)
+		vec3 at = l.posRange.xyz - u_camPos.xyz +
+			DiscPoint(to, vec2(Noise(block, 4.0 + float(i)), Noise(block, 6.0 + float(i))))*u_frame.z - pos;
+		float da = length(at);
+		float tmax = da - max(0.5, l.color.w);
+		if(tmax > 0.0 && Trace(lightOrigin, at/da, tmax, gl_RayFlagsTerminateOnFirstHitEXT) < tmax)
 			continue;
 		light += l.color.rgb*amount;
 	}
-	lightData = vec4(light, 0.0);
+	lightData = vec4(light, scatter);
 }
