@@ -48,6 +48,21 @@ struct ImRing
 static ImRing im2DVertexRing, im2DIndexRing;
 static ImRing im3DVertexRing, im3DIndexRing;
 
+// the layouts never change, hashed once instead of at every draw
+static VertexLayout im2dLayout, im3dLayout;
+
+static void
+imLayoutInit(VertexLayout *l, const VkVertexInputBindingDescription *binding,
+	const VkVertexInputAttributeDescription *attribs, int numAttribs)
+{
+	memset(l, 0, sizeof(*l));
+	l->bindings[0] = *binding;
+	l->numBindings = 1;
+	memcpy(l->attribs, attribs, numAttribs*sizeof(*attribs));
+	l->numAttribs = numAttribs;
+	hashVertexLayout(l);
+}
+
 static void
 imBufferCreate(ImBuffer *b, uint32 size, VkBufferUsageFlags usage)
 {
@@ -154,6 +169,7 @@ openIm2D(void)
 {
 	imRingOpen(&im2DIndexRing, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, IM_RING_INDEX_SIZE);
 	imRingOpen(&im2DVertexRing, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, IM_RING_VERTEX_SIZE);
+	imLayoutInit(&im2dLayout, &im2dBinding, im2dAttribs, 3);
 }
 
 void
@@ -201,7 +217,8 @@ im2DSetXform(void)
 static void
 im2DSetup(PrimitiveType primType)
 {
-	setVertexLayout(&im2dBinding, 1, im2dAttribs, 3);
+	// optimisation: only a new layout is set on the command buffer
+	setVertexLayoutCached(&im2dLayout);
 	setPrimitiveTopology(primTypeMap[primType]);
 	bindPipeline(im2dOverrideShader >= 0 ? im2dOverrideShader : SHADER_IM2D);
 	im2DSetXform();
@@ -265,6 +282,7 @@ openIm3D(void)
 {
 	imRingOpen(&im3DIndexRing, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, IM_RING_INDEX_SIZE);
 	imRingOpen(&im3DVertexRing, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, IM_RING_VERTEX_SIZE);
+	imLayoutInit(&im3dLayout, &im3dBinding, im3dAttribs, 4);
 }
 
 void
@@ -308,7 +326,8 @@ static void
 im3DSetup(PrimitiveType primType)
 {
 	SetRenderState(VERTEXALPHA, !(im3DFlags & im3d::ALLOPAQUE));
-	setVertexLayout(&im3dBinding, 1, im3dAttribs, 4);
+	// optimisation: only a new layout is set on the command buffer
+	setVertexLayoutCached(&im3dLayout);
 	setPrimitiveTopology(primTypeMap[primType]);
 	bindPipeline(im3DShader);
 	flushUniforms();

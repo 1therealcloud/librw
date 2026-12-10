@@ -2125,7 +2125,8 @@ flushUniforms(void)
 	}
 	if(userDirty){
 		p = allocUniform(sizeof(UniformUser), &dynOffsets[BINDING_USER]);
-		memcpy(p, &uniformUser, sizeof(UniformUser));
+		// optimisation: only what's registered
+		memcpy(p, &uniformUser, userUniformSize);
 		userDirty = 0;
 		uniformSetDirty = 1;
 	}
