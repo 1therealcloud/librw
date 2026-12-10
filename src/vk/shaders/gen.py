@@ -35,6 +35,8 @@ variants = [
 	("rttrace_msaa_frag", "rttrace.frag", ["-DMSAA"]),
 	("rtshadow_frag", "rtshadow.frag", []),
 	("rtshadow_msaa_frag", "rtshadow.frag", ["-DMSAA"]),
+	("rtshadow_lights_frag", "rtshadow.frag", ["-DLIGHTS"]),
+	("rtshadow_lights_msaa_frag", "rtshadow.frag", ["-DLIGHTS", "-DMSAA"]),
 	("rtskin_comp", "rtskin.comp", []),
 	("rtwind_comp", "rtwind.comp", []),
 	("ssao_frag", "ssao.frag", []),

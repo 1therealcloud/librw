@@ -76,9 +76,24 @@ void rtSetSun(const V3d *dir, float32 strength, float32 range);
 // how dark the fully occluded is, 0 for none. radius is how far its rays go, it fades out
 // up to range from the camera
 void rtSetAo(float32 strength, float32 radius, float32 range);
+// a light that rtRenderShadows adds where its ray reaches: a point light, or a spot light
+// when spotCos, the cosine of its cone's half angle, isn't 0. it fades out to range.
+// keep in sync with rttrace.frag
+struct RtLight
+{
+	V3d pos;
+	float32 range;
+	V3d dir;	// spot lights
+	float32 spotCos;
+	float32 color[3];	// what's lit is scaled by 1 plus this
+	float32 pad;
+};
+enum { RT_MAX_LIGHTS = 32 };
+// the frame's lights, at most RT_MAX_LIGHTS, before rtBuild
+void rtSetLights(const RtLight *lights, int32 num);
 void rtBuild(void);
 // darkens what the current camera drew where the sun doesn't reach, by the strength, and
-// where it's occluded.
+// where it's occluded, and lights it where the lights reach.
 // after the opaque scene, it traces from the depth buffer. needs this frame's rtBuild
 void rtRenderShadows(void);
 

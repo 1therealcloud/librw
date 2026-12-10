@@ -16,6 +16,9 @@ layout(push_constant) uniform Push
 	vec4 u_pixelToNdc;	// a pixel's centre to gl's ndc: xy scale, zw offset
 	ivec4 u_rect;	// the camera's viewport in the image's rows
 	vec4 u_ao;	// the occlusion's strength, its rays' length, the range it fades out to, pixels per unit at a distance of 1
+	uvec2 u_lights;	// the RtLights' address
+	uint u_numLights;
+	uint u_stage;	// the lights' blend's, rtshadow.frag
 };
 
 float

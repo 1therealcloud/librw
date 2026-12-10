@@ -1,12 +1,13 @@
 #version 460
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 
-// the sun's shadow and the ambient occlusion at half resolution, for one pixel of each 2x2 block of the camera's
-// depth (BlockPixel). r is how lit it is, g the distance from the camera that rtshadow.frag upsamples by, b how
-// unoccluded it is
+// the sun's shadow, the ambient occlusion and the lights at half resolution, for one pixel of each 2x2 block of the
+// camera's depth (BlockPixel). r is how lit it is by the sun, g the distance from the camera that rtshadow.frag
+// upsamples by, b how unoccluded it is. the second target is the colour of the lights that reach it
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 #include "rtcommon.glsl"
@@ -28,7 +29,17 @@ layout(set = 0, binding = 2, std430) readonly buffer Geometries { AlphaGeometry 
 layout(set = 0, binding = 4) uniform sampler u_alphaSampler;
 layout(set = 1, binding = 0) uniform texture2D u_textures[];
 
+// keep in sync with RtLight
+struct Light
+{
+	vec4 posRange;
+	vec4 dirSpotCos;
+	vec4 color;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Lights { Light l[]; };
+
 layout(location = 0) out vec4 fragData;
+layout(location = 1) out vec4 lightData;
 
 const float SKY = 60000.0;
 // the occlusion's rays of a texel. a 4x4 block of texels takes 16 times as many directions, which
@@ -102,6 +113,7 @@ main(void)
 	float depth = BlockPixel(block, px);
 	if(depth >= 1.0){
 		fragData = vec4(1.0, SKY, 1.0, 0.0);
+		lightData = vec4(0.0);
 		return;
 	}
 
@@ -110,6 +122,7 @@ main(void)
 	vec3 n = Normal(px, pos, depth);
 	if(n == vec3(0.0)){
 		fragData = vec4(1.0, dist, 1.0, 0.0);
+		lightData = vec4(0.0);
 		return;
 	}
 
@@ -141,4 +154,32 @@ main(void)
 		open = 1.0 - occlusion/float(AO_RAYS)*aoAmount;
 	}
 	fragData = vec4(lit, dist, open, 0.0);
+
+	// each light's ray stops short of it, its lamp's own model is round it. wrapped and a soft falloff with the
+	// angle: headlights graze the road, its camber turns it away from them. their rays start further off it
+	vec3 lightOrigin = origin + n*(0.1 + 0.004*dist);
+	vec3 light = vec3(0.0);
+	Lights ls = Lights(u_lights);
+	for(uint i = 0; i < u_numLights; i++){
+		Light l = ls.l[i];
+		vec3 to = l.posRange.xyz - u_camPos.xyz - pos;
+		float d = length(to);
+		if(d >= l.posRange.w || d < 0.001)
+			continue;
+		to /= d;
+		float f = 1.0 - d/l.posRange.w;
+		float amount = sqrt(clamp((dot(n, to) + 0.2)/1.2, 0.0, 1.0))*f*f;
+		// a spot's brightest along its axis, none past its cone
+		if(l.dirSpotCos.w != 0.0){
+			float s = clamp((dot(-to, l.dirSpotCos.xyz) - l.dirSpotCos.w)/(1.0 - l.dirSpotCos.w), 0.0, 1.0);
+			amount *= s*s;
+		}
+		if(amount*max(l.color.r, max(l.color.g, l.color.b)) < 1.0/255.0)
+			continue;
+		float tmax = d - 0.5;
+		if(tmax > 0.0 && Trace(lightOrigin, to, tmax, gl_RayFlagsTerminateOnFirstHitEXT) < tmax)
+			continue;
+		light += l.color.rgb*amount;
+	}
+	lightData = vec4(light, 0.0);
 }
