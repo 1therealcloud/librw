@@ -64,6 +64,8 @@ namespace vk {
 #include "shaders/spv/rtwet_msaa_frag.spv.inc"
 #include "shaders/spv/rtwetblend_frag.spv.inc"
 #include "shaders/spv/rtwetblend_msaa_frag.spv.inc"
+#include "shaders/spv/eyemeter_comp.spv.inc"
+#include "shaders/spv/eyeadapt_frag.spv.inc"
 
 enum {
 	TLAS_MIN_INSTANCES = 1024,
@@ -75,6 +77,7 @@ enum {
 	SKIN_GROUP_SIZE = 64,	// local_size_x of rtskin.comp
 	WIND_GROUP_SIZE = 64,	// local_size_x of rtwind.comp
 	ACCUM_GROUP_SIZE = 8,	// local_size_x and y of rtaccum.comp
+	EYE_GROUP_SIZE = 16,	// local_size_x and y of eyemeter.comp, it's one group
 	// a wind atomic's blas outlives its last add by this many frames
 	WIND_KEEP_FRAMES = 300,
 	// sets of the shadow passes of a frame, a few per camera
@@ -131,7 +134,12 @@ enum {
 	// keep in sync with rttrace.frag
 	MAX_SKIN_BOUNDS = 32,
 	// the cameras of a frame that get the bounds near them, the others get all of them
-	MAX_VIEW_BOUNDS = 4
+	MAX_VIEW_BOUNDS = 4,
+
+	// the eye adaptation's set, keep in sync with eye.glsl
+	EYE_BINDING_FRAME = 0,
+	EYE_BINDING_EXPOSURE = 1,
+	NUM_EYE_BINDINGS = 2
 };
 
 // a skinned instance's bounds that every ray reaches
@@ -158,7 +166,8 @@ enum ShadowPipeKind
 	PIPE_LIGHTS,	// with the ray traced lights' image
 	PIPE_CLOUDS,
 	PIPE_SCATTER,	// the light the air scatters, the sun's and the lights', added
-	PIPE_WET	// the wet ground's reflection, over what's there
+	PIPE_WET,	// the wet ground's reflection, over what's there
+	PIPE_EYE	// the eye adaptation, not blended
 };
 
 // how far it is lit, the distance and how unoccluded, per 2x2 pixels
@@ -170,6 +179,11 @@ static const VkFormat HAZE_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 // the scene copy's, its colour and its distance, and the distance alone's. createFloatCameraTexture's
 static const VkFormat SCENE_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 static const VkFormat DIST_FORMAT = VK_FORMAT_R16_SFLOAT;
+// the eye adaptation's copy of the frame, 8-bit as it is
+static const VkFormat EYE_COPY_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
+// lower bounds, the log and the division need more than 0
+static const float32 EYE_MIN_LUMINANCE = 1.0e-6f;
+static const float32 EYE_MIN_TIME = 0.001f;
 
 static const uint32 ID_RTSKIN = MAKEPLUGINID(VEND_DRIVER, PLATFORM_VULKAN);
 
@@ -452,6 +466,20 @@ static Raster *sceneRaster;
 static Raster *distRaster;
 static uint32 distSerial;
 static Camera *distCam;
+// the eye adaptation, made on its first frame. the exposure stays on the gpu
+static VkDescriptorSetLayout eyeSetLayout;
+static VkPipelineLayout eyeMeterLayout;
+static VkPipeline eyeMeterPipeline;
+static VkPipelineLayout eyeLayout;	// eyeadapt.frag's
+static VkShaderModule eyeFrag;
+static VkDescriptorPool eyePool;
+static VkDescriptorSet eyeSets[VK_MAX_FRAMES];
+static VkBuffer eyeBuf;
+static VmaAllocation eyeAlloc;
+static bool32 eyeValid;	// eyeBuf holds an exposure
+static bool32 eyeFailed;	// not tried again until the passes open again
+static uint32 eyeSerial;	// frameSerial of its last frame
+static void closeEye(void);
 // the passes over the camera's depth, the ray traced ones too with ray queries
 static bool32 passesOpen;
 static RtShadowPipe shadowPipes[MAX_SHADOW_PIPES];
@@ -502,6 +530,9 @@ static double shadowViewProj[16];
 static RtImage noiseImage;
 // the clouds' shadow below them, cloudshadow.frag's, and what it was marched for
 static RtImage cloudShadowImage;
+// the eye's adaptation's copy of the frame
+static RtImage eyeCopy;
+static VkImageLayout eyeCopyLayout;
 static VkImageLayout cloudShadowLayout;
 static float32 cloudShadowKey[6];
 static VkImageView cloudShadowNoise;
@@ -702,6 +733,30 @@ memoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 srcStage, VkAccessFlags
 	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
 	dep.memoryBarrierCount = 1;
 	dep.pMemoryBarriers = &mem;
+	vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+// a colour image's transition with explicit masks, for what transitionImage's miss
+static void
+imageBarrier(VkCommandBuffer cmd, VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout,
+	VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
+{
+	VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+	b.srcStageMask = srcStage;
+	b.srcAccessMask = srcAccess;
+	b.dstStageMask = dstStage;
+	b.dstAccessMask = dstAccess;
+	b.oldLayout = oldLayout;
+	b.newLayout = newLayout;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = image;
+	b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.layerCount = 1;
+	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+	dep.imageMemoryBarrierCount = 1;
+	dep.pImageMemoryBarriers = &b;
 	vkCmdPipelineBarrier2(cmd, &dep);
 }
 
@@ -1479,6 +1534,7 @@ closeRt(void)
 		distRaster->destroy();
 	distRaster = nil;
 	distCam = nil;
+	closeEye();
 	for(int32 i = 0; i < VK_MAX_FRAMES; i++){
 		RtFrame *f = &rtFrames[i];
 		destroyAs(&f->tlas.as);
@@ -2012,11 +2068,13 @@ getShadowPipeline(VkFormat format, VkFormat depthFormat, uint32 samples, int32 k
 	case PIPE_CLOUDS: frag = cloudBlendFrag; break;
 	case PIPE_SCATTER: frag = scatterFrags[samples > 1]; break;
 	case PIPE_WET: frag = wetBlendFrags[samples > 1]; break;
+	case PIPE_EYE: frag = eyeFrag; break;
 	default: frag = samples > 1 ? shadowFragMsaa : shadowFrag; break;
 	}
 	VkPipeline pipeline = createPassPipeline(frag, &format, 1, depthFormat, samples,
+		kind == PIPE_EYE ? BLEND_NONE :
 		kind == PIPE_CLOUDS || kind == PIPE_SCATTER || kind == PIPE_WET ? BLEND_OVER : BLEND_SHADOW,
-		kind == PIPE_WET ? wetLayout : shadowLayout);
+		kind == PIPE_WET ? wetLayout : kind == PIPE_EYE ? eyeLayout : shadowLayout);
 	if(pipeline == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 	RtShadowPipe *p = &shadowPipes[numShadowPipes++];
@@ -4024,6 +4082,262 @@ sceneDistance(void)
 	distSerial = frameSerial;
 	distCam = cam;
 	return distRaster;
+}
+
+/*
+ * the eye's adaptation
+ */
+
+// keep in sync with eyemeter.comp
+struct EyeMeterPush
+{
+	int32 size[2];	// the viewport's
+	float32 dt;
+	int32 reset;
+	float32 range[4];	// log2 of the dark and the bright luminance, the strength
+	float32 limits[4];	// the most it brightens and darkens, the dark's and the bright's time constants
+};
+
+// keep in sync with eyeadapt.frag
+struct EyeAdaptPush
+{
+	int32 rect[4];
+	int32 bottomUp;
+};
+
+static void
+closeEye(void)
+{
+	VkDevice dev = vkGlobals.device;
+	destroyTraceImage(&eyeCopy);
+	if(eyeBuf)
+		vmaDestroyBuffer(vkGlobals.allocator, eyeBuf, eyeAlloc);
+	if(eyePool)
+		vkDestroyDescriptorPool(dev, eyePool, nil);
+	if(eyeMeterPipeline)
+		vkDestroyPipeline(dev, eyeMeterPipeline, nil);
+	if(eyeMeterLayout)
+		vkDestroyPipelineLayout(dev, eyeMeterLayout, nil);
+	if(eyeLayout)
+		vkDestroyPipelineLayout(dev, eyeLayout, nil);
+	if(eyeFrag)
+		vkDestroyShaderModule(dev, eyeFrag, nil);
+	if(eyeSetLayout)
+		vkDestroyDescriptorSetLayout(dev, eyeSetLayout, nil);
+	eyeBuf = VK_NULL_HANDLE;
+	eyeAlloc = nil;
+	eyePool = VK_NULL_HANDLE;
+	memset(eyeSets, 0, sizeof(eyeSets));
+	eyeMeterPipeline = VK_NULL_HANDLE;
+	eyeMeterLayout = VK_NULL_HANDLE;
+	eyeLayout = VK_NULL_HANDLE;
+	eyeFrag = VK_NULL_HANDLE;
+	eyeSetLayout = VK_NULL_HANDLE;
+	eyeCopyLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	eyeValid = 0;
+	eyeFailed = 0;
+}
+
+static bool32
+startEye(void)
+{
+	VkDevice dev = vkGlobals.device;
+	// shared by the metering and the pass: the copy and the exposure
+	VkDescriptorSetLayoutBinding binds[NUM_EYE_BINDINGS] = {};
+	binds[0].binding = EYE_BINDING_FRAME;
+	binds[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	binds[0].descriptorCount = 1;
+	binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	binds[0].pImmutableSamplers = &shadowSampler;
+	binds[1].binding = EYE_BINDING_EXPOSURE;
+	binds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	binds[1].descriptorCount = 1;
+	binds[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	VkDescriptorSetLayoutCreateInfo sinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	sinfo.bindingCount = NUM_EYE_BINDINGS;
+	sinfo.pBindings = binds;
+	if(vkCreateDescriptorSetLayout(dev, &sinfo, nil, &eyeSetLayout) != VK_SUCCESS){
+		eyeSetLayout = VK_NULL_HANDLE;
+		return 0;
+	}
+	if(!createComputePipeline(eyemeter_comp_spv, sizeof(eyemeter_comp_spv), sizeof(EyeMeterPush), eyeSetLayout,
+	                          &eyeMeterLayout, &eyeMeterPipeline) ||
+	   !createModule(eyeadapt_frag_spv, sizeof(eyeadapt_frag_spv), &eyeFrag))
+		return 0;
+	VkPushConstantRange push = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(EyeAdaptPush) };
+	VkPipelineLayoutCreateInfo linfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	linfo.setLayoutCount = 1;
+	linfo.pSetLayouts = &eyeSetLayout;
+	linfo.pushConstantRangeCount = 1;
+	linfo.pPushConstantRanges = &push;
+	if(vkCreatePipelineLayout(dev, &linfo, nil, &eyeLayout) != VK_SUCCESS){
+		eyeLayout = VK_NULL_HANDLE;
+		return 0;
+	}
+
+	// a set per frame, rewritten each frame since the copy can be recreated bigger
+	uint32 numFrames = vkGlobals.numFrames;
+	VkDescriptorPoolSize sizes[2] = {
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numFrames },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, numFrames }
+	};
+	VkDescriptorPoolCreateInfo pinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+	pinfo.maxSets = numFrames;
+	pinfo.poolSizeCount = 2;
+	pinfo.pPoolSizes = sizes;
+	if(vkCreateDescriptorPool(dev, &pinfo, nil, &eyePool) != VK_SUCCESS){
+		eyePool = VK_NULL_HANDLE;
+		return 0;
+	}
+	VkDescriptorSetLayout layouts[VK_MAX_FRAMES];
+	for(uint32 i = 0; i < numFrames; i++)
+		layouts[i] = eyeSetLayout;
+	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	ainfo.descriptorPool = eyePool;
+	ainfo.descriptorSetCount = numFrames;
+	ainfo.pSetLayouts = layouts;
+	if(vkAllocateDescriptorSets(dev, &ainfo, eyeSets) != VK_SUCCESS)
+		return 0;
+
+	VkBufferCreateInfo binfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	binfo.size = sizeof(float32);
+	binfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	binfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VmaAllocationCreateInfo aci = {};
+	aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	if(vmaCreateBuffer(vkGlobals.allocator, &binfo, &aci, &eyeBuf, &eyeAlloc, nil) != VK_SUCCESS){
+		eyeBuf = VK_NULL_HANDLE;
+		eyeAlloc = nil;
+		return 0;
+	}
+	eyeValid = 0;
+	return 1;
+}
+
+bool32
+eyeAdaptSupported(void)
+{
+	return passesOpen;
+}
+
+void
+eyeAdapt(const EyeAdaptParams *params)
+{
+	ZoneScopedN("eyeAdapt");
+	// once a frame, its set can't be rewritten after it's bound
+	if(!passesOpen || eyeFailed || eyeSerial == frameSerial)
+		return;
+	if(eyeSetLayout == VK_NULL_HANDLE && !startEye()){
+		RWERROR((ERR_GENERAL, "eye adaptation setup failed"));
+		closeEye();
+		eyeFailed = 1;
+		return;
+	}
+	// ends the camera's pass, which resolves the msaa colour
+	DepthReadPass pass;
+	if(!beginDepthReadPass(&pass))
+		return;
+	VkCommandBuffer cmd = vkGlobals.cmd;
+	int32 w = pass.rect.w;
+	int32 h = pass.rect.h;
+	VkPipeline pipeline = getShadowPipeline(pass.colorFormat, VK_FORMAT_UNDEFINED, pass.samples, PIPE_EYE);
+	if(pipeline == VK_NULL_HANDLE ||
+	   !reserveImageUsage(&eyeCopy, &eyeCopyLayout, EYE_COPY_FORMAT, w, h, VK_IMAGE_USAGE_TRANSFER_DST_BIT)){
+		endDepthReadPass(0);
+		return;
+	}
+	eyeSerial = frameSerial;
+	VkDescriptorSet set = eyeSets[vkGlobals.frame];
+
+	{
+		TracyVkZone(tracyCtx, cmd, "eye metering");
+		// after the last frame's reads of the copy, its contents dropped
+		imageBarrier(cmd, eyeCopy.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+			VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+		eyeCopyLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		if(!blitTargetColorImage(eyeCopy.image, eyeCopy.extent.width, eyeCopy.extent.height)){
+			endDepthReadPass(0);
+			return;
+		}
+		imageBarrier(cmd, eyeCopy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+			VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		eyeCopyLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+		VkDescriptorImageInfo img;
+		img.sampler = VK_NULL_HANDLE;
+		img.imageView = eyeCopy.view;
+		img.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		VkDescriptorBufferInfo buf;
+		buf.buffer = eyeBuf;
+		buf.offset = 0;
+		buf.range = VK_WHOLE_SIZE;
+		VkWriteDescriptorSet writes[2] = {};
+		writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[0].dstSet = set;
+		writes[0].dstBinding = EYE_BINDING_FRAME;
+		writes[0].descriptorCount = 1;
+		writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writes[0].pImageInfo = &img;
+		writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[1].dstSet = set;
+		writes[1].dstBinding = EYE_BINDING_EXPOSURE;
+		writes[1].descriptorCount = 1;
+		writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[1].pBufferInfo = &buf;
+		vkUpdateDescriptorSets(vkGlobals.device, 2, writes, 0, nil);
+
+		EyeMeterPush mp;
+		mp.size[0] = w;
+		mp.size[1] = h;
+		mp.dt = params->dt > 0.0f ? params->dt : 0.0f;
+		mp.reset = params->reset || !eyeValid;
+		mp.range[0] = log2f(params->darkLuminance > EYE_MIN_LUMINANCE ? params->darkLuminance : EYE_MIN_LUMINANCE);
+		mp.range[1] = log2f(params->brightLuminance > EYE_MIN_LUMINANCE ? params->brightLuminance : EYE_MIN_LUMINANCE);
+		mp.range[2] = params->strength;
+		mp.range[3] = 0.0f;
+		mp.limits[0] = params->maxBrighten;
+		mp.limits[1] = params->maxDarken;
+		mp.limits[2] = params->darkTime > EYE_MIN_TIME ? params->darkTime : EYE_MIN_TIME;
+		mp.limits[3] = params->brightTime > EYE_MIN_TIME ? params->brightTime : EYE_MIN_TIME;
+		// the last frame's exposure writes and reads before it's written again
+		memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+			VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+			VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, eyeMeterPipeline);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, eyeMeterLayout, 0, 1, &set, 0, nil);
+		vkCmdPushConstants(cmd, eyeMeterLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mp), &mp);
+		vkCmdDispatch(cmd, 1, 1, 1);
+		// the exposure for the pass, and the scene it draws over: with msaa that's not the copy's image, unordered so far
+		memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+			VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+			VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+			VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		eyeValid = 1;
+	}
+
+	{
+		TracyVkZone(tracyCtx, cmd, "eye adaptation");
+		// every sample of the camera's colour, the resolve after the pass makes it the frame
+		beginDepthReadColor(0);
+		EyeAdaptPush ap;
+		ap.rect[0] = pass.rect.x;
+		ap.rect[1] = pass.rect.y;
+		ap.rect[2] = w;
+		ap.rect[3] = h;
+		ap.bottomUp = pass.bottomUp;
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eyeLayout, 0, 1, &set, 0, nil);
+		vkCmdPushConstants(cmd, eyeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ap), &ap);
+		vkCmdDraw(cmd, 3, 1, 0, 0);
+	}
+
+	// the render state's pipeline, sets and push constants are bound again
+	dirtyCmdState();
+	endDepthReadPass(1);
 }
 
 /*

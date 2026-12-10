@@ -357,19 +357,15 @@ endDepthReadPass(bool32 colorBegun)
 	beginRendering();
 }
 
-bool32
-blitTargetColor(Raster *dst)
+// the camera's viewport into the top left of dst, a transfer destination
+static void
+blitColor(VkImage dst)
 {
-	VkRaster *natdst = GETVKRASTEREXT(dst);
 	Rect r = target.rect;
-	if(target.fb == nil || rendering || natdst->image == VK_NULL_HANDLE ||
-	   dst->width != r.w || dst->height != r.h)
-		return 0;
 	VkCommandBuffer cmd = vkGlobals.cmd;
 	Raster *fb = target.fb->parent;
 	// what's resolved, the swapchain when multisampled
 	transitionColor(cmd, fb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-	transitionRaster(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	VkImageBlit blit = {};
 	blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	blit.srcSubresource.layerCount = 1;
@@ -389,8 +385,30 @@ blitTargetColor(Raster *dst)
 	blit.dstOffsets[1].y = r.h;
 	blit.dstOffsets[1].z = 1;
 	vkCmdBlitImage(cmd, target.colorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		natdst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+		dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
 	transitionColor(cmd, fb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+}
+
+bool32
+blitTargetColor(Raster *dst)
+{
+	VkRaster *natdst = GETVKRASTEREXT(dst);
+	Rect r = target.rect;
+	if(target.fb == nil || rendering || natdst->image == VK_NULL_HANDLE ||
+	   dst->width != r.w || dst->height != r.h)
+		return 0;
+	transitionRaster(vkGlobals.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	blitColor(natdst->image);
+	return 1;
+}
+
+bool32
+blitTargetColorImage(VkImage dst, uint32 width, uint32 height)
+{
+	Rect r = target.rect;
+	if(target.fb == nil || rendering || dst == VK_NULL_HANDLE || width < (uint32)r.w || height < (uint32)r.h)
+		return 0;
+	blitColor(dst);
 	return 1;
 }
 

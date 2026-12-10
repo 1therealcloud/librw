@@ -1,0 +1,81 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// meters the frame and moves the exposure (in EV) towards what it wants by dt. one group: the centre weighted log
+// average of the linear luminance over a grid of pixels
+
+#include "eye.glsl"
+
+// keep in sync with EYE_GROUP_SIZE in vkrt.cpp
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 1) buffer Exposure { float u_ev; };
+
+// keep in sync with EyeMeterPush in vkrt.cpp
+layout(push_constant) uniform Push {
+	ivec2 u_size;	// the viewport's
+	float u_dt;	// seconds since the last frame
+	int u_reset;	// starts from 0, no change
+	vec4 u_range;	// log2 of the dark and the bright luminance, the strength
+	vec4 u_limits;	// the most it brightens and darkens, the dark's and the bright's time constants
+};
+
+const int GROUP = 16;
+// cells a side, 4x4 per invocation. optimisation: 4096 pixels are plenty for a slowly followed average
+const int GRID = 64;
+const int PER = GRID/GROUP;
+// so a black pixel doesn't pull the log average down without end
+const float MIN_LUMINANCE = 1.0/1024.0;
+// how much less the corners and the edges count than the middle
+const float EDGE_FALLOFF = 0.75;
+// within this many EV it snaps to the target, so the frame stops changing
+const float SNAP = 0.01;
+
+shared float s_log[GROUP*GROUP];
+shared float s_weight[GROUP*GROUP];
+
+void
+main(void)
+{
+	float sumLog = 0.0;
+	float sumWeight = 0.0;
+	for(int i = 0; i < PER*PER; i++){
+		ivec2 cell = ivec2(gl_LocalInvocationID.xy) + ivec2(i % PER, i / PER)*GROUP;
+		vec2 uv = (vec2(cell) + 0.5)/float(GRID);
+		ivec2 p = min(ivec2(uv*vec2(u_size)), u_size - 1);
+		vec3 c = Decode(texelFetch(u_frame, p, 0).rgb);
+		float lum = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), MIN_LUMINANCE);
+		vec2 d = uv*2.0 - 1.0;
+		float w = 1.0 - EDGE_FALLOFF*min(dot(d, d), 1.0);
+		sumLog += w*log2(lum);
+		sumWeight += w;
+	}
+	uint id = gl_LocalInvocationIndex;
+	s_log[id] = sumLog;
+	s_weight[id] = sumWeight;
+	barrier();
+	for(uint n = GROUP*GROUP/2; n > 0; n >>= 1){
+		if(id < n){
+			s_log[id] += s_log[id + n];
+			s_weight[id] += s_weight[id + n];
+		}
+		barrier();
+	}
+	if(id != 0)
+		return;
+
+	// left as it is between the dark and the bright, past them part of the difference is made up
+	float key = s_log[0]/s_weight[0];
+	float target = 0.0;
+	if(key < u_range.x)
+		target = min((u_range.x - key)*u_range.z, u_limits.x);
+	else if(key > u_range.y)
+		target = -min((key - u_range.y)*u_range.z, u_limits.y);
+	float ev = u_reset != 0 ? 0.0 : u_ev;
+	// brightening is slow, darkening quick
+	float t = target > ev ? u_limits.z : u_limits.w;
+	ev = mix(target, ev, exp(-u_dt/t));
+	if(abs(ev - target) < SNAP)
+		ev = target;
+	u_ev = ev;
+}
