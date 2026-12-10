@@ -35,6 +35,8 @@ const float SKY = 60000.0;
 // rtshadow.frag averages. optimisation: one, rtaccum.comp gathers the frames' turned ones
 const int AO_RAYS = 1;
 const int AO_DIRECTIONS = 16*AO_RAYS;
+// the step the places of a block's directions swap by each frame: odd, it goes through all 16 in 16 frames
+const int AO_SWAP = 7;
 // the air the sun shines through: its samples along the view of a texel, a frame. optimisation: one, the frames
 // gather them
 const int SCATTER_STEPS = 1;
@@ -223,13 +225,14 @@ main(void)
 		lit = 1.0 - amount;
 
 	// the occlusion of short rays, nearer hits occlude more. the texel's place in its 4x4 block picks its
-	// directions, turned each frame. optimisation: alpha tested casters, mostly see-through leaves and fences,
-	// don't occlude
+	// directions, turned each frame. the places swap each frame too, all of a block's at once so it keeps them
+	// all: a texel kept to its own, nearly flat for some, stayed darker than its block, a grid the frames
+	// couldn't gather away. optimisation: alpha tested casters, mostly see-through leaves and fences, don't occlude
 	float open = 1.0;
 	float aoAmount = u_ao.x > 0.0 ? 1.0 - smoothstep(0.75*u_ao.z, u_ao.z, dist) : 0.0;
 	Lights ls = Lights(u_lights);
 	if(aoAmount > 0.0){
-		int first = (block.x & 3) + (block.y & 3)*4;
+		int first = ((block.x & 3) + (block.y & 3)*4) ^ (int(u_frame.x)*AO_SWAP & 15);
 		// the same turn over the block, so its directions stay spread
 		vec2 turn = vec2(Noise(block >> 2, 2.0), Noise(block >> 2, 3.0));
 		float r = min(PED_AO_RADIUS, u_ao.y);
