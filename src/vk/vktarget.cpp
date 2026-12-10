@@ -357,6 +357,43 @@ endDepthReadPass(bool32 colorBegun)
 	beginRendering();
 }
 
+bool32
+blitTargetColor(Raster *dst)
+{
+	VkRaster *natdst = GETVKRASTEREXT(dst);
+	Rect r = target.rect;
+	if(target.fb == nil || rendering || natdst->image == VK_NULL_HANDLE ||
+	   dst->width != r.w || dst->height != r.h)
+		return 0;
+	VkCommandBuffer cmd = vkGlobals.cmd;
+	Raster *fb = target.fb->parent;
+	// what's resolved, the swapchain when multisampled
+	transitionColor(cmd, fb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	transitionRaster(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	VkImageBlit blit = {};
+	blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	blit.srcSubresource.layerCount = 1;
+	blit.dstSubresource = blit.srcSubresource;
+	blit.srcOffsets[0].x = r.x;
+	blit.srcOffsets[1].x = r.x + r.w;
+	blit.srcOffsets[1].z = 1;
+	// top row first, bottom up images are flipped
+	if(target.bottomUp){
+		blit.srcOffsets[0].y = r.y + r.h;
+		blit.srcOffsets[1].y = r.y;
+	}else{
+		blit.srcOffsets[0].y = r.y;
+		blit.srcOffsets[1].y = r.y + r.h;
+	}
+	blit.dstOffsets[1].x = r.w;
+	blit.dstOffsets[1].y = r.h;
+	blit.dstOffsets[1].z = 1;
+	vkCmdBlitImage(cmd, target.colorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		natdst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+	transitionColor(cmd, fb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	return 1;
+}
+
 /*
  * the camera's depth set aside and put back.
  * single sampled the saved image is made like the z raster

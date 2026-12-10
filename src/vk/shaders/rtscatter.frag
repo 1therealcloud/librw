@@ -14,7 +14,7 @@ layout(location = 0) out vec4 fragColor;
 
 const float SKY = 60000.0;
 // how much more of it goes forward, Henyey-Greenstein's g
-const float FORWARD = 0.5;
+const float FORWARD = 0.7;
 
 void
 main(void)

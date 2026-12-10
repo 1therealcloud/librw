@@ -25,6 +25,7 @@
 #include "vkshader.h"
 #include "vkstate.h"
 #include "vktarget.h"
+#include "vkrt.h"
 
 #define PLUGIN_ID 0
 
@@ -244,6 +245,7 @@ static VkCommandBuffer lastCmd;
 static VkPipeline boundPipeline;
 static bool32 uniformSetDirty;
 static bool32 textureSetDirty;
+static bool32 rtSetsDirty;
 static void dropTexSets(Raster *raster);
 
 static VkImage whiteImage;
@@ -1398,6 +1400,7 @@ checkCommandBuffer(void)
 	uniformSetDirty = 1;
 	textureSetDirty = 1;
 	texCheckDirty = 1;
+	rtSetsDirty = 1;
 	boundTexSet = VK_NULL_HANDLE;
 	pushDirty = 1;
 	vertexInputDirty = 1;
@@ -2160,6 +2163,11 @@ flushUniforms(void)
 		flushTextures(cmd);
 		textureSetDirty = 0;
 	}
+	// the ray traced reflections' sets, bound once
+	if(rtSetsDirty){
+		rtBindReflectSets(cmd);
+		rtSetsDirty = 0;
+	}
 }
 
 /*
@@ -2193,10 +2201,11 @@ createLayouts(void)
 	linfo.pBindings = tbinds;
 	vkCreateDescriptorSetLayout(vkGlobals.device, &linfo, nil, &textureSetLayout);
 
-	VkDescriptorSetLayout setLayouts[2] = { uniformSetLayout, textureSetLayout };
+	// with ray queries the reflections' sets too
+	VkDescriptorSetLayout setLayouts[4] = { uniformSetLayout, textureSetLayout };
 	VkPipelineLayoutCreateInfo pinfo = {};
 	pinfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	pinfo.setLayoutCount = 2;
+	pinfo.setLayoutCount = 2 + rtMainSetLayouts(&setLayouts[2]);
 	pinfo.pSetLayouts = setLayouts;
 	VkPushConstantRange push = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(UniformPush) };
 	pinfo.pushConstantRangeCount = 1;
@@ -2405,6 +2414,7 @@ closeState(void)
 	vkDestroyPipelineLayout(dev, pipelineLayout, nil);
 	vkDestroyDescriptorSetLayout(dev, uniformSetLayout, nil);
 	vkDestroyDescriptorSetLayout(dev, textureSetLayout, nil);
+	rtDestroyLayouts();
 	lastCmd = VK_NULL_HANDLE;
 }
 

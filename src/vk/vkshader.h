@@ -1,6 +1,7 @@
 // vulkan ports of the gl3 shaders
 // set 0: dynamic uniform buffers State, Scene, Object, Bones, User
 // set 1: tex0 and tex1 (env map)
+// sets 2 and 3: the ray traced reflections' and their textures, with ray queries (shaders/rtreflect.glsl)
 // gl clip space and texcoords are converted in the shaders as gl3 samples them
 //
 // application shaders
@@ -94,6 +95,8 @@ struct UniformUser
 enum {
 	SET_UNIFORMS = 0,
 	SET_TEXTURES = 1,
+	SET_RT_REFLECT = 2,
+	SET_RT_TEXTURES = 3,
 
 	BINDING_STATE = 0,
 	BINDING_SCENE = 1,

@@ -14,23 +14,16 @@
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 #include "rtcommon.glsl"
 
-// the geometries of instances with alpha tested casters, from the instance's custom index on.
-// keep in sync with RtAlphaGeometry
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Floats { float f[]; };
-struct AlphaGeometry
-{
-	Words indices;	// 16 bit triangle list
-	Floats vertices;
-	uint stride;	// in floats
-	uint uvOffset;
-	uint texture;	// in u_textures, ~0 for none
-	float lod;	// the small mip that's tested
-};
-layout(set = 0, binding = 2, std430) readonly buffer Geometries { AlphaGeometry u_geometries[]; };
+// the alpha tested geometries
+#define RT_GEOMETRY_SET 0
+#define RT_GEOMETRY_BINDING 2
+#define RT_TEXTURE_SET 1
+#include "rtgeometry.glsl"
 layout(set = 0, binding = 4) uniform sampler u_alphaSampler;
-layout(set = 1, binding = 0) uniform texture2D u_textures[];
 #include "cloudshape.glsl"
+#include "cloudshadow.glsl"
+// cloudshadow.frag's, below the layer
+layout(set = 0, binding = 9) uniform sampler2D u_cloudShadow;
 
 // keep in sync with RtLight
 struct Light
@@ -39,7 +32,14 @@ struct Light
 	vec4 dirSpotCos;
 	vec4 color;
 };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Lights { Light l[]; };
+// keep in sync with MAX_SKIN_BOUNDS in vkrt.cpp
+const int MAX_SKIN_BOUNDS = 32;
+// the skinned instances' bounds, spheres in the world, a radius of 0 ends them. then the lights
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Lights
+{
+	vec4 skins[MAX_SKIN_BOUNDS + 1];
+	Light l[];
+};
 
 layout(location = 0) out vec4 fragData;
 layout(location = 1) out vec4 lightData;
@@ -53,38 +53,6 @@ const int AO_DIRECTIONS = 16*AO_RAYS;
 // gather them
 const int SCATTER_STEPS = 1;
 const float SCATTER_REACH = 120.0;
-// the cloud layer's shadow: its samples towards the sun, how dark it gets. lighter than the clouds look, the
-// light scatters on through them
-const int CLOUD_STEPS = 8;
-const float CLOUD_SIGMA = 0.02;	// as clouds.frag's, the shadow's as dense as what's seen
-const float CLOUD_MAX_MARCH = 3000.0;
-
-uint
-Index(Words b, uint i)
-{
-	uint w = b.w[i >> 1];
-	return (i & 1u) != 0u ? w >> 16 : w & 0xFFFFu;
-}
-
-vec2
-Uv(AlphaGeometry g, uint v)
-{
-	uint o = v*g.stride + g.uvOffset;
-	return vec2(g.vertices.f[o], g.vertices.f[o + 1u]);
-}
-
-// the texel where the ray hit the triangle keeps it
-bool
-AlphaKeeps(uint geometry, uint tri, vec2 b)
-{
-	AlphaGeometry g = u_geometries[geometry];
-	if(g.texture == 0xFFFFFFFFu)
-		return true;
-	vec2 uv = Uv(g, Index(g.indices, tri*3u))*(1.0 - b.x - b.y) +
-		Uv(g, Index(g.indices, tri*3u + 1u))*b.x +
-		Uv(g, Index(g.indices, tri*3u + 2u))*b.y;
-	return textureLod(sampler2D(u_textures[nonuniformEXT(g.texture)], u_alphaSampler), uv, g.lod).a >= 0.5;
-}
 
 // the nearest hit along the ray within tmax, or tmax. only alpha tested triangles come to the loop, the
 // the instances' masks, vkrt.cpp's: the rigid ones and the skinned ones, the peds
@@ -103,7 +71,7 @@ TraceMask(vec3 origin, vec3 dir, float tmax, uint flags, uint mask)
 		if(AlphaKeeps(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false) +
 		              rayQueryGetIntersectionGeometryIndexEXT(rq, false),
 		              rayQueryGetIntersectionPrimitiveIndexEXT(rq, false),
-		              rayQueryGetIntersectionBarycentricsEXT(rq, false)))
+		              rayQueryGetIntersectionBarycentricsEXT(rq, false), u_alphaSampler))
 			rayQueryConfirmIntersectionEXT(rq);
 	}
 	if(rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
@@ -171,20 +139,34 @@ float
 CloudLight(vec3 p)
 {
 	float bottom = u_clouds.z;
-	float thickness = u_clouds.w;
+	float top = bottom + u_clouds.w;
 	vec3 world = u_camPos.xyz + p;
-	if(u_sun.z <= 0.01 || world.z >= bottom + thickness)
+	if(u_sun.z <= 0.01 || world.z >= top)
 		return 1.0;
-	float t0 = max((bottom - world.z)/u_sun.z, 0.0);
-	float t1 = min((bottom + thickness - world.z)/u_sun.z, t0 + CLOUD_MAX_MARCH);
-	float dt = (t1 - t0)/float(CLOUD_STEPS);
 	vec3 drifted = world + vec3(u_clouds.xy, 0.0);
-	float density = 0.0;
-	for(int i = 0; i < CLOUD_STEPS; i++){
-		vec3 q = drifted + u_sun.xyz*(t0 + dt*(float(i) + 0.5));
-		density += CloudShape(q, (q.z - bottom)/thickness, u_cloudCover.x);
+	// optimisation: below it the march only depends on where the ray to the sun enters it, cloudshadow.frag
+	// marched them all
+	if(world.z < bottom){
+		vec2 enter = drifted.xy + u_sun.xy*((bottom - world.z)/u_sun.z);
+		return textureLod(u_cloudShadow, enter/CLOUD_TILE, 0.0).r;
 	}
-	return exp(-density*dt*CLOUD_SIGMA);
+	return CloudMarch(drifted, min((top - world.z)/u_sun.z, CLOUD_MAX_MARCH));
+}
+
+// whether a ray from p no longer than r can reach one of the skinned instances
+bool
+NearSkin(Lights ls, vec3 p, float r)
+{
+	for(int i = 0; i <= MAX_SKIN_BOUNDS; i++){
+		vec4 s = ls.skins[i];
+		if(s.w <= 0.0)
+			return false;
+		vec3 d = p - s.xyz;
+		float reach = s.w + r;
+		if(dot(d, d) < reach*reach)
+			return true;
+	}
+	return false;
 }
 
 // how far along the view to pos the air's in the sun: samples at random along it, as far as the air's looked at
@@ -241,32 +223,36 @@ main(void)
 	// the depth buffer is coarser further away, so is the offset
 	float bias = 0.02 + 0.002*dist;
 	vec3 origin = u_camPos.xyz + pos + n*bias;
-	// towards a point of the sun's disc
-	float lit = 1.0;
-	vec3 sun = normalize(u_sun.xyz + DiscPoint(u_sun.xyz, vec2(Noise(block, 0.0), Noise(block, 1.0)))*u_frame.y);
-	if(amount > 0.0 && Trace(origin, sun, range, gl_RayFlagsTerminateOnFirstHitEXT) < range)
-		lit = 1.0 - amount;
 	// the clouds' shadow reaches past the casters' range, as strong as the layer says, not the casters'. on
 	// every face alike: the far terrain's normals from the depth are a face's, they'd shadow it triangle by triangle
 	float clouds = u_cloudCover.y > 0.0 ? CloudLight(pos) : 1.0;
+	// towards a point of the sun's disc. optimisation: not where the clouds let no sun through, rtshadow.frag
+	// scales the casters' shadow by them
+	float lit = 1.0;
+	vec3 sun = normalize(u_sun.xyz + DiscPoint(u_sun.xyz, vec2(Noise(block, 0.0), Noise(block, 1.0)))*u_frame.y);
+	if(amount > 0.0 && clouds >= 1.0/255.0 && Trace(origin, sun, range, gl_RayFlagsTerminateOnFirstHitEXT) < range)
+		lit = 1.0 - amount;
 
 	// the occlusion of short rays, nearer hits occlude more. the texel's place in its 4x4 block picks its
 	// directions, turned each frame. optimisation: alpha tested casters, mostly see-through leaves and fences,
 	// don't occlude
 	float open = 1.0;
 	float aoAmount = u_ao.x > 0.0 ? 1.0 - smoothstep(0.75*u_ao.z, u_ao.z, dist) : 0.0;
+	Lights ls = Lights(u_lights);
 	if(aoAmount > 0.0){
 		int first = (block.x & 3) + (block.y & 3)*4;
 		// the same turn over the block, so its directions stay spread
 		vec2 turn = vec2(Noise(block >> 2, 2.0), Noise(block >> 2, 3.0));
+		float r = min(PED_AO_RADIUS, u_ao.y);
+		// optimisation: the skinned ones' rays only where they can reach one
+		bool skins = NearSkin(ls, origin, r);
 		float occlusion = 0.0;
 		for(int i = 0; i < AO_RAYS; i++){
 			vec3 dir = AoDirection(first + i*16, n, turn);
 			float t = TraceMask(origin, dir, u_ao.y,
 				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_RIGID)/u_ao.y;
-			float r = min(PED_AO_RADIUS, u_ao.y);
-			float tp = TraceMask(origin, dir, r,
-				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_SKINNED)/r;
+			float tp = skins ? TraceMask(origin, dir, r,
+				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_SKINNED)/r : 1.0;
 			occlusion += max(1.0 - t*t, 1.0 - tp*tp);
 		}
 		open = 1.0 - occlusion/float(AO_RAYS)*aoAmount;
@@ -291,7 +277,6 @@ main(void)
 	// camber turns it away from them. their rays start further off it
 	vec3 lightOrigin = origin + n*(0.1 + 0.004*dist);
 	vec3 light = vec3(0.0);
-	Lights ls = Lights(u_lights);
 	for(uint i = 0; i < u_numLights; i++){
 		Light l = ls.l[i];
 		vec3 to = l.posRange.xyz - u_camPos.xyz - pos;

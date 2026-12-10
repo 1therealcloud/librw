@@ -449,6 +449,56 @@ resizeZbuffer(Raster *raster)
 	return 1;
 }
 
+// a camera texture with half float channels, librw's own (sceneCopy).
+// it's sampled and rendered into, blits fill its colour
+static bool
+createFloatImage(Raster *raster)
+{
+	VkRaster *natras = GETVKRASTEREXT(raster);
+	natras->format = VK_FORMAT_R16G16B16A16_SFLOAT;
+	natras->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+	natras->hasAlpha = 1;
+	natras->bpp = 8;
+	natras->autogenMipmap = 0;
+	natras->numMips = 1;
+	natras->fboMate = nil;
+	raster->stride = raster->width*natras->bpp;
+	raster->originalWidth = raster->width;
+	raster->originalHeight = raster->height;
+	raster->originalStride = raster->stride;
+	return createImage(raster, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+		VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+}
+
+Raster*
+createFloatCameraTexture(int32 width, int32 height)
+{
+	Raster *raster = Raster::create(width, height, 64, Raster::C8888 | Raster::CAMERATEXTURE | Raster::DONTALLOCATE,
+		PLATFORM_VULKAN);
+	if(raster == nil)
+		return nil;
+	if(!createFloatImage(raster)){
+		raster->destroy();
+		return nil;
+	}
+	raster->flags &= ~Raster::DONTALLOCATE;
+	return raster;
+}
+
+bool32
+resizeFloatCameraTexture(Raster *raster, int32 width, int32 height)
+{
+	VkRaster *natras = GETVKRASTEREXT(raster);
+	if(natras->image && natras->imageWidth == width && natras->imageHeight == height)
+		return 1;
+	// frames in flight keep the old one
+	destroyImage(natras);
+	rasterReplaced(raster);
+	raster->width = width;
+	raster->height = height;
+	return createFloatImage(raster);
+}
+
 #endif
 
 void

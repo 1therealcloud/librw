@@ -11,9 +11,6 @@ layout(set = 0, binding = 3) uniform sampler2D u_clouds;
 
 layout(location = 0) out vec4 fragColor;
 
-// inside the layer: what's this near, the camera's vehicle, stays in front of them
-const float INSIDE_NEAR = 30.0;
-
 void
 main(void)
 {

@@ -41,14 +41,25 @@ variants = [
 	("rtaccum_msaa_frag", "rtaccum.frag", ["-DMSAA"]),
 	("rtscatter_frag", "rtscatter.frag", []),
 	("rtscatter_msaa_frag", "rtscatter.frag", ["-DMSAA"]),
+	# the wet ground's reflections
+	("rtwet_frag", "rtwet.frag", []),
+	("rtwet_msaa_frag", "rtwet.frag", ["-DMSAA"]),
+	("rtwetblend_frag", "rtwetblend.frag", []),
+	("rtwetblend_msaa_frag", "rtwetblend.frag", ["-DMSAA"]),
 	("rtskin_comp", "rtskin.comp", []),
 	("rtwind_comp", "rtwind.comp", []),
 	("ssao_frag", "ssao.frag", []),
 	("ssao_msaa_frag", "ssao.frag", ["-DMSAA"]),
+	# the scene copy's distance
+	("scenedist_frag", "scenedist.frag", []),
+	("scenedist_msaa_frag", "scenedist.frag", ["-DMSAA"]),
 	# the cloud layer
 	("clouds_frag", "clouds.frag", []),
+	("clouds_msaa_frag", "clouds.frag", ["-DMSAA"]),
 	("clouds_high_frag", "clouds.frag", ["-DHIGH"]),
+	("clouds_high_msaa_frag", "clouds.frag", ["-DHIGH", "-DMSAA"]),
 	("cloudsblend_frag", "cloudsblend.frag", []),
+	("cloudshadow_frag", "cloudshadow.frag", []),
 ]
 
 here = os.path.dirname(os.path.abspath(__file__))

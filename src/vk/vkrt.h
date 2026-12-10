@@ -10,6 +10,9 @@
 // meshes whose textures have alpha are tested by the rays: their textures get a slot in one
 // big descriptor array and each build writes a table of the geometries for the shader.
 // ssaoRender has the same passes without the rays, on any device (ssao.frag)
+// with reflections (rtSetReflections) the table has every geometry, its texture and material colour, and the render
+// state's pipeline layout has the reflections' set and the textures' as sets 2 and 3 (rtreflect.glsl). rtRenderWet
+// traces the wet ground's from the depth (rtwet.frag) and blends them on (rtwetblend.frag)
 
 namespace rw {
 namespace vk {
@@ -19,6 +22,12 @@ namespace vk {
 struct RtBlas;
 
 void registerRtPlugin(void);
+// the reflections' and the textures' set layouts for the render state's pipeline layout, before openRt. writes them
+// to layouts and returns 2, 0 without ray queries. turns the ray queries off if it fails
+int32 rtMainSetLayouts(VkDescriptorSetLayout *layouts);
+void rtDestroyLayouts(void);	// after closing the render state
+// binds this frame's reflections' sets with the render state's layout, if it has them
+void rtBindReflectSets(VkCommandBuffer cmd);
 // the passes over the depth, with ray queries the ray tracing too: turns them off if anything fails
 void openRt(void);
 void closeRt(void);

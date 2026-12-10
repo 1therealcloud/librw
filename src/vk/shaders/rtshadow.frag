@@ -37,14 +37,17 @@ main(void)
 	float clouds = 0.0;
 	vec3 light = vec3(0.0);
 	float sum = 0.0;
+	// optimisation: the occlusion's 4x4 reads these again
+	vec2 mid[4];
 	for(int i = 0; i < 4; i++){
 		ivec2 o = ivec2(i & 1, i >> 1);
 		ivec2 t = clamp(h0 + o, ivec2(0), last);
-		vec3 v = texelFetch(u_trace, t, 0).rga;
+		vec4 v = texelFetch(u_trace, t, 0);
+		mid[i] = v.gb;
 		vec2 b = mix(1.0 - f, f, vec2(o));
 		float w = b.x*b.y/(tolerance + abs(v.g - dist));
 		lit += v.r*w;
-		clouds += v.b*w;
+		clouds += v.a*w;
 #ifdef LIGHTS
 		light += texelFetch(u_light, t, 0).rgb*w;
 #endif
@@ -63,7 +66,8 @@ main(void)
 		float aoSum = 0.0;
 		for(int i = 0; i < 16; i++){
 			ivec2 o = ivec2(i & 3, i >> 2) - 1;
-			vec2 v = texelFetch(u_trace, clamp(h0 + o, ivec2(0), last), 0).gb;
+			bool inMid = all(greaterThanEqual(o, ivec2(0))) && all(lessThanEqual(o, ivec2(1)));
+			vec2 v = inMid ? mid[o.x + o.y*2] : texelFetch(u_trace, clamp(h0 + o, ivec2(0), last), 0).gb;
 			float d = abs(v.x - dist)/tolerance;
 			float w = 1.0/(1.0 + d*d);
 			open += v.y*w;

@@ -108,6 +108,29 @@ void rtBuild(void);
 // after the opaque scene, it traces from the depth buffer. needs this frame's rtBuild
 void rtRenderShadows(void);
 
+// ray traced reflections: everything added to rtBuild is what they see, with its texture, its material's colour as
+// it was added and its prelight, or lit by the ambient and the sun, fogged. a ray that hits nothing sees the sky's
+// colours. a shader that traces them includes shaders/rtreflect.glsl, the render state binds its sets
+struct RtReflectParams
+{
+	RGBAf skyTop;	// above
+	RGBAf skyBottom;	// at the horizon, darker below it
+	RGBAf ambient;	// what isn't prelit is lit by it and the sun
+	RGBAf sunColor;
+	V3d toSun;
+	RGBAf fogColor;
+	float32 fogStart;
+	float32 fogEnd;
+	float32 range;	// how far the rays look
+};
+// on with params, off with nil, before the frame's rtAddAtomic
+void rtSetReflections(const RtReflectParams *params);
+// this frame's rtBuild made them, a shader can trace them
+bool32 rtReflectionsReady(void);
+// the current camera's ground that faces up mirrors what's round it, by how wet it is (0 to 1). traced from the
+// depth at half resolution, the near ground only, where something's over it it stays dry
+void rtRenderWet(float32 wetness);
+
 // screen space ambient occlusion, for when there are no ray traced shadows: darkens what the
 // current camera drew where its depth shows it occluded, after the opaque scene. how dark the
 // fully occluded is, how far round it looks, and how far from the camera it fades out to
@@ -135,6 +158,13 @@ void cloudsSetLayer(const CloudParams *params);
 void cloudsRender(bool32 high);
 // how much of the light from dir gets through the layer set to the camera, 1 without it
 float32 cloudsTransmittance(V3d dir);
+
+// a copy of what the current camera drew, for reflections in the next frame: its colour, and in alpha how
+// far it is from the camera, 10000 where there's nothing. a half float camera texture of the camera's
+// viewport, top row first, that stays librw's until the engine closes. once a frame, after the scene and
+// before the 2d. nil if it can't, it works without ray queries
+bool32 sceneCopySupported(void);
+Raster *sceneCopy(void);
 
 // the current camera's depth set aside and put back, so that what's drawn in between
 // can write depth that what's drawn after doesn't see

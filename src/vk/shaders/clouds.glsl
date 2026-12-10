@@ -11,3 +11,6 @@ layout(push_constant) uniform Push
 	vec4 u_sunColor;	// w how much of the sky they cover
 	vec4 u_ambient;
 };
+
+// inside the layer: what's this near, the camera's vehicle, stays in front of them
+const float INSIDE_NEAR = 30.0;
