@@ -304,6 +304,7 @@ beginDepthReadPass(DepthReadPass *pass)
 
 	pass->depthView = depthView;
 	pass->colorFormat = target.colorFormat;
+	pass->depthFormat = target.depthFormat;
 	pass->samples = target.samples;
 	pass->rect = target.rect;
 	pass->bottomUp = target.bottomUp;
@@ -311,7 +312,7 @@ beginDepthReadPass(DepthReadPass *pass)
 }
 
 void
-beginDepthReadColor(void)
+beginDepthReadColor(bool32 depthTest)
 {
 	VkCommandBuffer cmd = vkGlobals.cmd;
 	transitionColor(cmd, target.fb->parent, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -326,6 +327,17 @@ beginDepthReadColor(void)
 	info.layerCount = 1;
 	info.colorAttachmentCount = 1;
 	info.pColorAttachments = &color;
+	// the depth stays read only, it's sampled too
+	VkRenderingAttachmentInfo depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	depth.imageView = target.depthView;
+	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+	if(depthTest){
+		info.pDepthAttachment = &depth;
+		if(hasStencil(target.depthFormat))
+			info.pStencilAttachment = &depth;
+	}
 	vkCmdBeginRendering(cmd, &info);
 	setViewport(cmd);
 }

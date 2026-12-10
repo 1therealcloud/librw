@@ -255,6 +255,7 @@ struct RtAlphaGeometry
 struct RtShadowPipe
 {
 	VkFormat format;
+	VkFormat depthFormat;	// tested against, undefined for none
 	uint32 samples;
 	int32 kind;
 	VkPipeline pipeline;
@@ -338,12 +339,10 @@ static VkImageLayout lightLayout;
 static RtImage noiseImage;
 // its shape on the cpu, to see how much of the sun gets through
 static uint8 *cloudShape;
-// the layer as it was last drawn, cloudsTransmittance marches through it
-static float32 cloudCamPos[4];
-static float32 cloudThickness;
-static float32 cloudCoverage;
-static bool32 cloudDrawn;	// this frame
-static float32 cloudDrift[2];
+// the layer as set this frame, the coverage at most 1
+static CloudParams cloudLayer;
+static bool32 cloudLayerSet;
+static float32 cloudDrift[2];	// wrapped where the noise repeats
 // bound in the noise's place until the clouds make it
 static RtImage blankVolume;
 static bool32 createVolume(RtImage *img, uint32 n, const uint8 *texels);
@@ -1198,7 +1197,7 @@ closeRt(void)
 	destroyTraceImage(&blankVolume);
 	rwFree(cloudShape);
 	cloudShape = nil;
-	cloudDrawn = 0;
+	cloudLayerSet = 0;
 	for(int32 i = 0; i < 2; i++){
 		if(tracePipes[i])
 			vkDestroyPipeline(dev, tracePipes[i], nil);
@@ -1429,7 +1428,8 @@ createShadowLayout(void)
 // a full screen triangle. the half resolution passes write their own images, the shadow blends
 // onto the camera's
 static VkPipeline
-createPassPipeline(VkShaderModule frag, const VkFormat *formats, uint32 numColors, uint32 samples, int32 blend)
+createPassPipeline(VkShaderModule frag, const VkFormat *formats, uint32 numColors, VkFormat depthFormat,
+	uint32 samples, int32 blend)
 {
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1478,6 +1478,15 @@ createPassPipeline(VkShaderModule frag, const VkFormat *formats, uint32 numColor
 	VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
 	ri.colorAttachmentCount = numColors;
 	ri.pColorAttachmentFormats = formats;
+	// tested against a depth that isn't written
+	VkPipelineDepthStencilStateCreateInfo dss = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	dss.depthTestEnable = VK_TRUE;
+	dss.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	if(depthFormat != VK_FORMAT_UNDEFINED){
+		ri.depthAttachmentFormat = depthFormat;
+		if(hasStencil(depthFormat))
+			ri.stencilAttachmentFormat = depthFormat;
+	}
 
 	VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
 	info.pNext = &ri;
@@ -1490,6 +1499,8 @@ createPassPipeline(VkShaderModule frag, const VkFormat *formats, uint32 numColor
 	info.pMultisampleState = &ms;
 	info.pColorBlendState = &cb;
 	info.pDynamicState = &ds;
+	if(depthFormat != VK_FORMAT_UNDEFINED)
+		info.pDepthStencilState = &dss;
 	info.layout = shadowLayout;
 	VkPipeline pipeline;
 	if(vkCreateGraphicsPipelines(vkGlobals.device, VK_NULL_HANDLE, 1, &info, nil, &pipeline) != VK_SUCCESS)
@@ -1502,7 +1513,7 @@ getTracePipeline(bool32 msaa)
 {
 	if(tracePipes[msaa] == VK_NULL_HANDLE){
 		static const VkFormat formats[2] = { TRACE_FORMAT, LIGHT_FORMAT };
-		tracePipes[msaa] = createPassPipeline(msaa ? traceFragMsaa : traceFrag, formats, 2, 1, BLEND_NONE);
+		tracePipes[msaa] = createPassPipeline(msaa ? traceFragMsaa : traceFrag, formats, 2, VK_FORMAT_UNDEFINED, 1, BLEND_NONE);
 	}
 	return tracePipes[msaa];
 }
@@ -1511,7 +1522,7 @@ static VkPipeline
 getSsaoPipeline(bool32 msaa)
 {
 	if(ssaoPipes[msaa] == VK_NULL_HANDLE)
-		ssaoPipes[msaa] = createPassPipeline(msaa ? ssaoFragMsaa : ssaoFrag, &TRACE_FORMAT, 1, 1, BLEND_NONE);
+		ssaoPipes[msaa] = createPassPipeline(msaa ? ssaoFragMsaa : ssaoFrag, &TRACE_FORMAT, 1, VK_FORMAT_UNDEFINED, 1, BLEND_NONE);
 	return ssaoPipes[msaa];
 }
 
@@ -1519,15 +1530,19 @@ static VkPipeline
 getCloudPipeline(bool32 high)
 {
 	if(cloudPipes[high] == VK_NULL_HANDLE)
-		cloudPipes[high] = createPassPipeline(cloudFrags[high], &TRACE_FORMAT, 1, 1, BLEND_NONE);
+		cloudPipes[high] = createPassPipeline(cloudFrags[high], &TRACE_FORMAT, 1, VK_FORMAT_UNDEFINED, 1, BLEND_NONE);
 	return cloudPipes[high];
 }
 
 static VkPipeline
-getShadowPipeline(VkFormat format, uint32 samples, int32 kind)
+getShadowPipeline(VkFormat format, VkFormat depthFormat, uint32 samples, int32 kind)
 {
+	// only the clouds test the depth, they're behind what's in front of them
+	if(kind != PIPE_CLOUDS)
+		depthFormat = VK_FORMAT_UNDEFINED;
 	for(int32 i = 0; i < numShadowPipes; i++)
-		if(shadowPipes[i].format == format && shadowPipes[i].samples == samples && shadowPipes[i].kind == kind)
+		if(shadowPipes[i].format == format && shadowPipes[i].depthFormat == depthFormat &&
+		   shadowPipes[i].samples == samples && shadowPipes[i].kind == kind)
 			return shadowPipes[i].pipeline;
 	if(numShadowPipes >= MAX_SHADOW_PIPES)
 		return VK_NULL_HANDLE;
@@ -1537,11 +1552,13 @@ getShadowPipeline(VkFormat format, uint32 samples, int32 kind)
 	case PIPE_CLOUDS: frag = cloudBlendFrag; break;
 	default: frag = samples > 1 ? shadowFragMsaa : shadowFrag; break;
 	}
-	VkPipeline pipeline = createPassPipeline(frag, &format, 1, samples, kind == PIPE_CLOUDS ? BLEND_OVER : BLEND_SHADOW);
+	VkPipeline pipeline = createPassPipeline(frag, &format, 1, depthFormat, samples,
+		kind == PIPE_CLOUDS ? BLEND_OVER : BLEND_SHADOW);
 	if(pipeline == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 	RtShadowPipe *p = &shadowPipes[numShadowPipes++];
 	p->format = format;
+	p->depthFormat = depthFormat;
 	p->samples = samples;
 	p->kind = kind;
 	p->pipeline = pipeline;
@@ -1636,7 +1653,7 @@ rtNewFrame(void)
 	if(!passesOpen)
 		return;
 	frameSerial++;
-	cloudDrawn = 0;
+	cloudLayerSet = 0;
 	// the frame slot's last passes are done
 	vkResetDescriptorPool(vkGlobals.device, rtFrames[vkGlobals.frame].shadowPool, 0);
 }
@@ -2402,12 +2419,12 @@ setShadowPush(RtShadowPush *push, Camera *cam)
 	push->stage = 0;
 	memset(push->clouds, 0, sizeof(push->clouds));
 	memset(push->cloudCover, 0, sizeof(push->cloudCover));
-	if(cloudDrawn){
+	if(cloudLayerSet){
 		push->clouds[0] = cloudDrift[0];
 		push->clouds[1] = cloudDrift[1];
-		push->clouds[2] = cloudCamPos[3];
-		push->clouds[3] = cloudThickness;
-		push->cloudCover[0] = cloudCoverage;
+		push->clouds[2] = cloudLayer.bottom;
+		push->clouds[3] = cloudLayer.thickness;
+		push->cloudCover[0] = cloudLayer.coverage;
 	}
 	return 1;
 }
@@ -2520,7 +2537,8 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 		// a texel per 2x2 pixels
 		VkExtent2D half = { (uint32)(pass.rect.w+1)/2, (uint32)(pass.rect.h+1)/2 };
 		VkPipeline trace = rays ? getTracePipeline(pass.samples > 1) : getSsaoPipeline(pass.samples > 1);
-		shadow = getShadowPipeline(pass.colorFormat, pass.samples, push->numLights > 0 ? PIPE_LIGHTS : PIPE_SHADOW);
+		shadow = getShadowPipeline(pass.colorFormat, pass.depthFormat, pass.samples,
+			push->numLights > 0 ? PIPE_LIGHTS : PIPE_SHADOW);
 		VkDescriptorSet set = VK_NULL_HANDLE;
 		if(trace && shadow && reserveImage(&traceImage, &traceLayout, TRACE_FORMAT, half.width, half.height) &&
 		   (!rays || reserveImage(&lightImage, &lightLayout, LIGHT_FORMAT, half.width, half.height)))
@@ -2569,7 +2587,7 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 		}
 	}
 
-	beginDepthReadColor();
+	beginDepthReadColor(0);
 	{
 		TracyVkZone(tracyCtx, cmd, "depth pass blend");
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow);
@@ -2986,11 +3004,13 @@ cloudsTransmittance(V3d dir)
 	const float32 SIGMA = 0.02f;
 	const int32 STEPS = 32;
 
-	if(!cloudDrawn || cloudShape == nil)
+	Camera *cam = (Camera*)engine->currentCamera;
+	if(!cloudLayerSet || cloudShape == nil || cam == nil)
 		return 1.0f;
-	float32 bottom = cloudCamPos[3];
-	float32 top = bottom + cloudThickness;
-	float32 z = cloudCamPos[2];
+	V3d pos = cam->getFrame()->getLTM()->pos;
+	float32 bottom = cloudLayer.bottom;
+	float32 top = bottom + cloudLayer.thickness;
+	float32 z = pos.z;
 	float32 t0 = 0.0f, t1 = FAR;
 	if(fabsf(dir.z) > 1e-4f){
 		float32 tb = (bottom - z)/dir.z;
@@ -3009,10 +3029,10 @@ cloudsTransmittance(V3d dir)
 	float32 sum = 0.0f;
 	for(int32 i = 0; i < STEPS; i++){
 		float32 t = t0 + dt*(i + 0.5f);
-		float32 px = cloudCamPos[0] + dir.x*t;
-		float32 py = cloudCamPos[1] + dir.y*t;
+		float32 px = pos.x + cloudDrift[0] + dir.x*t;
+		float32 py = pos.y + cloudDrift[1] + dir.y*t;
 		float32 pz = z + dir.z*t;
-		float32 h = (pz - bottom)/cloudThickness;
+		float32 h = (pz - bottom)/cloudLayer.thickness;
 		float32 profile = clamp01(h/0.1f);
 		profile = profile*profile*(3.0f - 2.0f*profile);
 		float32 thin = clamp01((h - 0.4f)/0.6f);
@@ -3020,7 +3040,7 @@ cloudsTransmittance(V3d dir)
 		if(profile <= 0.0f)
 			continue;
 		float32 shape = sampleCloudShape(px*SHAPE_FREQ, py*SHAPE_FREQ, pz*2.0f*SHAPE_FREQ)*profile;
-		sum += clamp01((shape - (1.0f - cloudCoverage))/cloudCoverage);
+		sum += clamp01((shape - (1.0f - cloudLayer.coverage))/cloudLayer.coverage);
 	}
 	return expf(-sum*SIGMA*dt);
 }
@@ -3032,14 +3052,29 @@ cloudsSupported(void)
 }
 
 void
-cloudsRender(const CloudParams *params, bool32 high)
+cloudsSetLayer(const CloudParams *params)
 {
-	ZoneScopedN("cloudsRender");
-	cloudDrawn = 0;
+	cloudLayerSet = 0;
 	if(!passesOpen || params->coverage <= 0.0f)
 		return;
 	if(noiseImage.image == VK_NULL_HANDLE && !createCloudNoise())
 		return;
+	cloudLayer = *params;
+	if(cloudLayer.coverage > 1.0f)
+		cloudLayer.coverage = 1.0f;
+	// optimisation: the drift wraps where the noise repeats, it stays small
+	cloudDrift[0] = fmodf(params->drift[0], CLOUD_TILE);
+	cloudDrift[1] = fmodf(params->drift[1], CLOUD_TILE);
+	cloudLayerSet = 1;
+}
+
+void
+cloudsRender(bool32 high)
+{
+	ZoneScopedN("cloudsRender");
+	if(!cloudLayerSet)
+		return;
+	const CloudParams *params = &cloudLayer;
 	Camera *cam = (Camera*)engine->currentCamera;
 	RtShadowPush shadowPush;
 	if(cam == nil || !setShadowPush(&shadowPush, cam))
@@ -3053,29 +3088,22 @@ cloudsRender(const CloudParams *params, bool32 high)
 	CloudPush push;
 	assert(offsetof(CloudPush, sunColor) == offsetof(RtShadowPush, ao));
 	memcpy(&push, &shadowPush, offsetof(CloudPush, sunColor));
-	// optimisation: the drift wraps where the noise repeats, it stays small
-	push.camPos[0] += fmodf(params->drift[0], CLOUD_TILE);
-	push.camPos[1] += fmodf(params->drift[1], CLOUD_TILE);
+	push.camPos[0] += cloudDrift[0];
+	push.camPos[1] += cloudDrift[1];
 	push.camPos[3] = params->bottom;
 	push.sun[0] = params->toSun.x;
 	push.sun[1] = params->toSun.y;
 	push.sun[2] = params->toSun.z;
 	push.sun[3] = params->thickness;
 	memcpy(push.sunColor, params->sunColor, sizeof(params->sunColor));
-	push.sunColor[3] = params->coverage > 1.0f ? 1.0f : params->coverage;
+	push.sunColor[3] = params->coverage;
 	memcpy(push.ambient, params->ambient, sizeof(params->ambient));
 	push.ambient[3] = 0.0f;
-	memcpy(cloudCamPos, push.camPos, sizeof(cloudCamPos));
-	cloudDrift[0] = push.camPos[0] - shadowPush.camPos[0];
-	cloudDrift[1] = push.camPos[1] - shadowPush.camPos[1];
-	cloudThickness = params->thickness;
-	cloudCoverage = push.sunColor[3];
-	cloudDrawn = 1;
 
 	RtFrame *f = &rtFrames[vkGlobals.frame];
 	VkExtent2D half = { (uint32)(pass.rect.w+1)/2, (uint32)(pass.rect.h+1)/2 };
 	VkPipeline march = getCloudPipeline(high ? 1 : 0);
-	VkPipeline blend = getShadowPipeline(pass.colorFormat, pass.samples, PIPE_CLOUDS);
+	VkPipeline blend = getShadowPipeline(pass.colorFormat, pass.depthFormat, pass.samples, PIPE_CLOUDS);
 	VkDescriptorSet set = VK_NULL_HANDLE;
 	if(march && blend && reserveImage(&traceImage, &traceLayout, TRACE_FORMAT, half.width, half.height))
 		set = allocCloudSet(f);
@@ -3113,7 +3141,7 @@ cloudsRender(const CloudParams *params, bool32 high)
 		traceLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	}
 
-	beginDepthReadColor();
+	beginDepthReadColor(1);
 	{
 		TracyVkZone(tracyCtx, cmd, "clouds blend");
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blend);
