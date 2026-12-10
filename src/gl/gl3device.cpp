@@ -31,9 +31,9 @@ bool32 needToReadBackTextures;
 int32   alphaFunc;
 float32 alphaRef;
 
-// the shader drops alpha < low, so "greater" is "greater or equal" one step above the ref; the step is under
-// 1/65025, the smallest alpha two 8-bit factors (texture and vertex/material) can multiply to
-#define ALPHAGREATER_STEP (1.0f/65536.0f)
+// the alpha test compares 8-bit alphas as d3d and the ps2 did, its bounds half a step off the ref: an alpha at the
+// ref (the cars' glass, 128 under the dual pass's 128) doesn't pass or fail by the interpolation's rounding per pixel
+static const float32 ALPHA_HALF_STEP = 0.5f/255.0f;
 
 struct UniformState
 {
@@ -1134,15 +1134,15 @@ flushCache(void)
 			alphaTest[1] = 1000.0f;
 			break;
 		case ALPHAGREATEREQUAL:
-			alphaTest[0] = alphaRef;
+			alphaTest[0] = alphaRef - ALPHA_HALF_STEP;
 			alphaTest[1] = 1000.0f;
 			break;
 		case ALPHALESS:
 			alphaTest[0] = -1000.0f;
-			alphaTest[1] = alphaRef;
+			alphaTest[1] = alphaRef - ALPHA_HALF_STEP;
 			break;
 		case ALPHAGREATER:
-			alphaTest[0] = alphaRef + ALPHAGREATER_STEP;
+			alphaTest[0] = alphaRef + ALPHA_HALF_STEP;
 			alphaTest[1] = 1000.0f;
 			break;
 		}
@@ -1192,15 +1192,15 @@ flushCache(void)
 			uniformState.alphaRefHigh = 1000.0f;
 			break;
 		case ALPHAGREATEREQUAL:
-			uniformState.alphaRefLow = alphaRef;
+			uniformState.alphaRefLow = alphaRef - ALPHA_HALF_STEP;
 			uniformState.alphaRefHigh = 1000.0f;
 			break;
 		case ALPHALESS:
 			uniformState.alphaRefLow = -1000.0f;
-			uniformState.alphaRefHigh = alphaRef;
+			uniformState.alphaRefHigh = alphaRef - ALPHA_HALF_STEP;
 			break;
 		case ALPHAGREATER:
-			uniformState.alphaRefLow = alphaRef + ALPHAGREATER_STEP;
+			uniformState.alphaRefLow = alphaRef + ALPHA_HALF_STEP;
 			uniformState.alphaRefHigh = 1000.0f;
 			break;
 		}
