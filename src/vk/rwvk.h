@@ -221,27 +221,6 @@ Raster *sceneCopy(void);
 // ones of the frame return it. nil if it can't
 Raster *sceneDistance(void);
 
-// eye adaptation: the current camera's frame metered on the gpu, the eye's level kept there and moved towards it by
-// dt. what's far brighter than it glares, what's far darker sinks into black.
-// once a frame, after the scene, before the 2d
-struct EyeAdaptParams
-{
-	float32 dt;	// seconds since the last frame
-	// the average luminance (0 to 1) the eye follows within
-	float32 minLuminance;
-	float32 maxLuminance;
-	float32 strength;	// EV more per EV past the ranges
-	float32 shadowRange;	// EV below the eye's level seen as they are
-	float32 highlightRange;	// and above
-	float32 maxBrighten;	// in EV
-	float32 maxDarken;
-	float32 darkTime;	// time constants in seconds, getting used to the dark
-	float32 brightTime;	// and to bright light
-	bool32 reset;	// starts adapted, as when turned on
-};
-bool32 eyeAdaptSupported(void);
-void eyeAdapt(const EyeAdaptParams *params);
-
 // the current camera's depth set aside and put back, so that what's drawn in between
 // can write depth that what's drawn after doesn't see
 bool32 saveDepth(void);

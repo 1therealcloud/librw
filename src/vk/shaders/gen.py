@@ -73,9 +73,6 @@ variants = [
 	("clouds_high_msaa_frag", "clouds.frag", ["-DHIGH", "-DMSAA"]),
 	("cloudsblend_frag", "cloudsblend.frag", []),
 	("cloudshadow_frag", "cloudshadow.frag", []),
-	# the eye's adaptation
-	("eyemeter_comp", "eyemeter.comp", []),
-	("eyeadapt_frag", "eyeadapt.frag", []),
 ]
 
 here = os.path.dirname(os.path.abspath(__file__))
