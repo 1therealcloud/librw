@@ -63,6 +63,9 @@ variants = [
 	# the scene copy's distance
 	("scenedist_frag", "scenedist.frag", []),
 	("scenedist_msaa_frag", "scenedist.frag", ["-DMSAA"]),
+	("scenedepth_frag", "scenedist.frag", ["-DVIEW_DEPTH"]),
+	("scenedepth_msaa_frag", "scenedist.frag", ["-DVIEW_DEPTH", "-DMSAA"]),
+	("scenelevels_comp", "scenelevels.comp", []),
 	# the cloud layer
 	("clouds_frag", "clouds.frag", []),
 	("clouds_msaa_frag", "clouds.frag", ["-DMSAA"]),

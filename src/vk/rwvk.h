@@ -209,15 +209,16 @@ void cloudsRender(bool32 high);
 // how much of the light from dir gets through the layer set to the camera, 1 without it
 float32 cloudsTransmittance(V3d dir);
 
-// a copy of what the current camera drew, for reflections in the next frame: its colour, and in alpha how
-// far it is from the camera, 10000 where there's nothing. a half float camera texture of the camera's
-// viewport, top row first, that stays librw's until the engine closes. once a frame, after the scene and
-// before the 2d. nil if it can't, it works without ray queries
+// a copy of what the current camera drew, for reflections in the next frame: its colour, and in alpha its depth
+// along the camera's view (gl's clip w), 10000 where there's nothing. its mip levels above the first are the
+// depth's hierarchy, each texel the nearest and farthest depth (red, green) of the viewport's pixels under it,
+// for texelFetch. a half float camera texture of the camera's viewport, top row first, that stays librw's until
+// the engine closes. once a frame, after the scene and before the 2d. nil if it can't, it works without ray queries
 bool32 sceneCopySupported(void);
 Raster *sceneCopy(void);
-// the same distance alone (no colour) in its only channel, red, of the current camera as it is now, for soft
-// particles: made by the frame's first call, after the opaque scene, the later ones of the frame return it. nil if
-// it can't
+// how far each pixel is from the camera (no colour), 10000 where there's nothing, in its only channel, red, of the
+// current camera as it is now, for soft particles: made by the frame's first call, after the opaque scene, the later
+// ones of the frame return it. nil if it can't
 Raster *sceneDistance(void);
 
 // eye adaptation: the current camera's frame metered on the gpu, the eye's level kept there and moved towards it by

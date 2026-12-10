@@ -1,0 +1,39 @@
+#version 450
+
+// a level of the scene copy's hierarchical depth, see sceneCopy in vkrt.cpp: each texel the nearest and the farthest
+// view depth (r, g) under it in the level below, the copy's alpha for the first. the last column and row also take
+// the odd one left over, so every level covers the whole viewport
+
+// keep in sync with LEVELS_GROUP_SIZE in vkrt.cpp
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D u_src;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_dst;
+
+layout(push_constant) uniform Push {
+	int u_first;	// the source is the copy itself
+};
+
+void
+main(void)
+{
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 dstSize = imageSize(u_dst);
+	if(any(greaterThanEqual(p, dstSize)))
+		return;
+	ivec2 last = imageSize(u_src) - 1;
+	ivec2 lo = p*2;
+	ivec2 hi = min(lo + 1, last);
+	if(p.x == dstSize.x - 1)
+		hi.x = last.x;
+	if(p.y == dstSize.y - 1)
+		hi.y = last.y;
+	vec2 range = vec2(3.0e38, 0.0);
+	for(int y = lo.y; y <= hi.y; y++)
+		for(int x = lo.x; x <= hi.x; x++){
+			vec4 t = imageLoad(u_src, ivec2(x, y));
+			vec2 r = u_first != 0 ? t.aa : t.rg;
+			range = vec2(min(range.x, r.x), max(range.y, r.y));
+		}
+	imageStore(u_dst, p, vec4(range, 0.0, 0.0));
+}

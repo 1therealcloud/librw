@@ -56,9 +56,10 @@ bool hasStencil(VkFormat fmt);
 void transitionRaster(VkCommandBuffer cmd, Raster *raster, VkImageLayout layout);
 bool32 resizeZbuffer(Raster *raster);
 // a camera texture with half float channels, rendered into and sampled. the resize keeps the raster,
-// it makes a new image when the size changed and returns 1 if it has one
-Raster *createFloatCameraTexture(int32 width, int32 height, bool32 single);
-bool32 resizeFloatCameraTexture(Raster *raster, int32 width, int32 height);
+// it makes a new image when the size changed and returns 1 if it has one. more than one of levels: up to that
+// many mip levels, that compute shaders write too
+Raster *createFloatCameraTexture(int32 width, int32 height, bool32 single, int32 levels);
+bool32 resizeFloatCameraTexture(Raster *raster, int32 width, int32 height, int32 levels);
 
 Raster *rasterCreate(Raster *raster);
 uint8 *rasterLock(Raster*, int32 level, int32 lockMode);

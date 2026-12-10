@@ -450,34 +450,35 @@ resizeZbuffer(Raster *raster)
 }
 
 // a camera texture with half float channels, librw's own (sceneCopy), or one (sceneDistance).
-// it's sampled and rendered into, blits fill its colour
+// it's sampled and rendered into, blits fill its colour. its levels, if more than one, are written as storage
 static bool
-createFloatImage(Raster *raster, bool32 single)
+createFloatImage(Raster *raster, bool32 single, int32 levels)
 {
 	VkRaster *natras = GETVKRASTEREXT(raster);
+	int32 maxLevels = calcNumMips(raster->width, raster->height);
 	natras->format = single ? VK_FORMAT_R16_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
 	natras->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 	natras->hasAlpha = !single;
 	natras->bpp = single ? 2 : 8;
 	natras->autogenMipmap = 0;
-	natras->numMips = 1;
+	natras->numMips = levels < 1 ? 1 : levels < maxLevels ? levels : maxLevels;
 	natras->fboMate = nil;
 	raster->stride = raster->width*natras->bpp;
 	raster->originalWidth = raster->width;
 	raster->originalHeight = raster->height;
 	raster->originalStride = raster->stride;
 	return createImage(raster, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-		VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+		VK_IMAGE_USAGE_TRANSFER_DST_BIT | (levels > 1 ? VK_IMAGE_USAGE_STORAGE_BIT : 0));
 }
 
 Raster*
-createFloatCameraTexture(int32 width, int32 height, bool32 single)
+createFloatCameraTexture(int32 width, int32 height, bool32 single, int32 levels)
 {
 	Raster *raster = Raster::create(width, height, 64, Raster::C8888 | Raster::CAMERATEXTURE | Raster::DONTALLOCATE,
 		PLATFORM_VULKAN);
 	if(raster == nil)
 		return nil;
-	if(!createFloatImage(raster, single)){
+	if(!createFloatImage(raster, single, levels)){
 		raster->destroy();
 		return nil;
 	}
@@ -486,7 +487,7 @@ createFloatCameraTexture(int32 width, int32 height, bool32 single)
 }
 
 bool32
-resizeFloatCameraTexture(Raster *raster, int32 width, int32 height)
+resizeFloatCameraTexture(Raster *raster, int32 width, int32 height, int32 levels)
 {
 	VkRaster *natras = GETVKRASTEREXT(raster);
 	if(natras->image && natras->imageWidth == width && natras->imageHeight == height)
@@ -496,7 +497,7 @@ resizeFloatCameraTexture(Raster *raster, int32 width, int32 height)
 	rasterReplaced(raster);
 	raster->width = width;
 	raster->height = height;
-	return createFloatImage(raster, natras->format == VK_FORMAT_R16_SFLOAT);
+	return createFloatImage(raster, natras->format == VK_FORMAT_R16_SFLOAT, levels);
 }
 
 #endif
