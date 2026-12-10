@@ -21,6 +21,13 @@ const float FORWARD = 0.7;
 const uint SCATTER_SUN = 1u;
 const uint SCATTER_LIGHTS = 2u;
 
+// the frame's 8-bit, a smooth glow over a dark sky bands in rings without this
+float
+Dither(ivec2 px)
+{
+	return fract(52.9829189*fract(dot(vec2(px), vec2(0.06711056, 0.00583715)))) - 0.5;
+}
+
 void
 main(void)
 {
@@ -65,7 +72,9 @@ main(void)
 	// a lot of the haze saturates softly
 	if(lights)
 		add += 1.0 - exp(-haze);
-	if(max(add.r, max(add.g, add.b)) < 1.0/255.0)
+	add += Dither(px)/255.0;
+	if(max(add.r, max(add.g, add.b)) < 0.5/255.0)
 		discard;
+	add = max(add, 0.0);
 	fragColor = vec4(add, 1.0);
 }
