@@ -9,7 +9,7 @@
 // from the camera's depth (rttrace.frag) and blends that onto the camera's pixels (rtshadow.frag).
 // meshes whose textures have alpha are tested by the rays: their textures get a slot in one
 // big descriptor array and each build writes a table of the geometries for the shader.
-// ssaoRender has the same passes without the rays, on any device (ssao.frag)
+// ssaoRender has the same passes without the rays, on any device (ssao.frag, gtao.frag)
 // with reflections (rtSetReflections) the table has every geometry, its texture and material colour, and the render
 // state's pipeline layout has the reflections' set and the textures' as sets 2 and 3 (rtreflect.glsl). rtRenderWet
 // traces the wet surfaces' from the depth (rtwet.frag) and blends them on (rtwetblend.frag)

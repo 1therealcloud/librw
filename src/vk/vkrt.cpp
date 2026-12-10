@@ -41,6 +41,8 @@ namespace vk {
 #include "shaders/spv/rttrace_msaa_frag.spv.inc"
 #include "shaders/spv/ssao_frag.spv.inc"
 #include "shaders/spv/ssao_msaa_frag.spv.inc"
+#include "shaders/spv/gtao_frag.spv.inc"
+#include "shaders/spv/gtao_msaa_frag.spv.inc"
 #include "shaders/spv/scenedist_frag.spv.inc"
 #include "shaders/spv/scenedist_msaa_frag.spv.inc"
 #include "shaders/spv/rtshadow_lights_frag.spv.inc"
@@ -427,10 +429,9 @@ static VkShaderModule shadowFrag;
 static VkShaderModule shadowFragMsaa;
 static VkShaderModule shadowFragLights;
 static VkShaderModule shadowFragLightsMsaa;
-static VkShaderModule ssaoFrag;
-static VkShaderModule ssaoFragMsaa;
+static VkShaderModule ssaoFrags[2][2];	// per SsaoMode, single sampled and multisampled depth
 static VkPipeline tracePipes[2];	// single sampled and multisampled depth
-static VkPipeline ssaoPipes[2];
+static VkPipeline ssaoPipes[2][2];
 static VkShaderModule cloudFrags[2][2];	// low and high, single sampled and multisampled depth
 static VkShaderModule cloudBlendFrag;
 static VkPipeline cloudPipes[2][2];
@@ -1513,8 +1514,11 @@ closeRt(void)
 	for(int32 i = 0; i < 2; i++){
 		if(tracePipes[i])
 			vkDestroyPipeline(dev, tracePipes[i], nil);
-		if(ssaoPipes[i])
-			vkDestroyPipeline(dev, ssaoPipes[i], nil);
+		for(int32 j = 0; j < 2; j++){
+			if(ssaoPipes[i][j])
+				vkDestroyPipeline(dev, ssaoPipes[i][j], nil);
+			ssaoPipes[i][j] = VK_NULL_HANDLE;
+		}
 		for(int32 j = 0; j < 2; j++){
 			if(cloudPipes[i][j])
 				vkDestroyPipeline(dev, cloudPipes[i][j], nil);
@@ -1529,7 +1533,6 @@ closeRt(void)
 		}
 		hazePipes[i] = VK_NULL_HANDLE;
 		tracePipes[i] = VK_NULL_HANDLE;
-		ssaoPipes[i] = VK_NULL_HANDLE;
 	}
 	if(cloudShadowPipe)
 		vkDestroyPipeline(dev, cloudShadowPipe, nil);
@@ -1568,12 +1571,13 @@ closeRt(void)
 	for(int32 i = 0; i < numShadowPipes; i++)
 		vkDestroyPipeline(dev, shadowPipes[i].pipeline, nil);
 	numShadowPipes = 0;
-	VkShaderModule *mods[23] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa,
-		&shadowFragLights, &shadowFragLightsMsaa, &ssaoFrag, &ssaoFragMsaa, &cloudFrags[0][0], &cloudFrags[0][1],
-		&cloudFrags[1][0], &cloudFrags[1][1], &cloudBlendFrag, &cloudShadowFrag,
+	VkShaderModule *mods[25] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa,
+		&shadowFragLights, &shadowFragLightsMsaa, &ssaoFrags[0][0], &ssaoFrags[0][1],
+		&ssaoFrags[1][0], &ssaoFrags[1][1], &cloudFrags[0][0], &cloudFrags[0][1], &cloudFrags[1][0], &cloudFrags[1][1],
+		&cloudBlendFrag, &cloudShadowFrag,
 		&scatterFrags[0], &scatterFrags[1], &sceneDistFrags[0], &sceneDistFrags[1], &wetFrags[0], &wetFrags[1],
 		&wetBlendFrags[0], &wetBlendFrags[1] };
-	for(int32 i = 0; i < 23; i++){
+	for(int32 i = 0; i < 25; i++){
 		if(*mods[i])
 			vkDestroyShaderModule(dev, *mods[i], nil);
 		*mods[i] = VK_NULL_HANDLE;
@@ -1825,8 +1829,10 @@ createShadowLayout(void)
 	    !createModule(rtwetblend_msaa_frag_spv, sizeof(rtwetblend_msaa_frag_spv), &wetBlendFrags[1])))
 		return 0;
 	return createModule(rtshadow_vert_spv, sizeof(rtshadow_vert_spv), &shadowVert) &&
-		createModule(ssao_frag_spv, sizeof(ssao_frag_spv), &ssaoFrag) &&
-		createModule(ssao_msaa_frag_spv, sizeof(ssao_msaa_frag_spv), &ssaoFragMsaa) &&
+		createModule(ssao_frag_spv, sizeof(ssao_frag_spv), &ssaoFrags[SSAO_SIMPLE][0]) &&
+		createModule(ssao_msaa_frag_spv, sizeof(ssao_msaa_frag_spv), &ssaoFrags[SSAO_SIMPLE][1]) &&
+		createModule(gtao_frag_spv, sizeof(gtao_frag_spv), &ssaoFrags[SSAO_GTAO][0]) &&
+		createModule(gtao_msaa_frag_spv, sizeof(gtao_msaa_frag_spv), &ssaoFrags[SSAO_GTAO][1]) &&
 		createModule(rtshadow_frag_spv, sizeof(rtshadow_frag_spv), &shadowFrag) &&
 		createModule(rtshadow_msaa_frag_spv, sizeof(rtshadow_msaa_frag_spv), &shadowFragMsaa) &&
 		createModule(clouds_frag_spv, sizeof(clouds_frag_spv), &cloudFrags[0][0]) &&
@@ -1944,12 +1950,12 @@ getHazePipeline(bool32 msaa)
 }
 
 static VkPipeline
-getSsaoPipeline(bool32 msaa)
+getSsaoPipeline(int32 mode, bool32 msaa)
 {
-	if(ssaoPipes[msaa] == VK_NULL_HANDLE)
-		ssaoPipes[msaa] = createPassPipeline(msaa ? ssaoFragMsaa : ssaoFrag, &TRACE_FORMAT, 1, VK_FORMAT_UNDEFINED, 1, BLEND_NONE,
-			shadowLayout);
-	return ssaoPipes[msaa];
+	if(ssaoPipes[mode][msaa] == VK_NULL_HANDLE)
+		ssaoPipes[mode][msaa] = createPassPipeline(ssaoFrags[mode][msaa], &TRACE_FORMAT, 1, VK_FORMAT_UNDEFINED, 1,
+			BLEND_NONE, shadowLayout);
+	return ssaoPipes[mode][msaa];
 }
 
 // alone: the distance alone's single channel, else the copy's alpha
@@ -3547,10 +3553,10 @@ viewLightBound(RtFrame *f, Camera *cam)
 	return bound;
 }
 
-// the half resolution pass, traced with rays or not, then its blend onto the camera's pixels. the traced one is
-// gathered over the frames first, the blend reads that, and the air's scattered light is added after
+// the half resolution pass, traced with rays or ssaoMode's estimator, then its blend onto the camera's pixels. the
+// traced one is gathered over the frames first, the blend reads that, and the air's scattered light is added after
 static void
-renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
+renderPasses(RtShadowPush *push, Camera *cam, bool32 rays, int32 ssaoMode)
 {
 	VkCommandBuffer cmd = vkGlobals.cmd;
 	VkPipeline shadow;
@@ -3571,7 +3577,7 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 		// a texel per 2x2 pixels
 		VkExtent2D half = { (uint32)(pass.rect.w+1)/2, (uint32)(pass.rect.h+1)/2 };
 		bool32 msaa = pass.samples > 1;
-		VkPipeline trace = rays ? getTracePipeline(msaa) : getSsaoPipeline(msaa);
+		VkPipeline trace = rays ? getTracePipeline(msaa) : getSsaoPipeline(ssaoMode, msaa);
 		shadow = getShadowPipeline(pass.colorFormat, pass.depthFormat, pass.samples,
 			push->numLights > 0 ? PIPE_LIGHTS : PIPE_SHADOW);
 		// optimisation: the lights' haze at half resolution, added with the sun's in one pass
@@ -3747,7 +3753,7 @@ rtRenderShadows(void)
 	push.lights[1] = (uint32)(lights >> 32);
 	push.numLights = f->numLights;
 	TracyVkZone(tracyCtx, vkGlobals.cmd, "rt shadows");
-	renderPasses(&push, cam, 1);
+	renderPasses(&push, cam, 1, 0);
 }
 
 /*
@@ -3877,21 +3883,23 @@ ssaoSupported(void)
 }
 
 void
-ssaoRender(float32 strength, float32 radius, float32 range)
+ssaoRender(int32 mode, float32 strength, float32 radius, float32 range)
 {
 	ZoneScopedN("ssaoRender");
-	if(!passesOpen || strength <= 0.0f)
+	if(!passesOpen || strength <= 0.0f || mode < SSAO_SIMPLE || mode > SSAO_GTAO)
 		return;
 	Camera *cam = (Camera*)engine->currentCamera;
 	RtShadowPush push;
 	if(cam == nil || !setShadowPush(&push, cam))
 		return;
 	push.sun[3] = 0.0f;
+	// no cloud shadow, only the traced shadows have it
+	push.cloudCover[0] = push.cloudCover[1] = 0.0f;
 	push.ao[0] = strength > 1.0f ? 1.0f : strength;
 	push.ao[1] = radius;
 	push.ao[2] = range;
 	TracyVkZone(tracyCtx, vkGlobals.cmd, "ssao");
-	renderPasses(&push, cam, 0);
+	renderPasses(&push, cam, 0, mode);
 }
 
 /*

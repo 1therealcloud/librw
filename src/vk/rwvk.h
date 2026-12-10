@@ -170,11 +170,15 @@ bool32 rtReflectionsReady(void);
 // wrapped at a whole number of rtwetblend.frag's RIPPLE_PERIOD
 void rtRenderWet(float32 wetness, float32 ripples, float32 time);
 
-// screen space ambient occlusion, for when there are no ray traced shadows: darkens what the
-// current camera drew where its depth shows it occluded, after the opaque scene. how dark the
-// fully occluded is, how far round it looks, and how far from the camera it fades out to
+// screen space ambient occlusion from the current camera's depth, after the opaque scene, before rtRenderShadows.
+// the estimator (SsaoMode), how dark the fully occluded is, how far round it looks, and how far it fades out to
+enum SsaoMode
+{
+	SSAO_SIMPLE,	// ssao.frag, depth samples on a spiral
+	SSAO_GTAO,	// gtao.frag, ground truth ao, better and about as fast
+};
 bool32 ssaoSupported(void);
-void ssaoRender(float32 strength, float32 radius, float32 range);
+void ssaoRender(int32 mode, float32 strength, float32 radius, float32 range);
 
 // pn triangles with adjacent edge normals: what render cbs draw with setupTessellation (rwvkpipe.h), the skin's
 // included, gets round silhouettes near the camera. only with the device's tessellation shaders

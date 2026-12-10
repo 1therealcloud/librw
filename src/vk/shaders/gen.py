@@ -57,6 +57,9 @@ variants = [
 	("rtwind_comp", "rtwind.comp", []),
 	("ssao_frag", "ssao.frag", []),
 	("ssao_msaa_frag", "ssao.frag", ["-DMSAA"]),
+	# the screen space occlusion's ground truth estimator
+	("gtao_frag", "gtao.frag", []),
+	("gtao_msaa_frag", "gtao.frag", ["-DMSAA"]),
 	# the scene copy's distance
 	("scenedist_frag", "scenedist.frag", []),
 	("scenedist_msaa_frag", "scenedist.frag", ["-DMSAA"]),
