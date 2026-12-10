@@ -109,8 +109,8 @@ void rtSetSun(const V3d *dir, float32 strength, float32 range);
 // up to range from the camera
 void rtSetAo(float32 strength, float32 radius, float32 range);
 // with the occlusion, how dark where the sky's hidden, 0 for none: under bridges, in tunnels
-// and alleys. length is how far its rays look for what hides it
-void rtSetSky(float32 strength, float32 length);
+// and alleys. length is how far its rays look for what hides it, it fades out up to range from the camera
+void rtSetSky(float32 strength, float32 length, float32 range);
 // the sky's colour the sun's shadows take, it lights them, by strength, 0 for none
 void rtSetSkyTint(const RGBAf *colour, float32 strength);
 // how big the sun and the lights are, their shadows soften away from what casts them: the sun's radius as

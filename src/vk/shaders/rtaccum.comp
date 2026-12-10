@@ -4,7 +4,7 @@
 // the ray traced half resolution pass gathered over the frames: the history, where this texel was last frame, mixed
 // with this frame's. the rays turn every frame, the history averages them. a history that isn't the same surface,
 // its distance from the last camera too different, is dropped, and it's kept within what's round the texel this
-// frame, so what moves or changes doesn't trail behind. optimisation: a compute pass, a group reads what's round
+// frame, its mean give or take its spread, so what moves or changes doesn't trail behind. optimisation: a compute pass, a group reads what's round
 // its texels once into a tile, and where a texel was is along the ray through its block's centre at its distance
 // (the trace's g), not from the depth
 
@@ -29,6 +29,9 @@ const int RING = 2;
 const int TILE = GROUP + 2*RING;
 shared vec4 s_trace[TILE*TILE];
 shared vec4 s_light[TILE*TILE];
+// how many spreads from the mean of what's round it the history may be. the least and the most kept a ray a texel's
+// noise wide open, the occlusion's above all, what moved trailed for a second
+const float CLIP = 1.25;
 
 void
 main(void)
@@ -51,23 +54,32 @@ main(void)
 	vec4 outLight = curLight;
 	if(u_camDelta.w != 0.0){
 		// what's round it this frame
-		vec4 lo = cur, hi = cur;
-		vec4 loLight = curLight, hiLight = curLight;
+		vec4 total = vec4(0.0), sq = vec4(0.0);
+		vec4 sumLight = vec4(0.0), sqLight = vec4(0.0);
 		for(int i = 0; i < 9; i++){
 			int t = local.x + i % 3 - 1 + (local.y + i / 3 - 1)*TILE;
-			lo = min(lo, s_trace[t]);
-			hi = max(hi, s_trace[t]);
-			loLight = min(loLight, s_light[t]);
-			hiLight = max(hiLight, s_light[t]);
+			total += s_trace[t];
+			sq += s_trace[t]*s_trace[t];
+			sumLight += s_light[t];
+			sqLight += s_light[t]*s_light[t];
 		}
+		vec4 mean = total/9.0;
+		vec4 spread = CLIP*sqrt(max(sq/9.0 - mean*mean, 0.0));
+		vec4 lo = mean - spread, hi = mean + spread;
+		vec4 meanLight = sumLight/9.0;
+		vec4 spreadLight = CLIP*sqrt(max(sqLight/9.0 - meanLight*meanLight, 0.0));
+		vec4 loLight = meanLight - spreadLight, hiLight = meanLight + spreadLight;
 		// the occlusion's over all its directions: a ray a texel, 3x3 holds only 9 of them, which can all miss where
 		// others hit, the history dropped all the time, grainy
-		float loAo = cur.b, hiAo = cur.b;
+		float sumAo = 0.0, sqAo = 0.0;
 		for(int i = 0; i < 25; i++){
 			float v = s_trace[local.x + i % 5 - 2 + (local.y + i / 5 - 2)*TILE].b;
-			loAo = min(loAo, v);
-			hiAo = max(hiAo, v);
+			sumAo += v;
+			sqAo += v*v;
 		}
+		float meanAo = sumAo/25.0;
+		float spreadAo = CLIP*sqrt(max(sqAo/25.0 - meanAo*meanAo, 0.0));
+		float loAo = meanAo - spreadAo, hiAo = meanAo + spreadAo;
 
 		// where it was, the sky far off
 		bool sky = cur.g >= SKY;

@@ -26,7 +26,7 @@ layout(push_constant) uniform Push
 	uint u_stage;	// the lights' blend's, rtshadow.frag. rtscatter.frag's what it adds
 	vec4 u_clouds;	// the cloud layer's drift, its bottom, its thickness
 	vec4 u_cloudCover;	// x its coverage, 0 without it, y how dark its shadow
-	vec4 u_sky;	// how dark where the sky's hidden, 0 for none, how far its rays look for what hides it
+	vec4 u_sky;	// how dark where the sky's hidden, 0 for none, how far its rays look for what hides it, the range it fades out to
 	vec4 u_skyTint;	// the sky's colour at a brightness of 1, w how much it tints the sun's shadows
 	vec4 u_frame;	// x the frame's number, it turns the rays, y the sun's radius (its tangent), z the lights', w how far the air scatters the sun
 	vec4 u_scatter;	// the sun's colour the air scatters, w how dense the air is, 0 for none

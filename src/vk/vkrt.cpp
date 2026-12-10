@@ -2232,11 +2232,12 @@ rtSetAo(float32 strength, float32 radius, float32 range)
 }
 
 void
-rtSetSky(float32 strength, float32 length)
+rtSetSky(float32 strength, float32 length, float32 range)
 {
 	skyParams[0] = strength < 0.0f ? 0.0f : strength > 1.0f ? 1.0f : strength;
 	skyParams[1] = length;
-	skyParams[2] = skyParams[3] = 0.0f;
+	skyParams[2] = range;
+	skyParams[3] = 0.0f;
 }
 
 void

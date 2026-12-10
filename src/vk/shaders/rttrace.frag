@@ -234,11 +234,14 @@ main(void)
 	// see-through leaves and fences, don't occlude
 	float open = 1.0;
 	float aoAmount = u_ao.x > 0.0 ? 1.0 - smoothstep(0.75*u_ao.z, u_ao.z, dist) : 0.0;
+	// the sky's hidden much further off than the occlusion's range: faded with it a tunnel was lit past it, as
+	// the sun's shadow alone is faint
+	float skyAmount = u_ao.x > 0.0 && u_sky.x > 0.0 ? 1.0 - smoothstep(0.8*u_sky.z, u_sky.z, dist) : 0.0;
 	Lights ls = Lights(u_lights);
+	int first = ((block.x & 3) + (block.y & 3)*4) ^ (int(u_frame.x)*AO_SWAP & 15);
+	// the same turn over the block, so its directions stay spread
+	vec2 turn = vec2(Noise(block >> 2, 2.0), Noise(block >> 2, 3.0));
 	if(aoAmount > 0.0){
-		int first = ((block.x & 3) + (block.y & 3)*4) ^ (int(u_frame.x)*AO_SWAP & 15);
-		// the same turn over the block, so its directions stay spread
-		vec2 turn = vec2(Noise(block >> 2, 2.0), Noise(block >> 2, 3.0));
 		float r = min(PED_AO_RADIUS, u_ao.y);
 		// optimisation: the skinned ones' rays only where they can reach one
 		bool skins = NearSkin(ls, origin, r);
@@ -261,19 +264,18 @@ main(void)
 			occlusion = max(occlusion, peds/float(PED_AO_RAYS));
 		}
 		open = 1.0 - occlusion*aoAmount;
-
-		// how much of the sky it sees: a longer ray up, between the normal and straight up, a wall's looks out from
-		// it. under bridges, in tunnels and alleys it's darker, in the open as it was. it goes with the occlusion,
-		// at most as dark as its strength. the peds don't hide it, as they hardly occlude
-		if(u_sky.x > 0.0){
-			vec3 axis = n + vec3(0.0, 0.0, 1.0);
-			axis = dot(axis, axis) > 0.01 ? normalize(axis) : n;
-			float t = TraceMask(origin, HemisphereDirection(first, 16, axis, turn), u_sky.y,
-				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_RIGID)/u_sky.y;
-			float hidden = (1.0 - t*t)*aoAmount;
-			float dark = 1.0 - (1.0 - (1.0 - open)*u_ao.x)*(1.0 - hidden*u_sky.x);
-			open = max(1.0 - dark/u_ao.x, 0.0);
-		}
+	}
+	// how much of the sky it sees: a longer ray up, between the normal and straight up, a wall's looks out from
+	// it. under bridges, in tunnels and alleys it's darker, in the open as it was. it goes with the occlusion,
+	// at most as dark as its strength. the peds don't hide it, as they hardly occlude
+	if(skyAmount > 0.0){
+		vec3 axis = n + vec3(0.0, 0.0, 1.0);
+		axis = dot(axis, axis) > 0.01 ? normalize(axis) : n;
+		float t = TraceMask(origin, HemisphereDirection(first, 16, axis, turn), u_sky.y,
+			gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_RIGID)/u_sky.y;
+		float hidden = (1.0 - t*t)*skyAmount;
+		float dark = 1.0 - (1.0 - (1.0 - open)*u_ao.x)*(1.0 - hidden*u_sky.x);
+		open = max(1.0 - dark/u_ao.x, 0.0);
 	}
 	fragData = vec4(lit, dist, open, clouds);
 

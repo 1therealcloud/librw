@@ -4,8 +4,8 @@
 // the half resolution shadow, occlusion and lights (LIGHTS) of rttrace.frag on the camera's pixels: what's there
 // is scaled by the alpha, less where the sun doesn't reach, by the stencil shadows' strength, and where it's
 // occluded, and lit by the colour. the traced blocks around a pixel are weighted by how close their distance is
-// to the pixel's, so edges don't bleed: the shadow's and the lights' 2x2 bilinearly, the occlusion's 4x4, a whole
-// block of its directions, evenly
+// to the pixel's, so edges don't bleed, 4x4 of them: the shadow's and the lights' by a tent twice the bilinear's
+// width, 2x2 left their rays' noise as a grid, the occlusion's evenly, a whole block of its directions
 
 #include "rtcommon.glsl"
 
@@ -32,26 +32,30 @@ main(void)
 	vec2 f = h - vec2(h0);
 	ivec2 last = (u_rect.zw + 1)/2 - 1;
 	float tolerance = 0.02*dist + 0.05;
-	// the sun and the lights bilinearly
 	float lit = 0.0;
 	float clouds = 0.0;
 	vec3 light = vec3(0.0);
 	float sum = 0.0;
-	// optimisation: the occlusion's 4x4 reads these again
-	vec2 mid[4];
-	for(int i = 0; i < 4; i++){
-		ivec2 o = ivec2(i & 1, i >> 1);
-		ivec2 t = clamp(h0 + o, ivec2(0), last);
+	float open = 0.0;
+	float aoSum = 0.0;
+	// the tent's weights along each axis, for the texels at -1 to 2 from h0
+	vec4 tx = vec4(1.0 - f.x, 2.0 - f.x, 1.0 + f.x, f.x)*0.5;
+	vec4 ty = vec4(1.0 - f.y, 2.0 - f.y, 1.0 + f.y, f.y)*0.5;
+	for(int i = 0; i < 16; i++){
+		ivec2 o = ivec2(i & 3, i >> 2);
+		ivec2 t = clamp(h0 + o - 1, ivec2(0), last);
 		vec4 v = texelFetch(u_trace, t, 0);
-		mid[i] = v.gb;
-		vec2 b = mix(1.0 - f, f, vec2(o));
-		float w = b.x*b.y/(tolerance + abs(v.g - dist));
+		float d = abs(v.g - dist)/tolerance;
+		float near = 1.0/(1.0 + d*d);
+		float w = tx[o.x]*ty[o.y]*near;
 		lit += v.r*w;
 		clouds += v.a*w;
 #ifdef LIGHTS
 		light += texelFetch(u_light, t, 0).rgb*w;
 #endif
 		sum += w;
+		open += v.b*near;
+		aoSum += near;
 	}
 	lit = sum > 0.0 ? lit/sum : 1.0;
 	clouds = sum > 0.0 ? clouds/sum : 1.0;
@@ -59,22 +63,7 @@ main(void)
 	// optimisation: the later stages only where the first's not enough
 	if(u_stage > 0u && max(light.r, max(light.g, light.b)) <= 1.0)
 		discard;
-	// the occlusion over the 4x4 block
-	float open = 1.0;
-	if(u_ao.x > 0.0){
-		open = 0.0;
-		float aoSum = 0.0;
-		for(int i = 0; i < 16; i++){
-			ivec2 o = ivec2(i & 3, i >> 2) - 1;
-			bool inMid = all(greaterThanEqual(o, ivec2(0))) && all(lessThanEqual(o, ivec2(1)));
-			vec2 v = inMid ? mid[o.x + o.y*2] : texelFetch(u_trace, clamp(h0 + o, ivec2(0), last), 0).gb;
-			float d = abs(v.x - dist)/tolerance;
-			float w = 1.0/(1.0 + d*d);
-			open += v.y*w;
-			aoSum += w;
-		}
-		open = aoSum > 0.0 ? open/aoSum : 1.0;
-	}
+	open = u_ao.x > 0.0 && aoSum > 0.0 ? open/aoSum : 1.0;
 	// both darken what's under them, the lights add to it
 	// under a cloud there's no sun for the casters to shadow
 	float shadow = (1.0 - lit)*u_sun.w*clouds;
