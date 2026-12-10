@@ -84,6 +84,8 @@ AlphaKeeps(uint geometry, uint tri, vec2 b)
 // the instances' masks, vkrt.cpp's: the rigid ones and the skinned ones, the peds
 const uint MASK_RIGID = 0x01u;
 const uint MASK_SKINNED = 0x02u;
+// how far the peds occlude, less than the rest: their thin legs, a ray each way, streaked a star round their feet
+const float PED_AO_RADIUS = 0.6;
 
 // opaque ones commit by themselves. only the instances in mask
 float
@@ -199,16 +201,19 @@ main(void)
 		int first = (block.x & 3) + (block.y & 3)*4;
 		float occlusion = 0.0;
 		for(int i = 0; i < AO_RAYS; i++){
-			float t = Trace(origin, AoDirection(first + i*16, n), u_ao.y,
-				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT)/u_ao.y;
-			occlusion += 1.0 - t*t;
+			vec3 dir = AoDirection(first + i*16, n);
+			float t = TraceMask(origin, dir, u_ao.y,
+				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_RIGID)/u_ao.y;
+			float r = min(PED_AO_RADIUS, u_ao.y);
+			float tp = TraceMask(origin, dir, r,
+				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, MASK_SKINNED)/r;
+			occlusion += max(1.0 - t*t, 1.0 - tp*tp);
 		}
 		open = 1.0 - occlusion/float(AO_RAYS)*aoAmount;
 
 		// how much of the sky it sees: a longer ray up, between the normal and straight up, a wall's looks out from
 		// it. under bridges, in tunnels and alleys it's darker, in the open as it was. it goes with the occlusion,
-		// at most as dark as its strength. the peds don't hide it: their thin legs, a long ray each way, streaked a
-		// star round their feet
+		// at most as dark as its strength. the peds don't hide it, as they hardly occlude
 		if(u_sky.x > 0.0){
 			vec3 axis = n + vec3(0.0, 0.0, 1.0);
 			axis = dot(axis, axis) > 0.01 ? normalize(axis) : n;
