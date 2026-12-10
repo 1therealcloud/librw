@@ -82,6 +82,12 @@ void rtBuild(void);
 // after the opaque scene, it traces from the depth buffer. needs this frame's rtBuild
 void rtRenderShadows(void);
 
+// screen space ambient occlusion, for when there are no ray traced shadows: darkens what the
+// current camera drew where its depth shows it occluded, after the opaque scene. how dark the
+// fully occluded is, how far round it looks, and how far from the camera it fades out to
+bool32 ssaoSupported(void);
+void ssaoRender(float32 strength, float32 radius, float32 range);
+
 // the current camera's depth set aside and put back, so that what's drawn in between
 // can write depth that what's drawn after doesn't see
 bool32 saveDepth(void);

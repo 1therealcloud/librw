@@ -36,6 +36,8 @@ namespace vk {
 #include "shaders/spv/rtshadow_vert.spv.inc"
 #include "shaders/spv/rttrace_frag.spv.inc"
 #include "shaders/spv/rttrace_msaa_frag.spv.inc"
+#include "shaders/spv/ssao_frag.spv.inc"
+#include "shaders/spv/ssao_msaa_frag.spv.inc"
 #include "shaders/spv/rtshadow_frag.spv.inc"
 #include "shaders/spv/rtshadow_msaa_frag.spv.inc"
 
@@ -261,7 +263,12 @@ static VkShaderModule traceFrag;
 static VkShaderModule traceFragMsaa;
 static VkShaderModule shadowFrag;
 static VkShaderModule shadowFragMsaa;
+static VkShaderModule ssaoFrag;
+static VkShaderModule ssaoFragMsaa;
 static VkPipeline tracePipes[2];	// single sampled and multisampled depth
+static VkPipeline ssaoPipes[2];
+// the passes over the camera's depth, the ray traced ones too with ray queries
+static bool32 passesOpen;
 static RtShadowPipe shadowPipes[MAX_SHADOW_PIPES];
 static int32 numShadowPipes;
 
@@ -1120,8 +1127,12 @@ closeRt(void)
 	for(int32 i = 0; i < 2; i++){
 		if(tracePipes[i])
 			vkDestroyPipeline(dev, tracePipes[i], nil);
+		if(ssaoPipes[i])
+			vkDestroyPipeline(dev, ssaoPipes[i], nil);
 		tracePipes[i] = VK_NULL_HANDLE;
+		ssaoPipes[i] = VK_NULL_HANDLE;
 	}
+	passesOpen = 0;
 	if(texturePool)
 		vkDestroyDescriptorPool(dev, texturePool, nil);
 	if(textureSetLayout)
@@ -1149,8 +1160,9 @@ closeRt(void)
 	for(int32 i = 0; i < numShadowPipes; i++)
 		vkDestroyPipeline(dev, shadowPipes[i].pipeline, nil);
 	numShadowPipes = 0;
-	VkShaderModule *mods[5] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa };
-	for(int32 i = 0; i < 5; i++){
+	VkShaderModule *mods[7] = { &shadowVert, &traceFrag, &traceFragMsaa, &shadowFrag, &shadowFragMsaa,
+		&ssaoFrag, &ssaoFragMsaa };
+	for(int32 i = 0; i < 7; i++){
 		if(*mods[i])
 			vkDestroyShaderModule(dev, *mods[i], nil);
 		*mods[i] = VK_NULL_HANDLE;
@@ -1257,10 +1269,12 @@ createSampler(VkFilter filter, VkSamplerAddressMode address, VkSampler *sampler)
 	return 1;
 }
 
-// the shadow passes' pipelines are made for the targets they draw to
+// the shadow passes' pipelines are made for the targets they draw to. without ray queries there's
+// only the depth and the half resolution image, for the ssao
 static bool32
 createShadowLayout(void)
 {
+	bool32 rays = vkGlobals.rayQuery;
 	if(!createSampler(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &shadowSampler) ||
 	   !createSampler(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT, &alphaSampler))
 		return 0;
@@ -1273,27 +1287,32 @@ createShadowLayout(void)
 		VK_DESCRIPTOR_TYPE_SAMPLER	// SHADOW_BINDING_SAMPLER
 	};
 	VkDescriptorSetLayoutBinding binds[NUM_SHADOW_BINDINGS] = {};
+	uint32 numBinds = 0;
 	for(int32 i = 0; i < NUM_SHADOW_BINDINGS; i++){
-		binds[i].binding = i;
-		binds[i].descriptorType = types[i];
-		binds[i].descriptorCount = 1;
-		binds[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		if(!rays && i != SHADOW_BINDING_DEPTH && i != SHADOW_BINDING_TRACE)
+			continue;
+		VkDescriptorSetLayoutBinding *b = &binds[numBinds++];
+		b->binding = i;
+		b->descriptorType = types[i];
+		b->descriptorCount = 1;
+		b->stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		if(i == SHADOW_BINDING_SAMPLER)
+			b->pImmutableSamplers = &alphaSampler;
 	}
-	binds[SHADOW_BINDING_SAMPLER].pImmutableSamplers = &alphaSampler;
 	VkDescriptorSetLayoutCreateInfo sinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-	sinfo.bindingCount = NUM_SHADOW_BINDINGS;
+	sinfo.bindingCount = numBinds;
 	sinfo.pBindings = binds;
 	if(vkCreateDescriptorSetLayout(vkGlobals.device, &sinfo, nil, &shadowSetLayout) != VK_SUCCESS){
 		shadowSetLayout = VK_NULL_HANDLE;
 		return 0;
 	}
-	if(!createTextureSet())
+	if(rays && !createTextureSet())
 		return 0;
 
 	VkDescriptorSetLayout sets[2] = { shadowSetLayout, textureSetLayout };
 	VkPushConstantRange push = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(RtShadowPush) };
 	VkPipelineLayoutCreateInfo linfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-	linfo.setLayoutCount = 2;
+	linfo.setLayoutCount = rays ? 2 : 1;
 	linfo.pSetLayouts = sets;
 	linfo.pushConstantRangeCount = 1;
 	linfo.pPushConstantRanges = &push;
@@ -1302,9 +1321,13 @@ createShadowLayout(void)
 		return 0;
 	}
 
+	if(rays &&
+	   (!createModule(rttrace_frag_spv, sizeof(rttrace_frag_spv), &traceFrag) ||
+	    !createModule(rttrace_msaa_frag_spv, sizeof(rttrace_msaa_frag_spv), &traceFragMsaa)))
+		return 0;
 	return createModule(rtshadow_vert_spv, sizeof(rtshadow_vert_spv), &shadowVert) &&
-		createModule(rttrace_frag_spv, sizeof(rttrace_frag_spv), &traceFrag) &&
-		createModule(rttrace_msaa_frag_spv, sizeof(rttrace_msaa_frag_spv), &traceFragMsaa) &&
+		createModule(ssao_frag_spv, sizeof(ssao_frag_spv), &ssaoFrag) &&
+		createModule(ssao_msaa_frag_spv, sizeof(ssao_msaa_frag_spv), &ssaoFragMsaa) &&
 		createModule(rtshadow_frag_spv, sizeof(rtshadow_frag_spv), &shadowFrag) &&
 		createModule(rtshadow_msaa_frag_spv, sizeof(rtshadow_msaa_frag_spv), &shadowFragMsaa);
 }
@@ -1383,6 +1406,14 @@ getTracePipeline(bool32 msaa)
 }
 
 static VkPipeline
+getSsaoPipeline(bool32 msaa)
+{
+	if(ssaoPipes[msaa] == VK_NULL_HANDLE)
+		ssaoPipes[msaa] = createPassPipeline(msaa ? ssaoFragMsaa : ssaoFrag, TRACE_FORMAT, 1, 0);
+	return ssaoPipes[msaa];
+}
+
+static VkPipeline
 getShadowPipeline(VkFormat format, uint32 samples)
 {
 	for(int32 i = 0; i < numShadowPipes; i++)
@@ -1400,6 +1431,36 @@ getShadowPipeline(VkFormat format, uint32 samples)
 	return pipeline;
 }
 
+// the passes over the camera's depth
+static bool32
+startPasses(void)
+{
+	VkPhysicalDeviceProperties props;
+	vkGetPhysicalDeviceProperties(vkGlobals.physDevice, &props);
+	// more than the 128 every device has
+	if(props.limits.maxPushConstantsSize < sizeof(RtShadowPush) || !createShadowLayout())
+		return 0;
+	bool32 rays = vkGlobals.rayQuery;
+	for(int32 i = 0; i < vkGlobals.numFrames; i++){
+		RtFrame *f = &rtFrames[i];
+		VkDescriptorPoolSize sizes[4] = {
+			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2*MAX_SHADOW_SETS },
+			{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, MAX_SHADOW_SETS },
+			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2*MAX_SHADOW_SETS },
+			{ VK_DESCRIPTOR_TYPE_SAMPLER, MAX_SHADOW_SETS }
+		};
+		VkDescriptorPoolCreateInfo pinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+		pinfo.maxSets = MAX_SHADOW_SETS;
+		pinfo.poolSizeCount = rays ? 4 : 1;
+		pinfo.pPoolSizes = sizes;
+		if(vkCreateDescriptorPool(vkGlobals.device, &pinfo, nil, &f->shadowPool) != VK_SUCCESS){
+			f->shadowPool = VK_NULL_HANDLE;
+			return 0;
+		}
+	}
+	return 1;
+}
+
 static bool32
 startRt(void)
 {
@@ -1410,13 +1471,9 @@ startRt(void)
 	scratchAlign = asProps.minAccelerationStructureScratchOffsetAlignment;
 	if(scratchAlign < 1)
 		scratchAlign = 1;
-	// more than the 128 every device has
-	if(props.properties.limits.maxPushConstantsSize < sizeof(RtShadowPush))
-		return 0;
 
 	if(!createComputePipeline(rtskin_comp_spv, sizeof(rtskin_comp_spv), sizeof(RtSkinPush), &skinLayout, &skinPipeline) ||
-	   !createComputePipeline(rtwind_comp_spv, sizeof(rtwind_comp_spv), sizeof(RtWindPush), &windLayout, &windPipeline) ||
-	   !createShadowLayout())
+	   !createComputePipeline(rtwind_comp_spv, sizeof(rtwind_comp_spv), sizeof(RtWindPush), &windLayout, &windPipeline))
 		return 0;
 
 	for(int32 i = 0; i < vkGlobals.numFrames; i++){
@@ -1426,20 +1483,6 @@ startRt(void)
 		   !reserveHost(f, MIN_HOST_SIZE))
 			return 0;
 		f->hostPos = 0;
-		VkDescriptorPoolSize sizes[4] = {
-			{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, MAX_SHADOW_SETS },
-			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3*MAX_SHADOW_SETS },
-			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2*MAX_SHADOW_SETS },
-			{ VK_DESCRIPTOR_TYPE_SAMPLER, MAX_SHADOW_SETS }
-		};
-		VkDescriptorPoolCreateInfo pinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-		pinfo.maxSets = MAX_SHADOW_SETS;
-		pinfo.poolSizeCount = 4;
-		pinfo.pPoolSizes = sizes;
-		if(vkCreateDescriptorPool(vkGlobals.device, &pinfo, nil, &f->shadowPool) != VK_SUCCESS){
-			f->shadowPool = VK_NULL_HANDLE;
-			return 0;
-		}
 	}
 	return 1;
 }
@@ -1447,14 +1490,23 @@ startRt(void)
 void
 openRt(void)
 {
-	if(!vkGlobals.rayQuery)
-		return;
 	rtEpoch++;
-	if(!startRt()){
-		RWERROR((ERR_GENERAL, "ray tracing setup failed, no ray traced shadows"));
-		closeRt();
-		vkGlobals.rayQuery = 0;
+	if(startPasses() && (!vkGlobals.rayQuery || startRt())){
+		passesOpen = 1;
+		return;
 	}
+	closeRt();
+	if(vkGlobals.rayQuery){
+		RWERROR((ERR_GENERAL, "ray tracing setup failed, no ray traced shadows"));
+		// the ssao without it
+		vkGlobals.rayQuery = 0;
+		if(startPasses()){
+			passesOpen = 1;
+			return;
+		}
+		closeRt();
+	}
+	RWERROR((ERR_GENERAL, "no passes over the depth, no ambient occlusion"));
 }
 
 /*
@@ -1464,7 +1516,7 @@ openRt(void)
 void
 rtNewFrame(void)
 {
-	if(!vkGlobals.rayQuery)
+	if(!passesOpen)
 		return;
 	frameSerial++;
 	// the frame slot's last passes are done
@@ -2238,8 +2290,9 @@ setPassPush(RtShadowPush *push, DepthReadPass *pass)
 	}
 }
 
+// rays: the ray traced passes' bindings too
 static VkDescriptorSet
-allocShadowSet(RtFrame *f, VkImageView depthView)
+allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays)
 {
 	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	ainfo.descriptorPool = f->shadowPool;
@@ -2263,55 +2316,52 @@ allocShadowSet(RtFrame *f, VkImageView depthView)
 	trace.sampler = shadowSampler;
 	trace.imageView = traceImage.view;
 	trace.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	// all but the sampler
+	// all but the sampler, the depth and the trace first
 	VkWriteDescriptorSet w[SHADOW_BINDING_SAMPLER] = {};
+	static const uint32 bindings[SHADOW_BINDING_SAMPLER] = {
+		SHADOW_BINDING_DEPTH, SHADOW_BINDING_TRACE, SHADOW_BINDING_TLAS, SHADOW_BINDING_GEOMETRIES
+	};
 	for(int32 i = 0; i < SHADOW_BINDING_SAMPLER; i++){
 		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		w[i].dstSet = set;
-		w[i].dstBinding = i;
+		w[i].dstBinding = bindings[i];
 		w[i].descriptorCount = 1;
 	}
-	w[SHADOW_BINDING_TLAS].pNext = &as;
-	w[SHADOW_BINDING_TLAS].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-	w[SHADOW_BINDING_DEPTH].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	w[SHADOW_BINDING_DEPTH].pImageInfo = &depth;
-	w[SHADOW_BINDING_GEOMETRIES].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	w[SHADOW_BINDING_GEOMETRIES].pBufferInfo = &geometries;
-	w[SHADOW_BINDING_TRACE].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	w[SHADOW_BINDING_TRACE].pImageInfo = &trace;
-	vkUpdateDescriptorSets(vkGlobals.device, SHADOW_BINDING_SAMPLER, w, 0, nil);
+	w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w[0].pImageInfo = &depth;
+	w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w[1].pImageInfo = &trace;
+	w[2].pNext = &as;
+	w[2].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+	w[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	w[3].pBufferInfo = &geometries;
+	vkUpdateDescriptorSets(vkGlobals.device, rays ? 4 : 2, w, 0, nil);
 	return set;
 }
 
-void
-rtRenderShadows(void)
+// the half resolution pass, traced with rays or not, then its blend onto the camera's pixels
+static void
+renderPasses(RtShadowPush *push, Camera *cam, bool32 rays)
 {
-	ZoneScopedN("rtRenderShadows");
-	// rays only through this frame's tlas
-	if(!vkGlobals.rayQuery || (sunDir[3] <= 0.0f && aoParams[0] <= 0.0f) || builtSerial != frameSerial)
-		return;
-	Camera *cam = (Camera*)engine->currentCamera;
-	RtShadowPush push;
-	if(cam == nil || !setShadowPush(&push, cam))
-		return;
 	VkCommandBuffer cmd = vkGlobals.cmd;
-	TracyVkZone(tracyCtx, cmd, "rt shadows");
 	VkPipeline shadow;
 	{
-		// the camera's pass ends for its depth to be read, then the trace
-		TracyVkZone(tracyCtx, cmd, "rt trace");
+		// the camera's pass ends for its depth to be read, then the half resolution one
+		TracyVkZone(tracyCtx, cmd, "depth pass half res");
 		DepthReadPass pass;
 		if(!beginDepthReadPass(&pass))
 			return;
-		setPassPush(&push, &pass);
+		setPassPush(push, &pass);
+		// pixels per unit at a distance of 1
+		push->ao[3] = fabsf(cam->devProj.up.y)*pass.rect.h*0.5f;
 		RtFrame *f = &rtFrames[vkGlobals.frame];
 		// a texel per 2x2 pixels
 		VkExtent2D half = { (uint32)(pass.rect.w+1)/2, (uint32)(pass.rect.h+1)/2 };
-		VkPipeline trace = getTracePipeline(pass.samples > 1);
+		VkPipeline trace = rays ? getTracePipeline(pass.samples > 1) : getSsaoPipeline(pass.samples > 1);
 		shadow = getShadowPipeline(pass.colorFormat, pass.samples);
 		VkDescriptorSet set = VK_NULL_HANDLE;
 		if(trace && shadow && reserveTraceImage(half.width, half.height))
-			set = allocShadowSet(f, pass.depthView);
+			set = allocShadowSet(f, pass.depthView, rays);
 		if(set == VK_NULL_HANDLE){
 			endDepthReadPass(0);
 			return;
@@ -2336,8 +2386,8 @@ rtRenderShadows(void)
 		vkCmdSetScissor(cmd, 0, 1, &sc);
 		VkDescriptorSet sets[2] = { set, textureSet };
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, trace);
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowLayout, 0, 2, sets, 0, nil);
-		vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowLayout, 0, rays ? 2 : 1, sets, 0, nil);
+		vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*push), push);
 		vkCmdDraw(cmd, 3, 1, 0, 0);
 		vkCmdEndRendering(cmd);
 		transitionImage(cmd, traceImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -2347,7 +2397,7 @@ rtRenderShadows(void)
 
 	beginDepthReadColor();
 	{
-		TracyVkZone(tracyCtx, cmd, "rt shadow");
+		TracyVkZone(tracyCtx, cmd, "depth pass blend");
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow);
 		vkCmdDraw(cmd, 3, 1, 0, 0);
 	}
@@ -2356,6 +2406,44 @@ rtRenderShadows(void)
 	endDepthReadPass(1);
 }
 
+void
+rtRenderShadows(void)
+{
+	ZoneScopedN("rtRenderShadows");
+	// rays only through this frame's tlas
+	if(!vkGlobals.rayQuery || (sunDir[3] <= 0.0f && aoParams[0] <= 0.0f) || builtSerial != frameSerial)
+		return;
+	Camera *cam = (Camera*)engine->currentCamera;
+	RtShadowPush push;
+	if(cam == nil || !setShadowPush(&push, cam))
+		return;
+	TracyVkZone(tracyCtx, vkGlobals.cmd, "rt shadows");
+	renderPasses(&push, cam, 1);
+}
+
+bool32
+ssaoSupported(void)
+{
+	return passesOpen;
+}
+
+void
+ssaoRender(float32 strength, float32 radius, float32 range)
+{
+	ZoneScopedN("ssaoRender");
+	if(!passesOpen || strength <= 0.0f)
+		return;
+	Camera *cam = (Camera*)engine->currentCamera;
+	RtShadowPush push;
+	if(cam == nil || !setShadowPush(&push, cam))
+		return;
+	push.sun[3] = 0.0f;
+	push.ao[0] = strength > 1.0f ? 1.0f : strength;
+	push.ao[1] = radius;
+	push.ao[2] = range;
+	TracyVkZone(tracyCtx, vkGlobals.cmd, "ssao");
+	renderPasses(&push, cam, 0);
+}
 }
 }
 

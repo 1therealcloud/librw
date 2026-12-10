@@ -1134,8 +1134,8 @@ updateMsaa(void)
 		return;
 	vkGlobals.msaaSamples = samples;
 	vkGlobals.msaaExtent = vkGlobals.extent;
-	// ray traced shadows sample the depth
-	bool32 readDepth = vkGlobals.rayQuery && vkGlobals.props.limits.sampledImageDepthSampleCounts & samples;
+	// the passes over it, the ray traced shadows and the ssao, sample the depth
+	bool32 readDepth = (vkGlobals.props.limits.sampledImageDepthSampleCounts & samples) != 0;
 	if(!createMsaaImage(vkGlobals.colorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
 	                    VK_IMAGE_ASPECT_COLOR_BIT, &vkGlobals.msaaColor, &vkGlobals.msaaColorAlloc,
 	                    &vkGlobals.msaaColorView) ||

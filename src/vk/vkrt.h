@@ -8,7 +8,8 @@
 // the top level one is built per frame in flight. rtRenderShadows traces it once per 2x2 pixels
 // from the camera's depth (rttrace.frag) and blends that onto the camera's pixels (rtshadow.frag).
 // meshes whose textures have alpha are tested by the rays: their textures get a slot in one
-// big descriptor array and each build writes a table of the geometries for the shader
+// big descriptor array and each build writes a table of the geometries for the shader.
+// ssaoRender has the same passes without the rays, on any device (ssao.frag)
 
 namespace rw {
 namespace vk {
@@ -18,7 +19,7 @@ namespace vk {
 struct RtBlas;
 
 void registerRtPlugin(void);
-// with ray queries, turns them off if anything fails
+// the passes over the depth, with ray queries the ray tracing too: turns them off if anything fails
 void openRt(void);
 void closeRt(void);
 void rtNewFrame(void);	// by beginFrame

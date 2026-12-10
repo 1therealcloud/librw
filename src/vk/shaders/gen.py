@@ -37,6 +37,8 @@ variants = [
 	("rtshadow_msaa_frag", "rtshadow.frag", ["-DMSAA"]),
 	("rtskin_comp", "rtskin.comp", []),
 	("rtwind_comp", "rtwind.comp", []),
+	("ssao_frag", "ssao.frag", []),
+	("ssao_msaa_frag", "ssao.frag", ["-DMSAA"]),
 ]
 
 here = os.path.dirname(os.path.abspath(__file__))

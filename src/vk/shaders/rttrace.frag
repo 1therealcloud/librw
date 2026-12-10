@@ -5,8 +5,8 @@
 #extension GL_GOOGLE_include_directive : require
 
 // the sun's shadow and the ambient occlusion at half resolution, for one pixel of each 2x2 block of the camera's
-// depth: its nearest or, in a checkerboard, its farthest, so both sides of an edge get traced. r is how lit it
-// is, g the distance from the camera that rtshadow.frag upsamples by, b how unoccluded it is
+// depth (BlockPixel). r is how lit it is, g the distance from the camera that rtshadow.frag upsamples by, b how
+// unoccluded it is
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 #include "rtcommon.glsl"
@@ -35,24 +35,6 @@ const float SKY = 60000.0;
 // rtshadow.frag averages
 const int AO_RAYS = 2;
 const int AO_DIRECTIONS = 16*AO_RAYS;
-
-bool
-Inside(ivec2 p)
-{
-	return all(greaterThanEqual(p, u_rect.xy)) && all(lessThan(p, u_rect.xy + u_rect.zw));
-}
-
-// the surface's tangent along a screen axis, from the neighbour on the same surface: the one closer in depth.
-// across an edge the other one belongs to what's behind or in front
-vec3
-Tangent(ivec2 px, vec3 pos, float depth, ivec2 axis)
-{
-	float a = Inside(px + axis) ? Depth(px + axis) : 2.0;
-	float b = Inside(px - axis) ? Depth(px - axis) : 2.0;
-	if(abs(a - depth) <= abs(b - depth))
-		return Position(px + axis, a) - pos;
-	return pos - Position(px - axis, b);
-}
 
 uint
 Index(Words b, uint i)
@@ -116,37 +98,20 @@ void
 main(void)
 {
 	ivec2 block = ivec2(gl_FragCoord.xy);
-	ivec2 base = u_rect.xy + block*2;
-	ivec2 last = u_rect.xy + u_rect.zw - 1;
-	bool far = ((block.x ^ block.y) & 1) != 0;
-	// the sky only when all of it is
-	ivec2 px = base;
-	float depth = far ? -1.0 : 2.0;
-	for(int i = 0; i < 4; i++){
-		ivec2 p = min(base + ivec2(i & 1, i >> 1), last);
-		float d = Depth(p);
-		if(d < 1.0 && (far ? d > depth : d < depth)){
-			depth = d;
-			px = p;
-		}
-	}
-	if(depth < 0.0 || depth > 1.0){
+	ivec2 px;
+	float depth = BlockPixel(block, px);
+	if(depth >= 1.0){
 		fragData = vec4(1.0, SKY, 1.0, 0.0);
 		return;
 	}
 
 	vec3 pos = Position(px, depth);
 	float dist = length(pos);
-	vec3 n = cross(Tangent(px, pos, depth, ivec2(1, 0)), Tangent(px, pos, depth, ivec2(0, 1)));
-	float len = length(n);
-	if(len == 0.0){
+	vec3 n = Normal(px, pos, depth);
+	if(n == vec3(0.0)){
 		fragData = vec4(1.0, dist, 1.0, 0.0);
 		return;
 	}
-	n /= len;
-	// towards the camera
-	if(dot(n, pos) > 0.0)
-		n = -n;
 
 	// how much of the traced shadow shows: none on faces turned away from the sun, their lighting has them dark
 	// already. it comes in with the light at grazing angles, where the normal is least sure, and goes before

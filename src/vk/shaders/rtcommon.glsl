@@ -1,4 +1,4 @@
-// shared by the ray traced shadows' passes, see rtRenderShadows in vkrt.cpp.
+// shared by the passes over the camera's depth, see rtRenderShadows and ssaoRender in vkrt.cpp.
 // MSAA when the camera's depth is multisampled, its first sample is used
 
 #ifdef MSAA
@@ -15,7 +15,7 @@ layout(push_constant) uniform Push
 	vec4 u_sun;	// towards the sun, w strength
 	vec4 u_pixelToNdc;	// a pixel's centre to gl's ndc: xy scale, zw offset
 	ivec4 u_rect;	// the camera's viewport in the image's rows
-	vec4 u_ao;	// the occlusion's strength, its rays' length, the range it fades out to
+	vec4 u_ao;	// the occlusion's strength, its rays' length, the range it fades out to, pixels per unit at a distance of 1
 };
 
 float
@@ -31,4 +31,55 @@ Position(ivec2 p, float depth)
 	vec2 ndc = (vec2(p) + 0.5)*u_pixelToNdc.xy + u_pixelToNdc.zw;
 	vec4 v = u_invViewProj * vec4(ndc, depth*2.0 - 1.0, 1.0);
 	return v.xyz/v.w;
+}
+
+bool
+Inside(ivec2 p)
+{
+	return all(greaterThanEqual(p, u_rect.xy)) && all(lessThan(p, u_rect.xy + u_rect.zw));
+}
+
+// the surface's tangent along a screen axis, from the neighbour on the same surface: the one closer in depth.
+// across an edge the other one belongs to what's behind or in front
+vec3
+Tangent(ivec2 px, vec3 pos, float depth, ivec2 axis)
+{
+	float a = Inside(px + axis) ? Depth(px + axis) : 2.0;
+	float b = Inside(px - axis) ? Depth(px - axis) : 2.0;
+	if(abs(a - depth) <= abs(b - depth))
+		return Position(px + axis, a) - pos;
+	return pos - Position(px - axis, b);
+}
+
+// facing the camera, zero where there's none
+vec3
+Normal(ivec2 px, vec3 pos, float depth)
+{
+	vec3 n = cross(Tangent(px, pos, depth, ivec2(1, 0)), Tangent(px, pos, depth, ivec2(0, 1)));
+	float len = length(n);
+	if(len == 0.0)
+		return vec3(0.0);
+	n /= len;
+	return dot(n, pos) > 0.0 ? -n : n;
+}
+
+// the half resolution passes' pixel of a 2x2 block: its nearest or, in a checkerboard, its farthest, so both
+// sides of an edge get one. the sky, depth 1, only when all of it is
+float
+BlockPixel(ivec2 block, out ivec2 px)
+{
+	ivec2 base = u_rect.xy + block*2;
+	ivec2 last = u_rect.xy + u_rect.zw - 1;
+	bool far = ((block.x ^ block.y) & 1) != 0;
+	px = base;
+	float depth = far ? -1.0 : 2.0;
+	for(int i = 0; i < 4; i++){
+		ivec2 p = min(base + ivec2(i & 1, i >> 1), last);
+		float d = Depth(p);
+		if(d < 1.0 && (far ? d > depth : d < depth)){
+			depth = d;
+			px = p;
+		}
+	}
+	return depth < 0.0 || depth > 1.0 ? 1.0 : depth;
 }
