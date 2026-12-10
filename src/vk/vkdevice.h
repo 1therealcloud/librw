@@ -100,7 +100,7 @@ struct VkGlobals
 	bool32 vertexInputDynamic;	// VK_EXT_vertex_input_dynamic_state
 	// VK_KHR_acceleration_structure, VK_KHR_ray_query and buffer device addresses, see vkrt.h
 	bool32 rayQuery;
-	// tessellationShader, the pn triangles (setupTessellation)
+	// tessellationShader, the curved triangles (setupTessellation)
 	bool32 tessellation;
 	// VK_NV_low_latency2 with present ids, nvidia reflex
 	bool32 lowLatency;

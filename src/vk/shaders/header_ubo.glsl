@@ -27,7 +27,7 @@ layout(push_constant) uniform Push
 	mat4  u_world;
 	vec4  u_matColor;
 	vec4  u_surfProps;	// amb, spec, diff, extra
-	vec4  u_tessParams;	// max factor, edge scale, shape, unused (pntess.glsl)
+	vec4  u_tessParams;	// max factor, error scale, curve amount, unused (pntess.glsl)
 };
 
 layout(std140, set = 0, binding = 2) uniform Object

@@ -28,7 +28,7 @@ struct InstanceDataHeaderVk : InstanceDataHeader
 	RtBlas     *blas;	// nil until an atomic is added to a frame
 	uint32      rtSerial;	// new for every vertex buffer
 	uint32      rtId;	// new for every header, reinstancing keeps it
-	// the pn triangles' patches (getPatches), made on their first draw
+	// the curved triangles' patches (getPatches), made on their first draw
 	VkBuf       pnIbo;
 	uint32     *pnOffsets;	// numMeshes+1, a mesh's patches in indices into pnIbo
 	int32       pnState;	// 0 not made yet, 1 made, -1 none

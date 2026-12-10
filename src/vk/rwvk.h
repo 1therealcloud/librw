@@ -180,12 +180,12 @@ enum SsaoMode
 bool32 ssaoSupported(void);
 void ssaoRender(int32 mode, float32 strength, float32 radius, float32 range);
 
-// pn triangles with adjacent edge normals: what render cbs draw with setupTessellation (rwvkpipe.h), the skin's
+// curved triangles (shaders/pntess.glsl): what render cbs draw with setupTessellation (rwvkpipe.h), the skin's
 // included, gets round silhouettes near the camera. only with the device's tessellation shaders
 bool32 tessellationSupported(void);
-// what camera draws tessellated, nil for none: up to maxFactor segments an edge, about edgePixels long on
-// the screen, fading out to the flat triangles between fadeStart and fadeEnd from it
-void setTessellation(Camera *camera, float32 maxFactor, float32 edgePixels, float32 fadeStart, float32 fadeEnd);
+// what camera draws tessellated, nil for none: up to maxFactor segments an edge, enough for the segments to
+// be about errorPixels off the curve on the screen, fading out to the flat triangles between fadeStart and fadeEnd from it
+void setTessellation(Camera *camera, float32 maxFactor, float32 errorPixels, float32 fadeStart, float32 fadeEnd);
 
 // a layer of clouds over the sky, marched through at half resolution and blended over what the
 // current camera drew

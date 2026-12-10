@@ -21,7 +21,7 @@ variants = [
 	("skin_uv_fullLight_vert", "skin.vert", ["-DTEX0_TRANSFORM"] + FULLLIGHT),
 	("skin_env_vert", "skin.vert", ["-DENVMAP"]),
 	("skin_env_fullLight_vert", "skin.vert", ["-DENVMAP"] + FULLLIGHT),
-	# skin as pn triangles
+	# skin as curved triangles
 	("skin_tess_vert", "skin.vert", ["-DTESS"]),
 	("skin_tess_fullLight_vert", "skin.vert", ["-DTESS"] + FULLLIGHT),
 	("skin_tesc", "skin.tesc", []),

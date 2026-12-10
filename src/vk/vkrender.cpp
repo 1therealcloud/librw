@@ -21,6 +21,9 @@
 namespace rw {
 namespace vk {
 
+// the least error setTessellation takes, in pixels
+#define MIN_TESS_ERROR_PIXELS 0.05f
+
 // shader picked by the render cb, rebound before every draw since
 // the gs alpha emulation changes render states between draws
 static int curShader;
@@ -368,12 +371,12 @@ drawInst(InstanceDataHeader *header, InstanceData *inst)
 }
 
 /*
- * pn triangles
+ * curved triangles
  */
 
 static Camera *tessCamera;
 static float32 tessMaxFactor;
-static float32 tessEdgePixels;
+static float32 tessErrorPixels;
 static float32 tessFadeStart;
 static float32 tessFadeEnd;
 
@@ -384,11 +387,11 @@ tessellationSupported(void)
 }
 
 void
-setTessellation(Camera *camera, float32 maxFactor, float32 edgePixels, float32 fadeStart, float32 fadeEnd)
+setTessellation(Camera *camera, float32 maxFactor, float32 errorPixels, float32 fadeStart, float32 fadeEnd)
 {
 	tessCamera = vkGlobals.tessellation && maxFactor > 1.0f && fadeEnd > fadeStart ? camera : nil;
 	tessMaxFactor = maxFactor;
-	tessEdgePixels = edgePixels > 1.0f ? edgePixels : 1.0f;
+	tessErrorPixels = errorPixels > MIN_TESS_ERROR_PIXELS ? errorPixels : MIN_TESS_ERROR_PIXELS;
 	tessFadeStart = fadeStart;
 	tessFadeEnd = fadeEnd;
 }
@@ -411,8 +414,8 @@ setupTessellation(Atomic *atomic, InstanceDataHeader *header)
 	// fades to flat triangles of factor 1, which the plain pipeline draws past the end
 	float32 params[4];
 	params[0] = 1.0f + (tessMaxFactor - 1.0f)*t;
-	// an edge's length over its distance to segments about tessEdgePixels long
-	params[1] = fabsf(cam->devProj.up.y) * 0.5f * cam->frameBuffer->height / tessEdgePixels;
+	// pixels of a world unit at distance 1, over the error
+	params[1] = fabsf(cam->devProj.up.y) * 0.5f * cam->frameBuffer->height / tessErrorPixels;
 	params[2] = t;
 	params[3] = 0.0f;
 	setTessParams(params);

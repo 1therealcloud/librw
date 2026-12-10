@@ -2114,7 +2114,7 @@ startVulkan(void)
 		phys.enable_features_if_present(f10);
 	}
 	vkCaps.dxtSupported = avail.textureCompressionBC;
-	// the pn triangles where we have it
+	// the curved triangles where we have it
 	vkGlobals.tessellation = 0;
 	if(avail.tessellationShader){
 		VkPhysicalDeviceFeatures tf = {};

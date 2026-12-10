@@ -38,7 +38,7 @@ enum ShaderId {
 	SHADER_SKIN_UV_NOAT,
 	SHADER_SKIN_UV_FULLLIGHT,
 	SHADER_SKIN_UV_FULLLIGHT_NOAT,
-	// skin as pn triangles, drawn by drawInstTess, valid with tessellationSupported only
+	// skin as curved triangles, drawn by drawInstTess, valid with tessellationSupported only
 	SHADER_SKIN_TESS,
 	SHADER_SKIN_TESS_NOAT,
 	SHADER_SKIN_TESS_FULLLIGHT,
@@ -163,7 +163,7 @@ void teardownVertexInput(InstanceDataHeader *header);
 void setCurrentShader(int shader);
 void drawInst_simple(InstanceDataHeader *header, InstanceData *inst);
 void drawInst(InstanceDataHeader *header, InstanceData *inst);
-// pn triangles (shaders/pntess.glsl): true if the atomic is tessellated, near setTessellation's camera,
+// curved triangles (shaders/pntess.glsl): true if the atomic is tessellated, near setTessellation's camera,
 // its patches are made and its u_tessParams set. a shader of createTess then draws it with drawInstTess
 bool32 setupTessellation(Atomic *atomic, InstanceDataHeader *header);
 void drawInstTess(InstanceDataHeader *header, InstanceData *inst);

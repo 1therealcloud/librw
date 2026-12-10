@@ -279,7 +279,7 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 
 	uploadSkinMatrices(atomic);
 
-	// pn triangles near the camera
+	// curved triangles near the camera
 	bool32 tess = setupTessellation(atomic, header);
 
 	while(n--){

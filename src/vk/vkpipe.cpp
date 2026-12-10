@@ -388,10 +388,11 @@ findPositions(InstanceDataHeader *header, AttribDesc *a, uint16 *pos)
 	rwFree(table);
 }
 
-// the triangles of all meshes with their winding, without degenerates.
+// the triangles of all meshes with their winding, without degenerates (also two vertices at one
+// position, its other two edges would count twice on one), pos from findPositions
 // first gets the first triangle of every mesh and the total after them
 static uint32
-collectTriangles(InstanceDataHeader *header, uint16 *tris, uint32 *first)
+collectTriangles(InstanceDataHeader *header, uint16 *pos, uint16 *tris, uint32 *first)
 {
 	bool32 strip = header->primType == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
 	uint32 n = 0;
@@ -415,6 +416,8 @@ collectTriangles(InstanceDataHeader *header, uint16 *tris, uint32 *first)
 			if(t[0] == t[1] || t[1] == t[2] || t[0] == t[2])
 				continue;
 			if(t[0] >= header->totalNumVertex || t[1] >= header->totalNumVertex || t[2] >= header->totalNumVertex)
+				continue;
+			if(pos[t[0]] == pos[t[1]] || pos[t[1]] == pos[t[2]] || pos[t[0]] == pos[t[2]])
 				continue;
 			tris[n*3] = t[0];
 			tris[n*3+1] = t[1];
@@ -456,8 +459,8 @@ findEdge(PnEdge *table, uint32 size, uint32 a, uint32 b)
 	}
 }
 
-// pn-aen's index buffer (mcdonald and kilgard 2010): the neighbour across an edge is the triangle
-// with an edge between the same two positions, its vertices there may have other normals.
+// the patches' index buffer, pn-aen's layout (mcdonald and kilgard 2010) and the third vertices: the neighbour
+// across an edge is the triangle with an edge between the same two positions, its vertices there may have other normals.
 // only an edge of exactly two triangles has one, the rest (the borders, where other atomics may
 // go on, and edges of three and more) get the triangle's own two vertices the other way round,
 // which pntess.glsl keeps straight
@@ -483,7 +486,7 @@ buildPatches(InstanceDataHeader *header)
 	uint16 *tris = rwNewT(uint16, maxTris*3, MEMDUR_FUNCTION | ID_DRIVER);
 	uint32 *first = rwNewT(uint32, header->numMeshes+1, MEMDUR_EVENT | ID_GEOMETRY);
 	findPositions(header, a, pos);
-	uint32 numTris = collectTriangles(header, tris, first);
+	uint32 numTris = collectTriangles(header, pos, tris, first);
 	if(numTris == 0){
 		rwFree(pos);
 		rwFree(tris);

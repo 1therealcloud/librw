@@ -12,7 +12,7 @@ layout(location = 3) out vec4 v_envColor;
 layout(location = 4) out vec2 v_tex1;
 #endif
 #ifdef TESS
-// the pn triangles' control points, skin.tesc
+// the curved triangles' patches, skin.tesc
 layout(location = 5) out vec3 v_worldPos;
 layout(location = 6) out vec3 v_worldNormal;
 #endif
@@ -20,7 +20,7 @@ layout(location = 6) out vec3 v_worldNormal;
 void
 main(void)
 {
-	// precise: a pn triangle's neighbour (TESS) gets the same points in another pipeline
+	// precise: a curved triangle's neighbour (TESS) gets the same points in another pipeline
 	precise vec3 SkinVertex = vec3(0.0, 0.0, 0.0);
 	precise vec3 SkinNormal = vec3(0.0, 0.0, 0.0);
 	for(int i = 0; i < 4; i++){

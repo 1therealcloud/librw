@@ -66,7 +66,7 @@ struct UniformPush
 	RawMatrix world;
 	RGBAf matColor;
 	float32 surfProps[4];	// amb, spec, diff, extra
-	float32 tessParams[4];	// max factor, edge scale, shape, unused (setupTessellation)
+	float32 tessParams[4];	// max factor, error scale, curve amount, unused (setupTessellation)
 };
 
 struct UniformObject

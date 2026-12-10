@@ -56,7 +56,7 @@ enum {
 	VS_SKIN_ENV, VS_SKIN_ENV_FULLLIGHT,
 	FS_SIMPLE, FS_SIMPLE_NOAT,
 	FS_ENV, FS_ENV_NOAT,
-	// the pn triangles', only made with the device's tessellation
+	// the curved triangles', only made with the device's tessellation
 	VS_SKIN_TESS, VS_SKIN_TESS_FULLLIGHT,
 	TCS_SKIN, TES_SKIN,
 	NUM_MODULES
@@ -107,7 +107,7 @@ static int shaderModules[NUM_SHADERS][2] = {
 	{ VS_SKIN_UV, FS_SIMPLE_NOAT },
 	{ VS_SKIN_UV_FULLLIGHT, FS_SIMPLE },
 	{ VS_SKIN_UV_FULLLIGHT, FS_SIMPLE_NOAT },
-	// skin as pn triangles, with TCS_SKIN and TES_SKIN
+	// skin as curved triangles, with TCS_SKIN and TES_SKIN
 	{ VS_SKIN_TESS, FS_SIMPLE },
 	{ VS_SKIN_TESS, FS_SIMPLE_NOAT },
 	{ VS_SKIN_TESS_FULLLIGHT, FS_SIMPLE },

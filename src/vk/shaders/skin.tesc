@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// skin.vert's TESS variant as pn triangles, see pntess.glsl
+// skin.vert's TESS variant as curved triangles, see pntess.glsl
 #include "header_ubo.glsl"
 #include "pntess.glsl"
 
@@ -14,7 +14,7 @@ layout(location = 6) in vec3 v_worldNormal[];
 layout(location = 0) out vec4 t_color[];
 layout(location = 1) out vec2 t_tex0[];
 layout(location = 5) out vec3 t_worldPos[];
-layout(location = PN_LOCATION) patch out vec3 pn_b[7];
+layout(location = PN_LOCATION) patch out vec3 pn_h[3];
 
 void
 main(void)
@@ -23,14 +23,14 @@ main(void)
 	t_tex0[gl_InvocationID] = v_tex0[gl_InvocationID];
 	t_worldPos[gl_InvocationID] = v_worldPos[gl_InvocationID];
 	if(gl_InvocationID == 0){
-		vec3 p[PN_PATCH_SIZE], n[PN_PATCH_SIZE], b[7];
+		vec3 p[PN_PATCH_SIZE], n[PN_PATCH_SIZE], h[3];
 		for(int j = 0; j < PN_PATCH_SIZE; j++){
 			p[j] = v_worldPos[j];
 			n[j] = v_worldNormal[j];
 		}
-		PnControlPoints(p, n, b);
-		pn_b = b;
-		vec4 f = PnTessLevels(p[0], p[1], p[2]);
+		PnEdgeBends(p, n, h);
+		pn_h = h;
+		vec4 f = PnTessLevels(p[0], p[1], p[2], h);
 		gl_TessLevelOuter[0] = f.x;
 		gl_TessLevelOuter[1] = f.y;
 		gl_TessLevelOuter[2] = f.z;
