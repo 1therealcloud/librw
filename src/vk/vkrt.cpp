@@ -237,6 +237,8 @@ struct RtShadowPush
 	uint32 lights[2];	// the RtLights' address
 	uint32 numLights;
 	uint32 stage;	// the lights' blend's
+	float32 clouds[4];	// the cloud layer's drift, its bottom, its thickness
+	float32 cloudCover[4];	// its coverage, 0 without it
 };
 
 // keep in sync with rttrace.frag
@@ -340,7 +342,11 @@ static uint8 *cloudShape;
 static float32 cloudCamPos[4];
 static float32 cloudThickness;
 static float32 cloudCoverage;
-static bool32 cloudDrawn;
+static bool32 cloudDrawn;	// this frame
+static float32 cloudDrift[2];
+// bound in the noise's place until the clouds make it
+static RtImage blankVolume;
+static bool32 createVolume(RtImage *img, uint32 n, const uint8 *texels);
 static VkSampler linearSampler;
 static VkSampler noiseSampler;
 
@@ -1189,6 +1195,7 @@ closeRt(void)
 	destroyTraceImage(&traceImage);
 	destroyTraceImage(&lightImage);
 	destroyTraceImage(&noiseImage);
+	destroyTraceImage(&blankVolume);
 	rwFree(cloudShape);
 	cloudShape = nil;
 	cloudDrawn = 0;
@@ -1629,6 +1636,7 @@ rtNewFrame(void)
 	if(!passesOpen)
 		return;
 	frameSerial++;
+	cloudDrawn = 0;
 	// the frame slot's last passes are done
 	vkResetDescriptorPool(vkGlobals.device, rtFrames[vkGlobals.frame].shadowPool, 0);
 }
@@ -2392,6 +2400,15 @@ setShadowPush(RtShadowPush *push, Camera *cam)
 	push->lights[0] = push->lights[1] = 0;
 	push->numLights = 0;
 	push->stage = 0;
+	memset(push->clouds, 0, sizeof(push->clouds));
+	memset(push->cloudCover, 0, sizeof(push->cloudCover));
+	if(cloudDrawn){
+		push->clouds[0] = cloudDrift[0];
+		push->clouds[1] = cloudDrift[1];
+		push->clouds[2] = cloudCamPos[3];
+		push->clouds[3] = cloudThickness;
+		push->cloudCover[0] = cloudCoverage;
+	}
 	return 1;
 }
 
@@ -2446,13 +2463,23 @@ allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays)
 	light.sampler = shadowSampler;
 	light.imageView = lightImage.view;
 	light.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	// the clouds' shadows, a blank volume before they have their noise
+	if(rays && noiseImage.view == VK_NULL_HANDLE && blankVolume.view == VK_NULL_HANDLE){
+		static const uint8 blank[2] = { 0, 0 };
+		if(!createVolume(&blankVolume, 1, blank))
+			return VK_NULL_HANDLE;
+	}
+	VkDescriptorImageInfo noise;
+	noise.sampler = noiseSampler;
+	noise.imageView = noiseImage.view ? noiseImage.view : blankVolume.view;
+	noise.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	// all but the sampler, the depth and the trace first
-	VkWriteDescriptorSet w[5] = {};
-	static const uint32 bindings[5] = {
+	VkWriteDescriptorSet w[6] = {};
+	static const uint32 bindings[6] = {
 		SHADOW_BINDING_DEPTH, SHADOW_BINDING_TRACE, SHADOW_BINDING_TLAS, SHADOW_BINDING_GEOMETRIES,
-		SHADOW_BINDING_LIGHT
+		SHADOW_BINDING_LIGHT, SHADOW_BINDING_NOISE
 	};
-	for(int32 i = 0; i < 5; i++){
+	for(int32 i = 0; i < 6; i++){
 		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		w[i].dstSet = set;
 		w[i].dstBinding = bindings[i];
@@ -2468,7 +2495,9 @@ allocShadowSet(RtFrame *f, VkImageView depthView, bool32 rays)
 	w[3].pBufferInfo = &geometries;
 	w[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	w[4].pImageInfo = &light;
-	vkUpdateDescriptorSets(vkGlobals.device, rays ? 5 : 2, w, 0, nil);
+	w[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w[5].pImageInfo = &noise;
+	vkUpdateDescriptorSets(vkGlobals.device, rays ? 6 : 2, w, 0, nil);
 	return set;
 }
 
@@ -2817,19 +2846,14 @@ makeCloudNoise(uint8 *out)
 		freeLattice(&l[i]);
 }
 
+// an R8G8 volume of n texels a side, filled from texels
 static bool32
-createCloudNoise(void)
+createVolume(RtImage *img, uint32 n, const uint8 *texels)
 {
-	ZoneScopedN("createCloudNoise");
-	const uint32 n = CLOUD_NOISE_SIZE;
-	VkDeviceSize size = n*n*n*2;
 	RtBuffer staging;
-	if(!createRtBuffer(&staging, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, BUFFER_HOST, 16))
+	if(!createRtBuffer(&staging, n*n*n*2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, BUFFER_HOST, 16))
 		return 0;
-	makeCloudNoise(staging.data);
-	cloudShape = rwNewT(uint8, n*n*n, MEMDUR_EVENT | ID_DRIVER);
-	for(uint32 i = 0; i < n*n*n; i++)
-		cloudShape[i] = staging.data[i*2];
+	memcpy(staging.data, texels, n*n*n*2);
 
 	VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	ici.imageType = VK_IMAGE_TYPE_3D;
@@ -2846,39 +2870,56 @@ createCloudNoise(void)
 	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	VmaAllocationCreateInfo aci = {};
 	aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-	if(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &noiseImage.image, &noiseImage.alloc, nil) != VK_SUCCESS){
-		memset(&noiseImage, 0, sizeof(noiseImage));
+	if(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &img->image, &img->alloc, nil) != VK_SUCCESS){
+		memset(img, 0, sizeof(*img));
 		destroyRtBuffer(&staging);
 		return 0;
 	}
 	VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-	vci.image = noiseImage.image;
+	vci.image = img->image;
 	vci.viewType = VK_IMAGE_VIEW_TYPE_3D;
 	vci.format = ici.format;
 	vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	vci.subresourceRange.levelCount = 1;
 	vci.subresourceRange.layerCount = 1;
-	if(vkCreateImageView(vkGlobals.device, &vci, nil, &noiseImage.view) != VK_SUCCESS){
-		destroyTraceImage(&noiseImage);
+	if(vkCreateImageView(vkGlobals.device, &vci, nil, &img->view) != VK_SUCCESS){
+		destroyTraceImage(img);
 		destroyRtBuffer(&staging);
 		return 0;
 	}
-	noiseImage.extent.width = n;
-	noiseImage.extent.height = n;
+	img->extent.width = n;
+	img->extent.height = n;
 
 	VkCommandBuffer cmd = beginOneTimeCmd();
-	transitionImage(cmd, noiseImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+	transitionImage(cmd, img->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	VkBufferImageCopy copy = {};
 	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	copy.imageSubresource.layerCount = 1;
 	copy.imageExtent = ici.extent;
-	vkCmdCopyBufferToImage(cmd, staging.buf, noiseImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-	transitionImage(cmd, noiseImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+	vkCmdCopyBufferToImage(cmd, staging.buf, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+	transitionImage(cmd, img->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	endOneTimeCmd(cmd);
 	destroyRtBuffer(&staging);
 	return 1;
+}
+
+static bool32
+createCloudNoise(void)
+{
+	ZoneScopedN("createCloudNoise");
+	const uint32 n = CLOUD_NOISE_SIZE;
+	uint8 *texels = rwNewT(uint8, n*n*n*2, MEMDUR_FUNCTION | ID_DRIVER);
+	makeCloudNoise(texels);
+	bool32 ok = createVolume(&noiseImage, n, texels);
+	if(ok){
+		cloudShape = rwNewT(uint8, n*n*n, MEMDUR_EVENT | ID_DRIVER);
+		for(uint32 i = 0; i < n*n*n; i++)
+			cloudShape[i] = texels[i*2];
+	}
+	rwFree(texels);
+	return ok;
 }
 
 static VkDescriptorSet
@@ -3025,6 +3066,8 @@ cloudsRender(const CloudParams *params, bool32 high)
 	memcpy(push.ambient, params->ambient, sizeof(params->ambient));
 	push.ambient[3] = 0.0f;
 	memcpy(cloudCamPos, push.camPos, sizeof(cloudCamPos));
+	cloudDrift[0] = push.camPos[0] - shadowPush.camPos[0];
+	cloudDrift[1] = push.camPos[1] - shadowPush.camPos[1];
 	cloudThickness = params->thickness;
 	cloudCoverage = push.sunColor[3];
 	cloudDrawn = 1;

@@ -7,8 +7,7 @@
 // more and erodes the edges with the finer noise
 
 #include "clouds.glsl"
-
-layout(set = 0, binding = 6) uniform sampler3D u_noise;
+#include "cloudshape.glsl"
 
 layout(location = 0) out vec4 fragColor;
 
@@ -20,8 +19,7 @@ layout(location = 0) out vec4 fragColor;
 #define LIGHT_STEPS 1
 #endif
 
-// keep the frequencies in sync with CLOUD_TILE in vkrt.cpp, a whole number of tiles of each in it
-const float SHAPE_FREQ = 1.0/6000.0;
+// keep in sync with CLOUD_TILE in vkrt.cpp, a whole number of tiles in it
 const float DETAIL_FREQ = 1.0/1500.0;
 const float FAR = 16000.0;	// they fade out to this
 const float MAX_MARCH = 3000.0;	// at most this through the layer
@@ -31,22 +29,11 @@ const float LIGHT_SIGMA = 0.008;	// less towards the sun, it scatters on through
 const float KNEE = 0.5;	// brighter than this rolls off
 const float WHITE = 0.8;	// towards this, the game's colour filter brightens it on to white
 
-float
-Remap(float v, float lo, float hi)
-{
-	return clamp((v - lo)/(hi - lo), 0.0, 1.0);
-}
-
-// h is the height in the layer, 0 at its bottom, 1 at its top
+// HIGH erodes the edges with the finer noise, not on the way to the sun
 float
 Density(vec3 p, float h, bool detail)
 {
-	// rounded bottoms, thinning to the tops
-	float profile = smoothstep(0.0, 0.1, h)*(1.0 - smoothstep(0.4, 1.0, h));
-	if(profile <= 0.0)
-		return 0.0;
-	float shape = texture(u_noise, p*vec3(SHAPE_FREQ, SHAPE_FREQ, 2.0*SHAPE_FREQ)).r*profile;
-	float d = Remap(shape, 1.0 - u_sunColor.w, 1.0);
+	float d = CloudShape(p, h, u_sunColor.w);
 #ifdef HIGH
 	if(detail && d > 0.0)
 		d = Remap(d, 0.35*(1.0 - texture(u_noise, p*DETAIL_FREQ).g), 1.0);

@@ -19,6 +19,8 @@ layout(push_constant) uniform Push
 	uvec2 u_lights;	// the RtLights' address
 	uint u_numLights;
 	uint u_stage;	// the lights' blend's, rtshadow.frag
+	vec4 u_clouds;	// the cloud layer's drift, its bottom, its thickness
+	vec4 u_cloudCover;	// x its coverage, 0 without it
 };
 
 float

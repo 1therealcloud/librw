@@ -28,6 +28,7 @@ struct AlphaGeometry
 layout(set = 0, binding = 2, std430) readonly buffer Geometries { AlphaGeometry u_geometries[]; };
 layout(set = 0, binding = 4) uniform sampler u_alphaSampler;
 layout(set = 1, binding = 0) uniform texture2D u_textures[];
+#include "cloudshape.glsl"
 
 // keep in sync with RtLight
 struct Light
@@ -46,6 +47,11 @@ const float SKY = 60000.0;
 // rtshadow.frag averages
 const int AO_RAYS = 2;
 const int AO_DIRECTIONS = 16*AO_RAYS;
+// the cloud layer's shadow: its samples towards the sun, how dark it gets. lighter than the clouds look, the
+// light scatters on through them
+const int CLOUD_STEPS = 4;
+const float CLOUD_SIGMA = 0.006;
+const float CLOUD_MAX_MARCH = 3000.0;
 
 uint
 Index(Words b, uint i)
@@ -105,6 +111,27 @@ AoDirection(int i, vec3 n)
 	return (t*cos(phi) + b*sin(phi))*r + n*sqrt(1.0 - u);
 }
 
+// how much of the sun gets through the cloud layer to p, relative to the camera
+float
+CloudLight(vec3 p)
+{
+	float bottom = u_clouds.z;
+	float thickness = u_clouds.w;
+	vec3 world = u_camPos.xyz + p;
+	if(u_sun.z <= 0.01 || world.z >= bottom + thickness)
+		return 1.0;
+	float t0 = max((bottom - world.z)/u_sun.z, 0.0);
+	float t1 = min((bottom + thickness - world.z)/u_sun.z, t0 + CLOUD_MAX_MARCH);
+	float dt = (t1 - t0)/float(CLOUD_STEPS);
+	vec3 drifted = world + vec3(u_clouds.xy, 0.0);
+	float density = 0.0;
+	for(int i = 0; i < CLOUD_STEPS; i++){
+		vec3 q = drifted + u_sun.xyz*(t0 + dt*(float(i) + 0.5));
+		density += CloudShape(q, (q.z - bottom)/thickness, u_cloudCover.x);
+	}
+	return exp(-density*dt*CLOUD_SIGMA);
+}
+
 void
 main(void)
 {
@@ -138,6 +165,9 @@ main(void)
 	float lit = 1.0;
 	if(amount > 0.0 && Trace(origin, u_sun.xyz, range, gl_RayFlagsTerminateOnFirstHitEXT) < range)
 		lit = 1.0 - amount;
+	// the clouds' shadow reaches past the casters' range
+	if(u_cloudCover.x > 0.0 && u_sun.w > 0.0 && lit > 0.0)
+		lit *= 1.0 - smoothstep(0.0, 0.15, dot(n, u_sun.xyz))*(1.0 - CloudLight(pos));
 
 	// the occlusion of short rays, nearer hits occlude more. the texel's place in its 4x4 block picks its
 	// directions. optimisation: alpha tested casters, mostly see-through leaves and fences, don't occlude
