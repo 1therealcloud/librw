@@ -57,6 +57,7 @@ struct VkGlobals
 	VkImageLayout *imageLayouts;	// tracked by the targets
 	VkSemaphore *renderSems;	// per image, signalled by the submit, waited on by present
 	VkExtent2D extent;
+	VkPresentModeKHR presentMode;
 	bool32 vsync;
 	uint32 imageIndex;
 	// window has no pixels, frames render into a stand-in and aren't presented
@@ -180,6 +181,7 @@ void beginFrame(void);
 // FrameStats' times
 float32 getGpuFrameTime(void);
 float32 getWaitTime(void);
+const char *getPresentModeName(void);
 // waits for the present thread's last job
 void waitPresentDone(void);
 // the gamma curve over image, of the swapchain's format and size. nothing with the curve off or the image undefined

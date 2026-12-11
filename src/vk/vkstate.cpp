@@ -1575,6 +1575,8 @@ getFrameStats(FrameStats *stats)
 	*stats = lastFrameStats;
 	stats->gpuTime = getGpuFrameTime();
 	stats->waitTime = getWaitTime();
+	stats->presentMode = getPresentModeName();
+	stats->numImages = vkGlobals.numImages;
 }
 
 void

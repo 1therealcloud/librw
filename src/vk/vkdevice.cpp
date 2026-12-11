@@ -776,19 +776,6 @@ presentMain(void)
 		l.unlock();
 		presentCond.notify_all();
 
-		// before the present, so the next frame can start recording while it runs
-		if(job.acquire){
-			uint32 index = 0;
-			vkWaitForFences(vkGlobals.device, 1, &job.nextFence, VK_TRUE, UINT64_MAX);
-			VkResult res = acquireImage(job.nextSem, &index);
-			l.lock();
-			acquireResult = res;
-			acquiredIndex = index;
-			presentAcquired = 1;
-			l.unlock();
-			presentCond.notify_all();
-		}
-
 		VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
 		pi.waitSemaphoreCount = 1;
 		pi.pWaitSemaphores = &job.renderSem;
@@ -807,9 +794,25 @@ presentMain(void)
 			res = presentImage(&pi);
 		}
 		setLatencyMarker(VK_LATENCY_MARKER_PRESENT_END_NV, job.presentId);
+		bool32 stale = res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR;
+
+		// after the present: until then this frame's image is still acquired too, the acquire waited for the
+		// display with few images. a stale swapchain is made again before the next frame anyway
+		bool32 acquired = job.acquire && !stale;
+		uint32 index = 0;
+		VkResult acquireRes = VK_SUCCESS;
+		if(acquired){
+			vkWaitForFences(vkGlobals.device, 1, &job.nextFence, VK_TRUE, UINT64_MAX);
+			acquireRes = acquireImage(job.nextSem, &index);
+		}
 
 		l.lock();
-		if(res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR)
+		if(acquired){
+			acquireResult = acquireRes;
+			acquiredIndex = index;
+			presentAcquired = 1;
+		}
+		if(stale)
 			presentStale = 1;
 		else if(res != VK_SUCCESS)
 			presentResult = res;
@@ -1043,6 +1046,27 @@ createFrameGenSwapchain(const vkb::Swapchain &sc)
 }
 #endif
 
+// without vsync as gl's swap interval 0, mailbox is capped at the refresh rate in fullscreen on some drivers.
+// immediate isn't there with some laptops' own present
+static VkPresentModeKHR
+choosePresentMode(void)
+{
+	if(vkGlobals.vsync)
+		return VK_PRESENT_MODE_FIFO_KHR;
+	VkPresentModeKHR modes[16];
+	uint32 n = nelem(modes);
+	if(vkGetPhysicalDeviceSurfacePresentModesKHR(vkGlobals.physDevice, vkGlobals.surface, &n, modes) < 0)
+		n = 0;
+	bool32 mailbox = 0;
+	for(uint32 i = 0; i < n; i++){
+		if(modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR)
+			return VK_PRESENT_MODE_IMMEDIATE_KHR;
+		if(modes[i] == VK_PRESENT_MODE_MAILBOX_KHR)
+			mailbox = 1;
+	}
+	return mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
+}
+
 static bool32
 createSwapchain(void)
 {
@@ -1066,13 +1090,15 @@ createSwapchain(void)
 
 	vkb::SwapchainBuilder builder(vkGlobals.physDevice, vkGlobals.device, vkGlobals.surface,
 		vkGlobals.queueFamily, vkGlobals.queueFamily);
+	VkPresentModeKHR presentMode = choosePresentMode();
 	VkSurfaceFormatKHR fmt;
 	fmt.format = VK_FORMAT_B8G8R8A8_UNORM;
 	fmt.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 	builder.set_desired_format(fmt)
 	       .add_fallback_format({ VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR })
 	       .set_desired_extent(w, h)
-	       .set_desired_min_image_count(3)
+	       // mailbox keeps one queued besides the shown one, dwm may hold another
+	       .set_desired_min_image_count(presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? 4 : 3)
 	       .set_image_usage_flags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
 	                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
 	       .set_old_swapchain(vkGlobals.swapchain);
@@ -1089,14 +1115,8 @@ createSwapchain(void)
 	lci.latencyModeEnable = VK_TRUE;
 	if(vkGlobals.lowLatency && !frameGen)
 		builder.add_pNext(&lci);
-	if(vkGlobals.vsync)
-		builder.set_desired_present_mode(VK_PRESENT_MODE_FIFO_KHR);
-	else{
-		// as gl's swap interval 0: mailbox is capped at the refresh rate in fullscreen on some drivers
-		builder.set_desired_present_mode(VK_PRESENT_MODE_IMMEDIATE_KHR);
-		builder.add_fallback_present_mode(VK_PRESENT_MODE_MAILBOX_KHR);
-		builder.add_fallback_present_mode(VK_PRESENT_MODE_FIFO_KHR);
-	}
+	builder.set_desired_present_mode(presentMode);
+	builder.add_fallback_present_mode(VK_PRESENT_MODE_FIFO_KHR);
 	auto ret = builder.build();
 	if(!ret){
 		RWERROR((ERR_GENERAL, ret.error().message().c_str()));
@@ -1117,6 +1137,7 @@ createSwapchain(void)
 #endif
 
 	vkGlobals.swapchain = sc.swapchain;
+	vkGlobals.presentMode = sc.present_mode;
 	vkGlobals.colorFormat = sc.image_format;
 	vkGlobals.extent = sc.extent;
 
@@ -1408,6 +1429,18 @@ float32
 getWaitTime(void)
 {
 	return std::chrono::duration<float32, std::milli>(lastWait).count();
+}
+
+const char*
+getPresentModeName(void)
+{
+	switch(vkGlobals.presentMode){
+	case VK_PRESENT_MODE_IMMEDIATE_KHR: return "immediate";
+	case VK_PRESENT_MODE_MAILBOX_KHR: return "mailbox";
+	case VK_PRESENT_MODE_FIFO_KHR: return "fifo";
+	case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "fifo relaxed";
+	default: return "other";
+	}
 }
 
 void

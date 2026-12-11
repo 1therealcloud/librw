@@ -75,6 +75,8 @@ struct FrameStats
 	uint32 numPipelineBinds;
 	float32 gpuTime;	// ms of the frame's commands on the gpu, of the last one that finished. 0 without timestamps
 	float32 waitTime;	// ms the cpu waited for the gpu and the present
+	const char *presentMode;	// of the swapchain
+	uint32 numImages;
 };
 void getFrameStats(FrameStats *stats);
 
