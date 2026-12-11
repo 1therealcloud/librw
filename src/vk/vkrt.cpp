@@ -665,7 +665,10 @@ createRtBuffer(RtBuffer *b, VkDeviceSize size, VkBufferUsageFlags usage, int32 k
 {
 	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 	info.size = size ? size : 4;
-	info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	info.usage = usage;
+	// the clouds' volumes are made with these too, without ray queries the allocator has no addresses
+	if(vkGlobals.rayQuery)
+		info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	VmaAllocationCreateInfo ainfo = {};
 	ainfo.usage = kind == BUFFER_HOST ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
@@ -679,9 +682,12 @@ createRtBuffer(RtBuffer *b, VkDeviceSize size, VkBufferUsageFlags usage, int32 k
 	}
 	b->data = (uint8*)allocInfo.pMappedData;
 	b->size = info.size;
-	VkBufferDeviceAddressInfo dinfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
-	dinfo.buffer = b->buf;
-	b->address = vkGetBufferDeviceAddress(vkGlobals.device, &dinfo);
+	b->address = 0;
+	if(info.usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT){
+		VkBufferDeviceAddressInfo dinfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+		dinfo.buffer = b->buf;
+		b->address = vkGetBufferDeviceAddress(vkGlobals.device, &dinfo);
+	}
 	return 1;
 }
 
