@@ -1573,6 +1573,8 @@ void
 getFrameStats(FrameStats *stats)
 {
 	*stats = lastFrameStats;
+	stats->gpuTime = getGpuFrameTime();
+	stats->waitTime = getWaitTime();
 }
 
 void

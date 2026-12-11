@@ -68,11 +68,13 @@ void lockQueue(void);
 void unlockQueue(void);
 // the device's own memory, in bytes: what the game has of it and what the driver lets it have
 void getVideoMemory(uint64 *used, uint64 *budget);
-// the last whole frame's draws through the state cache and the pipelines bound for them
+// the last whole frame's draws through the state cache, the pipelines bound for them and its times
 struct FrameStats
 {
 	uint32 numDraws;
 	uint32 numPipelineBinds;
+	float32 gpuTime;	// ms of the frame's commands on the gpu, of the last one that finished. 0 without timestamps
+	float32 waitTime;	// ms the cpu waited for the gpu and the present
 };
 void getFrameStats(FrameStats *stats);
 

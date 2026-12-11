@@ -5,6 +5,7 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
 
 #include "../rwbase.h"
 #include "../rwerror.h"
@@ -1362,6 +1363,53 @@ recreateSwapchain(void)
 	return createSwapchain();
 }
 
+static uint32 timestampBits;	// the queue's valid timestamp bits, 0 without them
+static float32 gpuFrameTime;
+// the cpu's waits for the gpu and the present, of the frame being made and the last
+static std::chrono::steady_clock::duration curWait, lastWait;
+
+struct WaitTimer
+{
+	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+	~WaitTimer(void) { curWait += std::chrono::steady_clock::now() - start; }
+};
+
+// the finished frame's time, its fence was waited on
+static void
+readFrameTime(VkFrame *f)
+{
+	if(!f->timed)
+		return;
+	f->timed = 0;
+	uint64 ts[2];
+	if(vkGetQueryPoolResults(vkGlobals.device, f->timestamps, 0, 2, sizeof(ts), ts, sizeof(ts[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+		return;
+	uint64 mask = timestampBits >= 64 ? ~(uint64)0 : ((uint64)1 << timestampBits) - 1;
+	uint64 ticks = (ts[1] - ts[0]) & mask;
+	gpuFrameTime = (float32)((double)ticks * vkGlobals.props.limits.timestampPeriod / 1000000.0);
+}
+
+static void
+endFrameTime(VkFrame *f)
+{
+	if(!f->timestamps)
+		return;
+	vkCmdWriteTimestamp2(f->cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f->timestamps, 1);
+	f->timed = 1;
+}
+
+float32
+getGpuFrameTime(void)
+{
+	return gpuFrameTime;
+}
+
+float32
+getWaitTime(void)
+{
+	return std::chrono::duration<float32, std::milli>(lastWait).count();
+}
+
 void
 beginFrame(void)
 {
@@ -1373,6 +1421,7 @@ beginFrame(void)
 	bool32 acquired;
 	{
 		ZoneScopedN("vk acquire wait");
+		WaitTimer t;
 		acquired = takeAcquired();
 	}
 	bool32 stale;
@@ -1421,9 +1470,11 @@ beginFrame(void)
 
 	{
 		ZoneScopedN("vk fence wait");
+		WaitTimer t;
 		vkWaitForFences(vkGlobals.device, 1, &f->fence, VK_TRUE, UINT64_MAX);
 	}
 	retireStaging(f->stagingEnd);
+	readFrameTime(f);
 	// all that was deferred while the frame was in flight, new ones wait
 	runDeferred(f, f->numDeferred);
 
@@ -1451,6 +1502,10 @@ beginFrame(void)
 	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer(f->cmd, &bi);
+	if(f->timestamps){
+		vkCmdResetQueryPool(f->cmd, f->timestamps, 0, 2);
+		vkCmdWriteTimestamp2(f->cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, f->timestamps, 0);
+	}
 	vkGlobals.cmd = f->cmd;
 	vkGlobals.frameStarted = 1;
 	// vma fetches the budget again
@@ -2010,6 +2065,7 @@ showRaster(Raster *raster, uint32 flags)
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];
 	if(vkGlobals.minimized){
 		// finish the frame so its resources retire, but don't present
+		endFrameTime(f);
 		vkEndCommandBuffer(f->cmd);
 		VkCommandBufferSubmitInfo cbi[2];
 		uint32 n = recordUploads(f, &cbi[0]);
@@ -2038,13 +2094,17 @@ showRaster(Raster *raster, uint32 flags)
 	transitionImage(f->cmd, vkGlobals.images[vkGlobals.imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
 		vkGlobals.imageLayouts[vkGlobals.imageIndex], presentLayout);
 	vkGlobals.imageLayouts[vkGlobals.imageIndex] = presentLayout;
+	endFrameTime(f);
 	vkEndCommandBuffer(f->cmd);
 
 	// one job at a time, the last present is normally done by now
 	{
 		ZoneScopedN("vk present wait");
+		WaitTimer t;
 		waitPresent();
 	}
+	lastWait = curWait;
+	curWait = {};
 	int next = (vkGlobals.frame+1) % vkGlobals.numFrames;
 	PresentJob *j = &presentJob;
 	j->numCmds = recordUploads(f, &j->cbi[0]);
@@ -2530,6 +2590,12 @@ startVulkan(void)
 	vkGlobals.depthFormat = findDepthFormat();
 
 	// frames
+	uint32 numFamilies = 0;
+	vkGetPhysicalDeviceQueueFamilyProperties(vkGlobals.physDevice, &numFamilies, nil);
+	VkQueueFamilyProperties *families = rwNewT(VkQueueFamilyProperties, numFamilies, ID_DRIVER | MEMDUR_FUNCTION);
+	vkGetPhysicalDeviceQueueFamilyProperties(vkGlobals.physDevice, &numFamilies, families);
+	timestampBits = vkGlobals.queueFamily < numFamilies ? families[vkGlobals.queueFamily].timestampValidBits : 0;
+	rwFree(families);
 	VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
 	pci.queueFamilyIndex = vkGlobals.queueFamily;
 	pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
@@ -2548,6 +2614,15 @@ startVulkan(void)
 		vkCreateFence(vkGlobals.device, &fci, nil, &f->fence);
 		vkCreateSemaphore(vkGlobals.device, &sci, nil, &f->acquireSem);
 		f->stagingEnd = 0;
+		f->timestamps = VK_NULL_HANDLE;
+		f->timed = 0;
+		if(timestampBits){
+			VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+			qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+			qi.queryCount = 2;
+			if(vkCreateQueryPool(vkGlobals.device, &qi, nil, &f->timestamps) != VK_SUCCESS)
+				f->timestamps = VK_NULL_HANDLE;
+		}
 	}
 	pci.flags |= VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 	vkCreateCommandPool(vkGlobals.device, &pci, nil, &vkGlobals.uploadPool);
@@ -2605,6 +2680,8 @@ stopVulkan(void)
 		f->maxDeferred = 0;
 		vkDestroySemaphore(vkGlobals.device, f->acquireSem, nil);
 		vkDestroyFence(vkGlobals.device, f->fence, nil);
+		if(f->timestamps)
+			vkDestroyQueryPool(vkGlobals.device, f->timestamps, nil);
 		vkDestroyCommandPool(vkGlobals.device, f->pool, nil);
 	}
 	destroyBufferArena();

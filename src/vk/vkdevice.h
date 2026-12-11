@@ -28,6 +28,8 @@ struct VkFrame
 	VkFence fence;
 	uint64 stagingEnd;	// staging ring position the frame's submits used up to
 	VkSemaphore acquireSem;
+	VkQueryPool timestamps;	// the frame's start and end on the gpu, nil without timestamps
+	bool32 timed;	// both written and not read yet
 	DeferredDestroy *deferred;
 	int32 numDeferred;
 	int32 maxDeferred;
@@ -175,6 +177,9 @@ void deviceWaitIdle(void);
 
 // starts the frame's command buffer and gets a swapchain image if not done yet
 void beginFrame(void);
+// FrameStats' times
+float32 getGpuFrameTime(void);
+float32 getWaitTime(void);
 // waits for the present thread's last job
 void waitPresentDone(void);
 // the gamma curve over image, of the swapchain's format and size. nothing with the curve off or the image undefined
