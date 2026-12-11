@@ -1453,6 +1453,8 @@ beginFrame(void)
 	vkBeginCommandBuffer(f->cmd, &bi);
 	vkGlobals.cmd = f->cmd;
 	vkGlobals.frameStarted = 1;
+	// vma fetches the budget again
+	vmaSetCurrentFrameIndex(vkGlobals.allocator, ++vkGlobals.frameIndex);
 	TracyVkCollect(tracyCtx, f->cmd);
 
 	// contents of the last frame are not kept, as with a flip swap effect
@@ -1821,6 +1823,24 @@ void
 unlockQueue(void)
 {
 	queueLock.unlock();
+}
+
+void
+getVideoMemory(uint64 *used, uint64 *budget)
+{
+	*used = 0;
+	*budget = 0;
+	if(vkGlobals.allocator == VK_NULL_HANDLE)
+		return;
+	const VkPhysicalDeviceMemoryProperties *props;
+	vmaGetMemoryProperties(vkGlobals.allocator, &props);
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
+	vmaGetHeapBudgets(vkGlobals.allocator, budgets);
+	for(uint32 i = 0; i < props->memoryHeapCount; i++)
+		if(props->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT){
+			*used += budgets[i].usage;
+			*budget += budgets[i].budget;
+		}
 }
 
 // after the gamma curve, the last thing drawn before the present
@@ -2392,6 +2412,8 @@ startVulkan(void)
 			phys.enable_extension_features_if_present(asf) &&
 			phys.enable_extension_features_if_present(rqf);
 	}
+	// the driver's numbers for getVideoMemory, vma's own estimate without it
+	vkGlobals.memoryBudget = phys.enable_extension_if_present(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 #ifdef _WIN32
 	fullScreenExclusiveControl = surfaceCaps2 &&
 		phys.enable_extension_if_present(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
@@ -2500,6 +2522,8 @@ startVulkan(void)
 	aci.preferredLargeHeapBlockSize = 64*1024*1024;
 	if(vkGlobals.rayQuery)
 		aci.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+	if(vkGlobals.memoryBudget)
+		aci.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	if(!VKCHECK(vmaCreateAllocator(&aci, &vkGlobals.allocator)))
 		return 0;
 

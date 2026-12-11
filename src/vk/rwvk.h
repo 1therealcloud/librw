@@ -66,6 +66,8 @@ void setOverlayCallback(void (*cb)(VkCommandBuffer cmd));
 // wait until unlockQueue
 void lockQueue(void);
 void unlockQueue(void);
+// the device's own memory, in bytes: what the game has of it and what the driver lets it have
+void getVideoMemory(uint64 *used, uint64 *budget);
 
 // a tracy zone over its scope, on the cpu and in the frame's commands, for the game's passes. nothing without
 // TRACY_ENABLE

@@ -100,6 +100,8 @@ struct VkGlobals
 	bool32 vertexInputDynamic;	// VK_EXT_vertex_input_dynamic_state
 	// VK_KHR_acceleration_structure, VK_KHR_ray_query and buffer device addresses, see vkrt.h
 	bool32 rayQuery;
+	bool32 memoryBudget;	// VK_EXT_memory_budget
+	uint32 frameIndex;	// vma's, for its budget
 	// tessellationShader, the curved triangles (setupTessellation)
 	bool32 tessellation;
 	// depthBounds, the occlusion's blend's test
