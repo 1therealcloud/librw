@@ -133,8 +133,9 @@ if(LIBRW_PLATFORM_VULKAN)
     )
 
     # amd fsr through its signed dlls, loaded at runtime. there are none for linux
+    option(LIBRW_AMD_FSR "amd fsr upscaling and frame generation" OFF)
     set(LIBRW_FFX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vk/FidelityFX-SDK/Kits/FidelityFX")
-    if(WIN32 AND EXISTS "${LIBRW_FFX_DIR}/api/include/ffx_api.h")
+    if(LIBRW_AMD_FSR AND WIN32 AND EXISTS "${LIBRW_FFX_DIR}/api/include/ffx_api.h")
         target_compile_definitions(librw PUBLIC USE_AMD_FSR)
         # for the exe's build to copy next to it
         set_target_properties(librw
