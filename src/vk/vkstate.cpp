@@ -1567,9 +1567,18 @@ flushDynamicState(VkCommandBuffer cmd)
 	}
 }
 
+static FrameStats curFrameStats, lastFrameStats;
+
+void
+getFrameStats(FrameStats *stats)
+{
+	*stats = lastFrameStats;
+}
+
 void
 bindPipeline(int shader)
 {
+	curFrameStats.numDraws++;
 	checkCommandBuffer();
 	if(!inRendering())
 		beginRendering();
@@ -1620,6 +1629,7 @@ bindPipeline(int shader)
 	if(p != boundPipeline && p != VK_NULL_HANDLE){
 		boundPipeline = p;
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+		curFrameStats.numPipelineBinds++;
 	}
 	flushDynamicState(cmd);
 }
@@ -2475,6 +2485,8 @@ invalidateCmdState(void)
 void
 beginFrameState(void)
 {
+	lastFrameStats = curFrameStats;
+	curFrameStats = {};
 	recordSerial++;
 	ringHighWater = ringPos;
 	sizeUniformRing();

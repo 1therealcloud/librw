@@ -68,6 +68,13 @@ void lockQueue(void);
 void unlockQueue(void);
 // the device's own memory, in bytes: what the game has of it and what the driver lets it have
 void getVideoMemory(uint64 *used, uint64 *budget);
+// the last whole frame's draws through the state cache and the pipelines bound for them
+struct FrameStats
+{
+	uint32 numDraws;
+	uint32 numPipelineBinds;
+};
+void getFrameStats(FrameStats *stats);
 
 // a tracy zone over its scope, on the cpu and in the frame's commands, for the game's passes. nothing without
 // TRACY_ENABLE
