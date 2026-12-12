@@ -312,6 +312,11 @@ struct DeviceInfo
 	const char *version;	// gl's and the driver's
 };
 void getDeviceInfo(DeviceInfo *info);
+// ms of a frame on the gpu, of the last one measured. -1 without timer queries (gles, gl below 3.3)
+float32 getGpuTime(void);
+// the video memory in bytes, from the driver's extensions: nvidia's tells both, amd's only the available
+// one, the rest neither. 0 for what isn't known, false for nothing
+bool32 getVideoMemory(uint64 *total, uint64 *available);
 // GLES can't read back textures very nicely.
 // In most cases that's not an issue, but when it is,
 // this has to be set before the texture is filled:

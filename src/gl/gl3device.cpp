@@ -1448,6 +1448,125 @@ getDeviceInfo(DeviceInfo *info)
 	info->version = (const char*)glGetString(GL_VERSION);
 }
 
+// the frame's gpu time: a time elapsed query from swap to swap, its result read when the query comes round
+// again, by then it's done and the cpu never waits on it
+#define NUM_TIMER_QUERIES 4
+static GLuint timerQueries[NUM_TIMER_QUERIES];
+static int32 numTimerQueriesBegun;
+static bool32 timerQueryActive;
+static float32 gpuTime = -1.0f;
+
+static bool32
+hasTimerQueries(void)
+{
+	return !gl3Caps.gles && gl3Caps.glversion >= 33;
+}
+
+static void
+endTimerQuery(void)
+{
+	if(!timerQueryActive)
+		return;
+	glEndQuery(GL_TIME_ELAPSED);
+	timerQueryActive = 0;
+	numTimerQueriesBegun++;
+}
+
+static void
+beginTimerQuery(void)
+{
+	if(!hasTimerQueries())
+		return;
+	if(timerQueries[0] == 0)
+		glGenQueries(NUM_TIMER_QUERIES, timerQueries);
+	GLuint query = timerQueries[numTimerQueriesBegun % NUM_TIMER_QUERIES];
+	if(numTimerQueriesBegun >= NUM_TIMER_QUERIES){
+		GLuint available = 0;
+		glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &available);
+		if(available){
+			GLuint64 ns = 0;
+			glGetQueryObjectui64v(query, GL_QUERY_RESULT, &ns);
+			gpuTime = ns / 1000000.0f;
+		}
+	}
+	glBeginQuery(GL_TIME_ELAPSED, query);
+	timerQueryActive = 1;
+}
+
+static void
+destroyTimerQueries(void)
+{
+	if(timerQueryActive)
+		glEndQuery(GL_TIME_ELAPSED);
+	if(timerQueries[0])
+		glDeleteQueries(NUM_TIMER_QUERIES, timerQueries);
+	memset(timerQueries, 0, sizeof(timerQueries));
+	numTimerQueriesBegun = 0;
+	timerQueryActive = 0;
+	gpuTime = -1.0f;
+}
+
+float32
+getGpuTime(void)
+{
+	return gpuTime;
+}
+
+// GL_NVX_gpu_memory_info's and GL_ATI_meminfo's, glad doesn't have them
+#define GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX 0x9048
+#define GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX 0x9049
+#define GL_TEXTURE_FREE_MEMORY_ATI 0x87FC
+
+enum { MEMINFO_UNKNOWN = -1, MEMINFO_NONE, MEMINFO_NVX, MEMINFO_ATI };
+static int32 memoryInfoExtension = MEMINFO_UNKNOWN;
+
+static bool32
+hasExtension(const char *name)
+{
+	if(gl3Caps.glversion >= 30){
+		GLint numExt = 0;
+		glGetIntegerv(GL_NUM_EXTENSIONS, &numExt);
+		for(GLint i = 0; i < numExt; i++){
+			const char *ext = (const char*)glGetStringi(GL_EXTENSIONS, i);
+			if(ext && strcmp(ext, name) == 0)
+				return 1;
+		}
+		return 0;
+	}
+	const char *exts = (const char*)glGetString(GL_EXTENSIONS);
+	size_t len = strlen(name);
+	for(const char *p = exts; p && (p = strstr(p, name)); p += len)
+		if((p == exts || p[-1] == ' ') && (p[len] == ' ' || p[len] == '\0'))
+			return 1;
+	return 0;
+}
+
+bool32
+getVideoMemory(uint64 *total, uint64 *available)
+{
+	*total = 0;
+	*available = 0;
+	if(memoryInfoExtension == MEMINFO_UNKNOWN)
+		memoryInfoExtension = hasExtension("GL_NVX_gpu_memory_info") ? MEMINFO_NVX :
+			hasExtension("GL_ATI_meminfo") ? MEMINFO_ATI : MEMINFO_NONE;
+	// in kb
+	GLint kb[4] = {};
+	switch(memoryInfoExtension){
+	case MEMINFO_NVX:
+		glGetIntegerv(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX, kb);
+		*total = (uint64)kb[0] * 1024;
+		glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, kb);
+		*available = (uint64)kb[0] * 1024;
+		return 1;
+	case MEMINFO_ATI:
+		// the free memory of the pool, the largest free block and the auxiliary's two
+		glGetIntegerv(GL_TEXTURE_FREE_MEMORY_ATI, kb);
+		*available = (uint64)kb[0] * 1024;
+		return 1;
+	}
+	return 0;
+}
+
 static void
 showRaster(Raster *raster, uint32 flags)
 {
@@ -1458,6 +1577,7 @@ showRaster(Raster *raster, uint32 flags)
 		bindFramebuffer(0);
 		overlayCallback();
 	}
+	endTimerQuery();
 
 #ifdef LIBRW_SDL2
 	if(flags & Raster::FLIPWAITVSYNCH)
@@ -1481,6 +1601,7 @@ showRaster(Raster *raster, uint32 flags)
 #else
 	not implemented
 #endif
+	beginTimerQuery();
 }
 
 static bool32
@@ -2361,6 +2482,9 @@ termOpenGL(void)
 
 	glDeleteTextures(1, &whitetex);
 	whitetex = 0;
+
+	destroyTimerQueries();
+	memoryInfoExtension = MEMINFO_UNKNOWN;
 
 	return 1;
 }
