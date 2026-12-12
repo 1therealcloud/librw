@@ -90,6 +90,9 @@ struct FrameStats
 	uint32 numImages;
 };
 void getFrameStats(FrameStats *stats);
+// Set before device creation. The surface must support the requested format.
+void preferRgba8Swapchain(bool32 enabled);
+const char *getSwapchainFormatName(void);
 
 // a tracy zone over its scope, on the cpu and in the frame's commands, for the game's passes. nothing without
 // TRACY_ENABLE

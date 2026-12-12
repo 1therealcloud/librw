@@ -1067,6 +1067,24 @@ choosePresentMode(void)
 	return mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
 }
 
+static bool32 preferRgba8;
+
+void
+preferRgba8Swapchain(bool32 enabled)
+{
+	preferRgba8 = enabled;
+}
+
+const char*
+getSwapchainFormatName(void)
+{
+	switch(vkGlobals.colorFormat){
+	case VK_FORMAT_R8G8B8A8_UNORM: return "RGBA8";
+	case VK_FORMAT_B8G8R8A8_UNORM: return "BGRA8";
+	default: return "other";
+	}
+}
+
 static bool32
 createSwapchain(void)
 {
@@ -1091,11 +1109,10 @@ createSwapchain(void)
 	vkb::SwapchainBuilder builder(vkGlobals.physDevice, vkGlobals.device, vkGlobals.surface,
 		vkGlobals.queueFamily, vkGlobals.queueFamily);
 	VkPresentModeKHR presentMode = choosePresentMode();
-	VkSurfaceFormatKHR fmt;
-	fmt.format = VK_FORMAT_B8G8R8A8_UNORM;
-	fmt.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-	builder.set_desired_format(fmt)
-	       .add_fallback_format({ VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR })
+	const VkSurfaceFormatKHR rgba = { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+	const VkSurfaceFormatKHR bgra = { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+	builder.set_desired_format(preferRgba8 ? rgba : bgra)
+	       .add_fallback_format(preferRgba8 ? bgra : rgba)
 	       .set_desired_extent(w, h)
 	       // mailbox keeps one queued besides the shown one, dwm may hold another
 	       .set_desired_min_image_count(presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? 4 : 3)
