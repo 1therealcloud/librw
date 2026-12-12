@@ -219,6 +219,7 @@ im2DSetup(PrimitiveType primType)
 {
 	// optimisation: only a new layout is set on the command buffer
 	setVertexLayoutCached(&im2dLayout);
+	resetVertexInput();
 	setPrimitiveTopology(primTypeMap[primType]);
 	bindPipeline(im2dOverrideShader >= 0 ? im2dOverrideShader : SHADER_IM2D);
 	im2DSetXform();
@@ -328,6 +329,7 @@ im3DSetup(PrimitiveType primType)
 	SetRenderState(VERTEXALPHA, !(im3DFlags & im3d::ALLOPAQUE));
 	// optimisation: only a new layout is set on the command buffer
 	setVertexLayoutCached(&im3dLayout);
+	resetVertexInput();
 	setPrimitiveTopology(primTypeMap[primType]);
 	bindPipeline(im3DShader);
 	flushUniforms();

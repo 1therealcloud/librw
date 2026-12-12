@@ -271,12 +271,17 @@ buildVertexLayout(InstanceDataHeader *header)
 }
 
 void
+resetVertexInput(void)
+{
+	bindSerial = 0;
+}
+
+void
 setupVertexInput(InstanceDataHeader *header)
 {
 	VertexLayout *l = &getVkHeader(header)->layout;
 	if(l->hash == 0)
 		buildVertexLayout(header);	// header not made by our instance callbacks
-	// someone else (im2d/im3d) setting a layout also means they rebound buffers
 	bool32 dirty = setVertexLayoutCached(l);
 	setPrimitiveTopology((VkPrimitiveTopology)header->primType);
 	assert(l->bindings[0].stride == 0 || getVkHeader(header)->vbo.offset % l->bindings[0].stride == 0);

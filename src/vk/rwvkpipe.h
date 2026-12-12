@@ -158,6 +158,8 @@ inline void setMaterial(uint32 flags, const RGBA &color, const SurfaceProperties
 // re-uploads header->vertexBuffer (fresh buffer, old one deferred), moved if the positions changed
 void uploadVertexBuffer(InstanceDataHeader *header, bool32 moved);
 void setupVertexInput(InstanceDataHeader *header);
+// im2d and im3d bind their own buffers, the next header binds its own again
+void resetVertexInput(void);
 void teardownVertexInput(InstanceDataHeader *header);
 // the shader drawInst binds, render cbs that pick their own set it
 void setCurrentShader(int shader);
