@@ -133,8 +133,8 @@ imRingUpload(ImRing *ring, void *data, uint32 len, uint32 align, uint32 *offset)
 		ImBuffer *old = rwNewT(ImBuffer, 1, MEMDUR_EVENT);
 		*old = *b;
 		deferDestroy(imBufferDestroyDeferred, old);
-		if(len > ring->size)
-			ring->size = len*2;
+		// it grows, else a frame that needs more makes a new buffer each time it fills
+		ring->size = len > ring->size ? len*2 : ring->size*2;
 		imBufferCreate(b, ring->size, ring->usage);
 		off = 0;
 	}
