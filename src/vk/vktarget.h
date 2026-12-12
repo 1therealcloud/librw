@@ -29,9 +29,9 @@ struct DepthReadPass
 bool32 beginDepthReadPass(DepthReadPass *pass);
 void beginDepthReadColor(bool32 depthTest);
 void endDepthReadPass(bool32 colorBegun);
-// in a depth read pass before beginDepthReadColor: the camera's resolved colour in its viewport into dst,
-// a raster of the viewport's size, top row first. dst is left a transfer destination
-bool32 blitTargetColor(Raster *dst);
+// in a depth read pass before beginDepthReadColor: the camera's resolved colour in its viewport scaled into all of
+// dst with filter, top row first. dst is left a transfer destination
+bool32 blitTargetColor(Raster *dst, VkFilter filter);
 // the same into the top left of an image at least the viewport's size, already a transfer destination
 bool32 blitTargetColorImage(VkImage dst, uint32 width, uint32 height);
 void closeTarget(void);

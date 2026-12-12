@@ -83,7 +83,7 @@ enum {
 	SKIN_GROUP_SIZE = 64,	// local_size_x of rtskin.comp
 	WIND_GROUP_SIZE = 64,	// local_size_x of rtwind.comp
 	ACCUM_GROUP_SIZE = 8,	// local_size_x and y of rtaccum.comp
-	// the scene copy's levels, its hierarchical depth: up to 128 pixels a texel. keep in sync with scenelevels.comp
+	// the scene copy's levels, its hierarchical depth from 2 up to 256 pixels a texel. keep in sync with scenelevels.comp
 	SCENE_LEVELS = 8,
 	// scenelevels.comp's: a group makes the levels up to this of a tile of 64 pixels
 	LEVELS_TILE_LEVELS = 6,
@@ -186,9 +186,9 @@ static const VkFormat LIGHT_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 // the light the air round the lights scatters, before it saturates
 static const VkFormat HAZE_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 // the scene copy's colour if the camera's format can't be blitted into or filtered, its depth levels'
-// (scenelevels.comp's rg16f), and the distance alone's
+// (scenelevels.comp's rg32f: half floats step by several units far away), and the distance alone's
 static const VkFormat SCENE_COLOR_FALLBACK = VK_FORMAT_R16G16B16A16_SFLOAT;
-static const VkFormat SCENE_LEVELS_FORMAT = VK_FORMAT_R16G16_SFLOAT;
+static const VkFormat SCENE_LEVELS_FORMAT = VK_FORMAT_R32G32_SFLOAT;
 static const VkFormat DIST_FORMAT = VK_FORMAT_R16_SFLOAT;
 
 static const uint32 ID_RTSKIN = MAKEPLUGINID(VEND_DRIVER, PLATFORM_VULKAN);
@@ -4321,7 +4321,8 @@ buildSceneLevels(VkCommandBuffer cmd, Raster *raster, DepthReadPass *pass, RtSha
 	memcpy(push.invViewProj, shadowPush->invViewProj, sizeof(push.invViewProj));
 	memcpy(push.pixelToNdc, shadowPush->pixelToNdc, sizeof(push.pixelToNdc));
 	memcpy(push.rect, shadowPush->rect, sizeof(push.rect));
-	push.numLevels = n;
+	// the viewport's pixels are the level below the first
+	push.numLevels = n + 1;
 
 	TracyVkZone(tracyCtx, cmd, "scene levels");
 	// the last group sets it back to 0 after
@@ -4345,8 +4346,8 @@ buildSceneLevels(VkCommandBuffer cmd, Raster *raster, DepthReadPass *pass, RtSha
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, levelsPipelines[msaa]);
 	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, levelsLayouts[msaa], 0, 1, &set, 0, nil);
 	vkCmdPushConstants(cmd, levelsLayouts[msaa], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-	uint32 tilesX = raster->width >> LEVELS_TILE_LEVELS;
-	uint32 tilesY = raster->height >> LEVELS_TILE_LEVELS;
+	uint32 tilesX = push.rect[2] >> LEVELS_TILE_LEVELS;
+	uint32 tilesY = push.rect[3] >> LEVELS_TILE_LEVELS;
 	vkCmdDispatch(cmd, tilesX ? tilesX : 1, tilesY ? tilesY : 1, 1);
 	// textures may also be sampled in the vertex stage. the camera's depth is written again after
 	levelsBarrier(cmd, natras->image, 0, n, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -4372,8 +4373,9 @@ pickSceneColorFormat(VkFormat src)
 	return sceneColorFormat;
 }
 
-// the current camera's colour and its depth's levels, made or resized to its viewport.
-// optimisation: the colour as the camera has it, not storage, the depth apart
+// the current camera's colour and its depth's levels, made or resized to half its viewport.
+// optimisation: the colour as the camera has it, not storage, the depth apart. half the size, the reflections are
+// faint and soft
 static bool32
 copyScene(void)
 {
@@ -4400,9 +4402,11 @@ copyScene(void)
 	VkCommandBuffer cmd = vkGlobals.cmd;
 	TracyVkZone(tracyCtx, cmd, "scene copy");
 	setPassPush(&push, &pass);
-	int32 w = pass.rect.w;
-	int32 h = pass.rect.h;
+	int32 w = pass.rect.w > 1 ? pass.rect.w >> 1 : 1;
+	int32 h = pass.rect.h > 1 ? pass.rect.h >> 1 : 1;
 	VkFormat format = pickSceneColorFormat(pass.colorFormat);
+	// the camera's own format is the one that filters
+	VkFilter filter = format == pass.colorFormat ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 	bool32 ok;
 	if(sceneRaster == nil){
 		sceneRaster = createCopyCameraTexture(w, h, format, 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
@@ -4418,7 +4422,7 @@ copyScene(void)
 			retireSceneLevels();
 		ok = resizeCopyCameraTexture(levelsRaster, w, h, SCENE_LEVELS_FORMAT, SCENE_LEVELS, VK_IMAGE_USAGE_STORAGE_BIT);
 	}
-	ok = ok && makeSceneLevels(levelsRaster) && blitTargetColor(sceneRaster);
+	ok = ok && makeSceneLevels(levelsRaster) && blitTargetColor(sceneRaster, filter);
 	if(ok){
 		transitionRaster(cmd, sceneRaster, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 		ok = buildSceneLevels(cmd, levelsRaster, &pass, &push);

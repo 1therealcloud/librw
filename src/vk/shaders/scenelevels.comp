@@ -1,10 +1,10 @@
 #version 450
 
-// the scene copy's hierarchical depth in one dispatch, see sceneCopy in vkrt.cpp. the first level each pixel's depth
-// along the camera's view (gl's clip w) in r and g, SKY where there's nothing, each texel above the nearest and the
-// farthest (r, g) under it. the last column and row also take the odd one left over, so every level covers the whole
-// viewport. a group makes its tile's levels up to TILE_LEVELS, the last tiles take the pixels left over, the last
-// group done the levels above
+// the scene copy's hierarchical depth in one dispatch, see sceneCopy in vkrt.cpp. level 0 is the viewport's pixels'
+// depth along the camera's view (gl's clip w), SKY where there's nothing, and isn't stored: u_levels are the ones
+// above, each texel the nearest and the farthest (r, g) under it. the last column and row also take the odd one left
+// over, so every level covers the whole viewport. a group makes its tile's levels up to TILE_LEVELS, the last tiles
+// take the pixels left over, the last group done the levels above
 
 // keep in sync with vkrt.cpp
 layout(local_size_x = 256) in;
@@ -22,7 +22,7 @@ layout(set = 0, binding = 0) uniform sampler2DMS u_depth;
 layout(set = 0, binding = 0) uniform sampler2D u_depth;
 #endif
 // the last group reads what the others wrote
-layout(set = 0, binding = 1, rg16f) uniform coherent image2D u_levels[SCENE_LEVELS];
+layout(set = 0, binding = 1, rg32f) uniform coherent image2D u_levels[SCENE_LEVELS];
 layout(set = 0, binding = 2, std430) coherent buffer Counter {
 	uint u_done;	// groups done, back to 0 by the last
 };
@@ -31,7 +31,7 @@ layout(push_constant) uniform Push {
 	mat4 u_invViewProj;	// as rtcommon.glsl's
 	vec4 u_pixelToNdc;
 	ivec4 u_rect;
-	int u_numLevels;
+	int u_numLevels;	// with level 0
 };
 
 // the levels in turn, level 2 in the first part, 3 in the second, 4 in the first...
@@ -90,20 +90,20 @@ Merge(vec2 a, vec2 b)
 	return vec2(min(a.x, b.x), max(a.y, b.y));
 }
 
-// constant indices, without the dynamic indexing feature
+// constant indices, without the dynamic indexing feature. level 0 has no image
 void
 Store(int level, ivec2 p, vec2 range)
 {
 	vec4 v = vec4(range, 0.0, 0.0);
 	switch(level){
-	case 0: imageStore(u_levels[0], p, v); break;
-	case 1: imageStore(u_levels[1], p, v); break;
-	case 2: imageStore(u_levels[2], p, v); break;
-	case 3: imageStore(u_levels[3], p, v); break;
-	case 4: imageStore(u_levels[4], p, v); break;
-	case 5: imageStore(u_levels[5], p, v); break;
-	case 6: imageStore(u_levels[6], p, v); break;
-	case 7: imageStore(u_levels[7], p, v); break;
+	case 1: imageStore(u_levels[0], p, v); break;
+	case 2: imageStore(u_levels[1], p, v); break;
+	case 3: imageStore(u_levels[2], p, v); break;
+	case 4: imageStore(u_levels[3], p, v); break;
+	case 5: imageStore(u_levels[4], p, v); break;
+	case 6: imageStore(u_levels[5], p, v); break;
+	case 7: imageStore(u_levels[6], p, v); break;
+	case 8: imageStore(u_levels[7], p, v); break;
 	}
 }
 
@@ -112,8 +112,8 @@ vec2
 Load(int level, ivec2 p)
 {
 	if(level == 6)
-		return imageLoad(u_levels[6], p).rg;
-	return imageLoad(u_levels[7], p).rg;
+		return imageLoad(u_levels[5], p).rg;
+	return imageLoad(u_levels[6], p).rg;
 }
 
 void
@@ -138,9 +138,7 @@ main(void)
 				vec2 r1 = EMPTY;
 				for(int y0 = lo0.y; y0 <= hi0.y; y0++)
 					for(int x0 = lo0.x; x0 <= hi0.x; x0++){
-						float d = ViewDepth(ivec2(x0, y0));
-						Store(0, ivec2(x0, y0), vec2(d));
-						r1 = Merge(r1, vec2(d));
+						r1 = Merge(r1, vec2(ViewDepth(ivec2(x0, y0))));
 					}
 				if(u_numLevels > 1)
 					Store(1, p1, r1);
