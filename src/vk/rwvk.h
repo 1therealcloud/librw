@@ -68,6 +68,17 @@ void lockQueue(void);
 void unlockQueue(void);
 // the device's own memory, in bytes: what the game has of it and what the driver lets it have
 void getVideoMemory(uint64 *used, uint64 *budget);
+// the device the engine runs on
+struct DeviceInfo
+{
+	const char *name;
+	uint32 vendorId;
+	uint32 deviceId;
+	char driver[512];	// the driver's name and version
+	uint32 apiVersion;
+	uint64 memory;	// bytes of the device's own heaps
+};
+void getDeviceInfo(DeviceInfo *info);
 // the last whole frame's draws through the state cache, the pipelines bound for them and its times
 struct FrameStats
 {

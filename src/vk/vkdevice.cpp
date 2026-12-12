@@ -1902,6 +1902,26 @@ setOverlayCallback(void (*cb)(VkCommandBuffer cmd))
 }
 
 void
+getDeviceInfo(DeviceInfo *info)
+{
+	VkPhysicalDeviceDriverProperties driver = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+	VkPhysicalDeviceProperties2 props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+	props.pNext = &driver;
+	vkGetPhysicalDeviceProperties2(vkGlobals.physDevice, &props);
+	info->name = vkGlobals.props.deviceName;
+	info->vendorId = vkGlobals.props.vendorID;
+	info->deviceId = vkGlobals.props.deviceID;
+	snprintf(info->driver, sizeof(info->driver), "%s %s", driver.driverName, driver.driverInfo);
+	info->apiVersion = vkGlobals.props.apiVersion;
+	info->memory = 0;
+	VkPhysicalDeviceMemoryProperties mem;
+	vkGetPhysicalDeviceMemoryProperties(vkGlobals.physDevice, &mem);
+	for(uint32 i = 0; i < mem.memoryHeapCount; i++)
+		if(mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+			info->memory += mem.memoryHeaps[i].size;
+}
+
+void
 lockQueue(void)
 {
 	queueLock.lock();

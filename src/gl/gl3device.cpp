@@ -1440,6 +1440,14 @@ setOverlayCallback(void (*cb)(void))
 	overlayCallback = cb;
 }
 
+void
+getDeviceInfo(DeviceInfo *info)
+{
+	info->name = (const char*)glGetString(GL_RENDERER);
+	info->vendor = (const char*)glGetString(GL_VENDOR);
+	info->version = (const char*)glGetString(GL_VERSION);
+}
+
 static void
 showRaster(Raster *raster, uint32 flags)
 {
