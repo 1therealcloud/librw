@@ -1109,6 +1109,18 @@ createSwapchain(void)
 	vkb::SwapchainBuilder builder(vkGlobals.physDevice, vkGlobals.device, vkGlobals.surface,
 		vkGlobals.queueFamily, vkGlobals.queueFamily);
 	VkPresentModeKHR presentMode = choosePresentMode();
+	VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+		VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	// the gamma curve's input, not on ffx's swapchain
+	VkSurfaceCapabilitiesKHR caps;
+	bool32 localRead = vkGlobals.localRead &&
+		vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGlobals.physDevice, vkGlobals.surface, &caps) == VK_SUCCESS &&
+		(caps.supportedUsageFlags & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+#ifdef USE_AMD_FSR
+	localRead = localRead && !frameGen;
+#endif
+	if(localRead)
+		usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 	const VkSurfaceFormatKHR rgba = { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
 	const VkSurfaceFormatKHR bgra = { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
 	builder.set_desired_format(preferRgba8 ? rgba : bgra)
@@ -1116,8 +1128,7 @@ createSwapchain(void)
 	       .set_desired_extent(w, h)
 	       // mailbox keeps one queued besides the shown one, dwm may hold another
 	       .set_desired_min_image_count(presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? 4 : 3)
-	       .set_image_usage_flags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-	                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+	       .set_image_usage_flags(usage)
 	       .set_old_swapchain(vkGlobals.swapchain);
 #ifdef _WIN32
 	// a window over the whole screen stays a window: the driver's own exclusive mode set the display's mode again on
@@ -1145,6 +1156,7 @@ createSwapchain(void)
 	destroyGammaTarget();
 	if(vkGlobals.swapchain)
 		vkDestroySwapchainKHR(vkGlobals.device, vkGlobals.swapchain, nil);
+	vkGlobals.swapchainLocalRead = localRead;
 #ifdef USE_AMD_FSR
 	if(frameGen){
 		vkGlobals.swapchain = VK_NULL_HANDLE;
@@ -1661,6 +1673,13 @@ static VkImage gammaImage;
 static VmaAllocation gammaAlloc;
 static VkImageView gammaView;
 static VkImageLayout gammaImageLayout;
+// optimisation: with local read the swapchain image is read where it's drawn, no copy. a set for each image
+#include "shaders/spv/gamma_local_frag.spv.inc"
+static VkDescriptorSetLayout gammaLocalSetLayout;
+static VkPipelineLayout gammaLocalLayout;
+static VkDescriptorPool gammaLocalPool;
+static VkDescriptorSet *gammaLocalSets;
+static VkPipeline gammaLocalPipeline;
 
 void
 setGamma(float32 exponent)
@@ -1700,6 +1719,13 @@ openGamma(void)
 	ainfo.descriptorSetCount = 1;
 	ainfo.pSetLayouts = &gammaSetLayout;
 	vkAllocateDescriptorSets(vkGlobals.device, &ainfo, &gammaSet);
+
+	if(vkGlobals.localRead){
+		bind.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+		vkCreateDescriptorSetLayout(vkGlobals.device, &linfo, nil, &gammaLocalSetLayout);
+		pinfo.pSetLayouts = &gammaLocalSetLayout;
+		vkCreatePipelineLayout(vkGlobals.device, &pinfo, nil, &gammaLocalLayout);
+	}
 }
 
 // the device is idle
@@ -1716,6 +1742,16 @@ destroyGammaTarget(void)
 	gammaView = VK_NULL_HANDLE;
 	gammaImage = VK_NULL_HANDLE;
 	gammaAlloc = nil;
+
+	if(gammaLocalPipeline)
+		vkDestroyPipeline(vkGlobals.device, gammaLocalPipeline, nil);
+	if(gammaLocalPool)
+		vkDestroyDescriptorPool(vkGlobals.device, gammaLocalPool, nil);
+	if(gammaLocalSets)
+		rwFree(gammaLocalSets);
+	gammaLocalPipeline = VK_NULL_HANDLE;
+	gammaLocalPool = VK_NULL_HANDLE;
+	gammaLocalSets = nil;
 }
 
 static void
@@ -1725,63 +1761,29 @@ closeGamma(void)
 	vkDestroyDescriptorPool(vkGlobals.device, gammaPool, nil);
 	vkDestroyPipelineLayout(vkGlobals.device, gammaLayout, nil);
 	vkDestroyDescriptorSetLayout(vkGlobals.device, gammaSetLayout, nil);
+	if(gammaLocalLayout)
+		vkDestroyPipelineLayout(vkGlobals.device, gammaLocalLayout, nil);
+	if(gammaLocalSetLayout)
+		vkDestroyDescriptorSetLayout(vkGlobals.device, gammaLocalSetLayout, nil);
 	gammaPool = VK_NULL_HANDLE;
 	gammaSet = VK_NULL_HANDLE;
 	gammaLayout = VK_NULL_HANDLE;
 	gammaSetLayout = VK_NULL_HANDLE;
+	gammaLocalLayout = VK_NULL_HANDLE;
+	gammaLocalSetLayout = VK_NULL_HANDLE;
 }
 
-// copy of the swapchain image and the pipeline for its format
+// the curve over the swapchain image's format
 static bool32
-createGammaTarget(void)
+makeGammaPipeline(VkPipelineLayout layout, const uint32 *frag, size_t fragSize, VkPipeline *pipeline)
 {
-	VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
-	ici.imageType = VK_IMAGE_TYPE_2D;
-	ici.format = vkGlobals.colorFormat;
-	ici.extent.width = vkGlobals.extent.width;
-	ici.extent.height = vkGlobals.extent.height;
-	ici.extent.depth = 1;
-	ici.mipLevels = 1;
-	ici.arrayLayers = 1;
-	ici.samples = VK_SAMPLE_COUNT_1_BIT;
-	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-	ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-	VmaAllocationCreateInfo aci = {};
-	aci.usage = VMA_MEMORY_USAGE_AUTO;
-	aci.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-	if(!VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &gammaImage, &gammaAlloc, nil)))
-		return 0;
-	gammaImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-	vci.image = gammaImage;
-	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	vci.format = vkGlobals.colorFormat;
-	vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	vci.subresourceRange.levelCount = 1;
-	vci.subresourceRange.layerCount = 1;
-	if(!VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &gammaView))){
-		destroyGammaTarget();
-		return 0;
-	}
-	// the set isn't in use, the last frame that read it was before the idle swapchain change
-	VkDescriptorImageInfo img = {};
-	img.sampler = getSampler(Texture::NEAREST, Texture::CLAMP, Texture::CLAMP, 1, 0);
-	img.imageView = gammaView;
-	img.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	w.dstSet = gammaSet;
-	w.descriptorCount = 1;
-	w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	w.pImageInfo = &img;
-	vkUpdateDescriptorSets(vkGlobals.device, 1, &w, 0, nil);
-
 	VkShaderModule vs, fs;
 	VkShaderModuleCreateInfo mci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
 	mci.codeSize = sizeof(gamma_vert_spv);
 	mci.pCode = gamma_vert_spv;
 	vkCreateShaderModule(vkGlobals.device, &mci, nil, &vs);
-	mci.codeSize = sizeof(gamma_frag_spv);
-	mci.pCode = gamma_frag_spv;
+	mci.codeSize = fragSize;
+	mci.pCode = frag;
 	vkCreateShaderModule(vkGlobals.device, &mci, nil, &fs);
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1828,12 +1830,97 @@ createGammaTarget(void)
 	gpi.pMultisampleState = &ms;
 	gpi.pColorBlendState = &cb;
 	gpi.pDynamicState = &ds;
-	gpi.layout = gammaLayout;
-	VkResult res = vkCreateGraphicsPipelines(vkGlobals.device, VK_NULL_HANDLE, 1, &gpi, nil, &gammaPipeline);
+	gpi.layout = layout;
+	VkResult res = vkCreateGraphicsPipelines(vkGlobals.device, VK_NULL_HANDLE, 1, &gpi, nil, pipeline);
 	vkDestroyShaderModule(vkGlobals.device, vs, nil);
 	vkDestroyShaderModule(vkGlobals.device, fs, nil);
 	if(!VKCHECK(res)){
-		gammaPipeline = VK_NULL_HANDLE;
+		*pipeline = VK_NULL_HANDLE;
+		return 0;
+	}
+	return 1;
+}
+
+// the swapchain images' sets and the local read pipeline
+static bool32
+createGammaLocal(void)
+{
+	VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, vkGlobals.numImages };
+	VkDescriptorPoolCreateInfo dinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+	dinfo.maxSets = vkGlobals.numImages;
+	dinfo.poolSizeCount = 1;
+	dinfo.pPoolSizes = &size;
+	if(!VKCHECK(vkCreateDescriptorPool(vkGlobals.device, &dinfo, nil, &gammaLocalPool)))
+		return 0;
+	gammaLocalSets = rwNewT(VkDescriptorSet, vkGlobals.numImages, MEMDUR_EVENT | ID_DRIVER);
+	for(uint32 i = 0; i < vkGlobals.numImages; i++){
+		VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+		ainfo.descriptorPool = gammaLocalPool;
+		ainfo.descriptorSetCount = 1;
+		ainfo.pSetLayouts = &gammaLocalSetLayout;
+		vkAllocateDescriptorSets(vkGlobals.device, &ainfo, &gammaLocalSets[i]);
+		VkDescriptorImageInfo img = {};
+		img.imageView = vkGlobals.imageViews[i];
+		img.imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
+		VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+		w.dstSet = gammaLocalSets[i];
+		w.descriptorCount = 1;
+		w.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+		w.pImageInfo = &img;
+		vkUpdateDescriptorSets(vkGlobals.device, 1, &w, 0, nil);
+	}
+	if(!makeGammaPipeline(gammaLocalLayout, gamma_local_frag_spv, sizeof(gamma_local_frag_spv), &gammaLocalPipeline)){
+		destroyGammaTarget();
+		return 0;
+	}
+	return 1;
+}
+
+// copy of the swapchain image
+static bool32
+createGammaTarget(void)
+{
+	VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = vkGlobals.colorFormat;
+	ici.extent.width = vkGlobals.extent.width;
+	ici.extent.height = vkGlobals.extent.height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	VmaAllocationCreateInfo aci = {};
+	aci.usage = VMA_MEMORY_USAGE_AUTO;
+	aci.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	if(!VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &gammaImage, &gammaAlloc, nil)))
+		return 0;
+	gammaImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+	vci.image = gammaImage;
+	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	vci.format = vkGlobals.colorFormat;
+	vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	vci.subresourceRange.levelCount = 1;
+	vci.subresourceRange.layerCount = 1;
+	if(!VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &gammaView))){
+		destroyGammaTarget();
+		return 0;
+	}
+	// the set isn't in use, the last frame that read it was before the idle swapchain change
+	VkDescriptorImageInfo img = {};
+	img.sampler = getSampler(Texture::NEAREST, Texture::CLAMP, Texture::CLAMP, 1, 0);
+	img.imageView = gammaView;
+	img.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	w.dstSet = gammaSet;
+	w.descriptorCount = 1;
+	w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w.pImageInfo = &img;
+	vkUpdateDescriptorSets(vkGlobals.device, 1, &w, 0, nil);
+
+	if(!makeGammaPipeline(gammaLayout, gamma_frag_spv, sizeof(gamma_frag_spv), &gammaPipeline)){
 		destroyGammaTarget();
 		return 0;
 	}
@@ -1893,8 +1980,40 @@ applyGammaTo(VkCommandBuffer cmd, VkImage image, VkImageView view, VkImageLayout
 static void
 applyGamma(VkCommandBuffer cmd)
 {
-	applyGammaTo(cmd, vkGlobals.images[vkGlobals.imageIndex], vkGlobals.imageViews[vkGlobals.imageIndex],
-		&vkGlobals.imageLayouts[vkGlobals.imageIndex]);
+	uint32 i = vkGlobals.imageIndex;
+	VkImageLayout *layout = &vkGlobals.imageLayouts[i];
+	if(!vkGlobals.swapchainLocalRead){
+		applyGammaTo(cmd, vkGlobals.images[i], vkGlobals.imageViews[i], layout);
+		return;
+	}
+	if(gammaExponent == 1.0f || *layout == VK_IMAGE_LAYOUT_UNDEFINED)
+		return;
+	if(gammaLocalPipeline == VK_NULL_HANDLE && !createGammaLocal())
+		return;
+
+	transitionImage(cmd, vkGlobals.images[i], VK_IMAGE_ASPECT_COLOR_BIT, *layout, VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR);
+	*layout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
+
+	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	color.imageView = vkGlobals.imageViews[i];
+	color.imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
+	color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+	info.renderArea.extent = vkGlobals.extent;
+	info.layerCount = 1;
+	info.colorAttachmentCount = 1;
+	info.pColorAttachments = &color;
+	vkCmdBeginRendering(cmd, &info);
+	VkViewport vp = { 0.0f, 0.0f, (float)vkGlobals.extent.width, (float)vkGlobals.extent.height, 0.0f, 1.0f };
+	VkRect2D scissor = { { 0, 0 }, vkGlobals.extent };
+	vkCmdSetViewport(cmd, 0, 1, &vp);
+	vkCmdSetScissor(cmd, 0, 1, &scissor);
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gammaLocalPipeline);
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gammaLocalLayout, 0, 1, &gammaLocalSets[i], 0, nil);
+	vkCmdPushConstants(cmd, gammaLocalLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float32), &gammaExponent);
+	vkCmdDraw(cmd, 3, 1, 0, 0);
+	vkCmdEndRendering(cmd);
 }
 
 /*
@@ -2494,6 +2613,10 @@ startVulkan(void)
 	fsr.pipelineFragmentShadingRate = VK_TRUE;
 	vkGlobals.shadingRate = phys.enable_extension_if_present(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) &&
 		phys.enable_extension_features_if_present(fsr);
+	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR lr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR };
+	lr.dynamicRenderingLocalRead = VK_TRUE;
+	vkGlobals.localRead = phys.enable_extension_if_present(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) &&
+		phys.enable_extension_features_if_present(lr);
 #ifdef USE_AMD_FSR
 	// fsr picks its fp16 and wave size shaders by what's enabled
 	VkPhysicalDeviceVulkan11Features fsr11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };

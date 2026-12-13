@@ -113,6 +113,9 @@ struct VkGlobals
 	bool32 independentBlend;
 	// pipelineFragmentShadingRate, setCoarseShading
 	bool32 shadingRate;
+	// VK_KHR_dynamic_rendering_local_read, the gamma curve reads the frame where it's drawn
+	bool32 localRead;
+	bool32 swapchainLocalRead;	// its images are input attachments too
 	// VK_NV_low_latency2 with present ids, nvidia reflex
 	bool32 lowLatency;
 #ifdef USE_AMD_FSR

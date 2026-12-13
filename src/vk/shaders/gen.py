@@ -34,6 +34,7 @@ variants = [
 	("matfx_env_noAT_frag", "matfx_env.frag", ["-DNO_ALPHATEST"]),
 	("gamma_vert", "gamma.vert", []),
 	("gamma_frag", "gamma.frag", []),
+	("gamma_local_frag", "gamma_local.frag", []),
 	# ray traced shadows, with ray queries
 	("rtshadow_vert", "rtshadow.vert", []),
 	("rttrace_frag", "rttrace.frag", []),
