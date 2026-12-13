@@ -26,6 +26,7 @@
 #include "vkraster.h"
 #include "vkshader.h"
 #include "vkstate.h"
+#include "vkcontext.h"
 #include "vkpipe.h"
 #include "vktarget.h"
 #include "vkrt.h"
@@ -35,9 +36,6 @@
 
 namespace rw {
 namespace vk {
-
-int32   alphaFunc;
-float32 alphaRef;
 
 // the alpha test compares 8-bit alphas as d3d and the ps2 did, its bounds half a step off the ref: an alpha at the
 // ref (the cars' glass, 128 under the dual pass's 128) doesn't pass or fail by the interpolation's rounding per pixel
@@ -54,24 +52,14 @@ static const float32 ALPHA_HALF_STEP = 0.5f/255.0f;
 #define SETS_PER_POOL 4096
 #define PIPELINE_MAP_SIZE 8192	// 4096 pipelines before it grows
 
+// the main thread's
+static DrawContext mainContext;
+thread_local DrawContext *dc = &mainContext;
+
 VkPipelineLayout pipelineLayout;
 uint32 recordSerial = 1;
 static VkDescriptorSetLayout uniformSetLayout, textureSetLayout;
 static VkPipelineCache pipelineCache;
-
-static UniformState uniformState;
-static UniformScene uniformScene;
-static UniformObject uniformObject;
-static UniformObject lastObject;	// as last written to the ring
-static UniformPush uniformPush;
-static UniformUser uniformUser;
-
-static bool32 stateDirty = 1;
-static bool32 sceneDirty = 1;
-static bool32 objectDirty = 1;
-static bool32 lastObjectValid;
-static bool32 pushDirty = 1;
-static bool32 userDirty = 1;
 
 // members of the User block, ids NUM_UNIFORMS+i
 struct UserUniform
@@ -104,7 +92,6 @@ static UniformRing rings[VK_MAX_FRAMES];
 static uint32 ringAlign;
 static uint32 ringPos;
 static uint32 ringHighWater;	// of the last frame
-static uint32 dynOffsets[NUM_UNIFORM_BINDINGS];
 
 /*
  * texture descriptor sets, cached per (view, sampler) of both stages
@@ -135,76 +122,6 @@ static int32 texPoolUsed;	// sets allocated from the last pool
 static VkDescriptorPool spareTexPool;	// made in beginFrameState before the last one runs out
 static VkDescriptorSet *freeSets;	// dropped sets that are safe to rewrite
 static int32 numFreeSets, maxFreeSets;
-static VkDescriptorSet boundTexSet;
-static bool32 texCheckDirty = 1;
-
-struct RwRasterStateCache {
-	Raster *raster;
-	Texture::Addressing addressingU;
-	Texture::Addressing addressingV;
-	Texture::FilterMode filter;
-	int32 maxAniso;
-};
-
-// cached RW render states
-struct RwStateCache {
-	bool32 vertexAlpha;
-	uint32 alphaTestEnable;
-	uint32 alphaFunc;
-	bool32 textureAlpha;
-	bool32 blendEnable;
-	uint32 srcblend, destblend;
-	uint32 zwrite;
-	uint32 ztest;
-	uint32 cullmode;
-	uint32 stencilenable;
-	uint32 stencilpass;
-	uint32 stencilfail;
-	uint32 stencilzfail;
-	uint32 stencilfunc;
-	uint32 stencilref;
-	uint32 stencilmask;
-	uint32 stencilwritemask;
-	uint32 fogEnable;
-	float32 fogStart;
-	float32 fogEnd;
-
-	// emulation of PS2 GS
-	bool32 gsalpha;
-	uint32 gsalpharef;
-
-	RwRasterStateCache texstage[MAXNUMSTAGES];
-};
-static RwStateCache rwStateCache;
-
-// vulkan state that is dynamic, set on the command buffer
-struct VkDynState {
-	VkCullModeFlags cullMode;
-	VkFrontFace frontFace;
-	VkBool32 depthTest;
-	VkBool32 depthWrite;
-	VkCompareOp depthCompare;
-	VkBool32 stencilTest;
-	VkStencilOp stencilFail, stencilPass, stencilZFail;
-	VkCompareOp stencilCompare;
-	uint32 stencilRef, stencilMask, stencilWriteMask;
-	VkPrimitiveTopology topology;
-	uint32 shadingRate;
-};
-static VkDynState curDynState, oldDynState;
-
-// state that goes into the pipeline key
-struct PipelineKey {
-	uint64 layoutHash;
-	int32 shader;
-	uint32 blend;	// enable | src<<1 | dst<<5
-	VkFormat colorFormat;
-	VkFormat depthFormat;
-	uint32 topologyClass;
-	uint32 samples;
-	uint32 motion;	// MotionMode
-	uint32 pad;
-};
 
 // the motion attachment of the pipeline, MOTION_FORMAT after the colour
 enum MotionMode {
@@ -212,10 +129,6 @@ enum MotionMode {
 	MOTION_KEEP,	// there, not written
 	MOTION_WRITE	// written, the shaders' MOTION specialized to true
 };
-
-static VkFormat curColorFormat, curDepthFormat;
-static uint32 curSamples;
-static bool32 curMotion;	// the target has the motion attachment
 
 // what reads the uniforms and push constants, the pn triangles' stages with tessellation
 static VkShaderStageFlags
@@ -227,19 +140,11 @@ uniformStages(void)
 	return stages;
 }
 
-// current vertex layout
-#define MAX_VTX_BINDINGS 5
 // shaders read all of pos..tex1, attributes a layout doesn't have come from a stride 0 buffer of zeroes
 #define ZERO_BINDING 7
 #define NUM_SHADER_INPUTS 7
-#define MAX_VTX_ATTRIBS 16
 static VkBuffer zeroBuffer;
 static VmaAllocation zeroAlloc;
-static VkVertexInputBindingDescription curBindings[MAX_VTX_BINDINGS];
-static VkVertexInputAttributeDescription curAttribs[MAX_VTX_ATTRIBS];
-static int curNumBindings, curNumAttribs;
-static uint64 curLayoutHash;
-static bool32 vertexInputDirty;	// for vkCmdSetVertexInputEXT
 
 // a pipeline as it goes into the keys file, with the layout unless it's dynamic
 struct PipelineRecord {
@@ -266,12 +171,6 @@ static int32 numPendingRecs;
 static bool32 cacheDirty;
 static uint32 framesSinceSave;
 
-// what is bound on the current command buffer
-static VkCommandBuffer lastCmd;
-static VkPipeline boundPipeline;
-static bool32 uniformSetDirty;
-static bool32 textureSetDirty;
-static bool32 rtSetsDirty;
 static void dropTexSets(Raster *raster);
 
 static VkImage whiteImage;
@@ -550,10 +449,10 @@ getPipeline(const PipelineKey *key)
 		rec.numBindings = 0;
 		rec.numAttribs = 0;
 		if(!vkGlobals.vertexInputDynamic){
-			rec.numBindings = curNumBindings;
-			rec.numAttribs = curNumAttribs;
-			memcpy(rec.bindings, curBindings, curNumBindings*sizeof(*curBindings));
-			memcpy(rec.attribs, curAttribs, curNumAttribs*sizeof(*curAttribs));
+			rec.numBindings = dc->curNumBindings;
+			rec.numAttribs = dc->curNumAttribs;
+			memcpy(rec.bindings, dc->curBindings, dc->curNumBindings*sizeof(*dc->curBindings));
+			memcpy(rec.attribs, dc->curAttribs, dc->curNumAttribs*sizeof(*dc->curAttribs));
 		}
 		VkPipeline p;
 		if(createPipeline(&rec, 0, &p) != VK_SUCCESS){
@@ -924,53 +823,51 @@ setTextureLodBias(float32 bias)
 	int32 b = (int32)floorf(bias/LOD_BIAS_STEP + 0.5f);
 	if(b != texLodBias){
 		texLodBias = b;
-		textureSetDirty = 1;
+		dc->textureSetDirty = 1;
 	}
 }
 
 void
 setAlphaBlend(bool32 enable)
 {
-	rwStateCache.blendEnable = enable;
+	dc->rwStateCache.blendEnable = enable;
 }
 
 bool32
 getAlphaBlend(void)
 {
-	return rwStateCache.blendEnable;
+	return dc->rwStateCache.blendEnable;
 }
 
-bool32 getAlphaTest(void) { return rwStateCache.alphaTestEnable; }
-
-static bool32 farDepth;
+bool32 getAlphaTest(void) { return dc->rwStateCache.alphaTestEnable; }
 
 static void
 updateDepthState(void)
 {
-	if(farDepth){
+	if(dc->farDepth){
 		// only where nothing's been drawn, the depth's still the clear's
-		curDynState.depthTest = VK_TRUE;
-		curDynState.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
-		curDynState.depthWrite = VK_FALSE;
+		dc->curDynState.depthTest = VK_TRUE;
+		dc->curDynState.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
+		dc->curDynState.depthWrite = VK_FALSE;
 		return;
 	}
-	if(rwStateCache.zwrite && !rwStateCache.ztest){
+	if(dc->rwStateCache.zwrite && !dc->rwStateCache.ztest){
 		// have to switch on ztest so writing can work
-		curDynState.depthTest = VK_TRUE;
-		curDynState.depthCompare = VK_COMPARE_OP_ALWAYS;
+		dc->curDynState.depthTest = VK_TRUE;
+		dc->curDynState.depthCompare = VK_COMPARE_OP_ALWAYS;
 	}else{
-		curDynState.depthTest = rwStateCache.ztest ? VK_TRUE : VK_FALSE;
-		curDynState.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
+		dc->curDynState.depthTest = dc->rwStateCache.ztest ? VK_TRUE : VK_FALSE;
+		dc->curDynState.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
 	}
-	curDynState.depthWrite = rwStateCache.zwrite ? VK_TRUE : VK_FALSE;
+	dc->curDynState.depthWrite = dc->rwStateCache.zwrite ? VK_TRUE : VK_FALSE;
 }
 
 static void
 setDepthTest(bool32 enable)
 {
 	enable = enable ? 1 : 0;
-	if(rwStateCache.ztest != enable){
-		rwStateCache.ztest = enable;
+	if(dc->rwStateCache.ztest != enable){
+		dc->rwStateCache.ztest = enable;
 		updateDepthState();
 	}
 }
@@ -979,8 +876,8 @@ static void
 setDepthWrite(bool32 enable)
 {
 	enable = enable ? 1 : 0;
-	if(rwStateCache.zwrite != enable){
-		rwStateCache.zwrite = enable;
+	if(dc->rwStateCache.zwrite != enable){
+		dc->rwStateCache.zwrite = enable;
 		updateDepthState();
 	}
 }
@@ -988,18 +885,18 @@ setDepthWrite(bool32 enable)
 static void
 updateAlphaFunc(void)
 {
-	uint32 shaderfunc = rwStateCache.alphaTestEnable ? rwStateCache.alphaFunc : ALPHAALWAYS;
-	if(alphaFunc != (int32)shaderfunc){
-		alphaFunc = shaderfunc;
-		stateDirty = 1;
+	uint32 shaderfunc = dc->rwStateCache.alphaTestEnable ? dc->rwStateCache.alphaFunc : ALPHAALWAYS;
+	if(dc->alphaFunc != (int32)shaderfunc){
+		dc->alphaFunc = shaderfunc;
+		dc->stateDirty = 1;
 	}
 }
 
 static void
 setAlphaTest(bool32 enable)
 {
-	if(rwStateCache.alphaTestEnable != enable){
-		rwStateCache.alphaTestEnable = enable;
+	if(dc->rwStateCache.alphaTestEnable != enable){
+		dc->rwStateCache.alphaTestEnable = enable;
 		updateAlphaFunc();
 	}
 }
@@ -1007,8 +904,8 @@ setAlphaTest(bool32 enable)
 static void
 setAlphaTestFunction(uint32 function)
 {
-	if(rwStateCache.alphaFunc != function){
-		rwStateCache.alphaFunc = function;
+	if(dc->rwStateCache.alphaFunc != function){
+		dc->rwStateCache.alphaFunc = function;
 		updateAlphaFunc();
 	}
 }
@@ -1016,12 +913,12 @@ setAlphaTestFunction(uint32 function)
 static void
 setVertexAlpha(bool32 enable)
 {
-	if(rwStateCache.vertexAlpha != enable){
-		if(!rwStateCache.textureAlpha){
+	if(dc->rwStateCache.vertexAlpha != enable){
+		if(!dc->rwStateCache.textureAlpha){
 			setAlphaBlend(enable);
 			setAlphaTest(enable);
 		}
-		rwStateCache.vertexAlpha = enable;
+		dc->rwStateCache.vertexAlpha = enable;
 	}
 }
 
@@ -1029,29 +926,29 @@ setVertexAlpha(bool32 enable)
 static void
 setFilterMode(uint32 stage, int32 filter, int32 maxAniso = 1)
 {
-	RwRasterStateCache *ts = &rwStateCache.texstage[stage];
+	RwRasterStateCache *ts = &dc->rwStateCache.texstage[stage];
 	if(ts->filter != (Texture::FilterMode)filter || ts->maxAniso != maxAniso){
 		ts->filter = (Texture::FilterMode)filter;
 		ts->maxAniso = maxAniso;
-		textureSetDirty = 1;
+		dc->textureSetDirty = 1;
 	}
 }
 
 static void
 setAddressU(uint32 stage, int32 addressing)
 {
-	if(rwStateCache.texstage[stage].addressingU != (Texture::Addressing)addressing){
-		rwStateCache.texstage[stage].addressingU = (Texture::Addressing)addressing;
-		textureSetDirty = 1;
+	if(dc->rwStateCache.texstage[stage].addressingU != (Texture::Addressing)addressing){
+		dc->rwStateCache.texstage[stage].addressingU = (Texture::Addressing)addressing;
+		dc->textureSetDirty = 1;
 	}
 }
 
 static void
 setAddressV(uint32 stage, int32 addressing)
 {
-	if(rwStateCache.texstage[stage].addressingV != (Texture::Addressing)addressing){
-		rwStateCache.texstage[stage].addressingV = (Texture::Addressing)addressing;
-		textureSetDirty = 1;
+	if(dc->rwStateCache.texstage[stage].addressingV != (Texture::Addressing)addressing){
+		dc->rwStateCache.texstage[stage].addressingV = (Texture::Addressing)addressing;
+		dc->textureSetDirty = 1;
 	}
 }
 
@@ -1059,9 +956,9 @@ static void
 setRasterStage(uint32 stage, Raster *raster)
 {
 	bool32 alpha;
-	if(raster != rwStateCache.texstage[stage].raster){
-		rwStateCache.texstage[stage].raster = raster;
-		textureSetDirty = 1;
+	if(raster != dc->rwStateCache.texstage[stage].raster){
+		dc->rwStateCache.texstage[stage].raster = raster;
+		dc->textureSetDirty = 1;
 		if(raster){
 			VkRaster *natras = PLUGINOFFSET(VkRaster, raster, nativeRasterOffset);
 			alpha = natras->hasAlpha;
@@ -1069,9 +966,9 @@ setRasterStage(uint32 stage, Raster *raster)
 			alpha = 0;
 
 		if(stage == 0){
-			if(alpha != rwStateCache.textureAlpha){
-				rwStateCache.textureAlpha = alpha;
-				if(!rwStateCache.vertexAlpha){
+			if(alpha != dc->rwStateCache.textureAlpha){
+				dc->rwStateCache.textureAlpha = alpha;
+				if(!dc->rwStateCache.vertexAlpha){
 					setAlphaBlend(alpha);
 					setAlphaTest(alpha);
 				}
@@ -1085,7 +982,7 @@ evictRaster(Raster *raster)
 {
 	int i;
 	for(i = 0; i < MAXNUMSTAGES; i++){
-		if(rwStateCache.texstage[i].raster != raster)
+		if(dc->rwStateCache.texstage[i].raster != raster)
 			continue;
 		setRasterStage(i, nil);
 	}
@@ -1096,8 +993,8 @@ void
 rasterReplaced(Raster *raster)
 {
 	for(int i = 0; i < MAXNUMSTAGES; i++)
-		if(rwStateCache.texstage[i].raster == raster)
-			textureSetDirty = 1;
+		if(dc->rwStateCache.texstage[i].raster == raster)
+			dc->textureSetDirty = 1;
 	dropTexSets(raster);
 }
 
@@ -1140,11 +1037,11 @@ setRenderState(int32 state, void *pvalue)
 		break;
 	case SRCBLEND:
 		if(value < nelem(blendMap))
-			rwStateCache.srcblend = value;
+			dc->rwStateCache.srcblend = value;
 		break;
 	case DESTBLEND:
 		if(value < nelem(blendMap))
-			rwStateCache.destblend = value;
+			dc->rwStateCache.destblend = value;
 		break;
 	case ZTESTENABLE:
 		setDepthTest(value);
@@ -1153,9 +1050,9 @@ setRenderState(int32 state, void *pvalue)
 		setDepthWrite(value);
 		break;
 	case FOGENABLE:
-		if(rwStateCache.fogEnable != value){
-			rwStateCache.fogEnable = value;
-			stateDirty = 1;
+		if(dc->rwStateCache.fogEnable != value){
+			dc->rwStateCache.fogEnable = value;
+			dc->stateDirty = 1;
 		}
 		break;
 	case FOGCOLOR:
@@ -1164,64 +1061,64 @@ setRenderState(int32 state, void *pvalue)
 		c.green = value>>8;
 		c.blue = value>>16;
 		c.alpha = value>>24;
-		convColor(&uniformState.fogColor, &c);
-		stateDirty = 1;
+		convColor(&dc->uniformState.fogColor, &c);
+		dc->stateDirty = 1;
 		break;
 	case CULLMODE:
-		if(rwStateCache.cullmode != value){
-			rwStateCache.cullmode = value;
-			curDynState.cullMode = value == CULLNONE ? VK_CULL_MODE_NONE :
+		if(dc->rwStateCache.cullmode != value){
+			dc->rwStateCache.cullmode = value;
+			dc->curDynState.cullMode = value == CULLNONE ? VK_CULL_MODE_NONE :
 				value == CULLBACK ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
 		}
 		break;
 
 	case STENCILENABLE:
-		rwStateCache.stencilenable = value;
-		curDynState.stencilTest = !!value;
+		dc->rwStateCache.stencilenable = value;
+		dc->curDynState.stencilTest = !!value;
 		break;
 	case STENCILFAIL:
-		rwStateCache.stencilfail = value;
-		curDynState.stencilFail = stencilOpMap[value < nelem(stencilOpMap) ? value : 0];
+		dc->rwStateCache.stencilfail = value;
+		dc->curDynState.stencilFail = stencilOpMap[value < nelem(stencilOpMap) ? value : 0];
 		break;
 	case STENCILZFAIL:
-		rwStateCache.stencilzfail = value;
-		curDynState.stencilZFail = stencilOpMap[value < nelem(stencilOpMap) ? value : 0];
+		dc->rwStateCache.stencilzfail = value;
+		dc->curDynState.stencilZFail = stencilOpMap[value < nelem(stencilOpMap) ? value : 0];
 		break;
 	case STENCILPASS:
-		rwStateCache.stencilpass = value;
-		curDynState.stencilPass = stencilOpMap[value < nelem(stencilOpMap) ? value : 0];
+		dc->rwStateCache.stencilpass = value;
+		dc->curDynState.stencilPass = stencilOpMap[value < nelem(stencilOpMap) ? value : 0];
 		break;
 	case STENCILFUNCTION:
-		rwStateCache.stencilfunc = value;
-		curDynState.stencilCompare = stencilFuncMap[value < nelem(stencilFuncMap) ? value : 0];
+		dc->rwStateCache.stencilfunc = value;
+		dc->curDynState.stencilCompare = stencilFuncMap[value < nelem(stencilFuncMap) ? value : 0];
 		break;
 	case STENCILFUNCTIONREF:
-		rwStateCache.stencilref = value;
-		curDynState.stencilRef = value;
+		dc->rwStateCache.stencilref = value;
+		dc->curDynState.stencilRef = value;
 		break;
 	case STENCILFUNCTIONMASK:
-		rwStateCache.stencilmask = value;
-		curDynState.stencilMask = value;
+		dc->rwStateCache.stencilmask = value;
+		dc->curDynState.stencilMask = value;
 		break;
 	case STENCILFUNCTIONWRITEMASK:
-		rwStateCache.stencilwritemask = value;
-		curDynState.stencilWriteMask = value;
+		dc->rwStateCache.stencilwritemask = value;
+		dc->curDynState.stencilWriteMask = value;
 		break;
 
 	case ALPHATESTFUNC:
 		setAlphaTestFunction(value);
 		break;
 	case ALPHATESTREF:
-		if(alphaRef != value/255.0f){
-			alphaRef = value/255.0f;
-			stateDirty = 1;
+		if(dc->alphaRef != value/255.0f){
+			dc->alphaRef = value/255.0f;
+			dc->stateDirty = 1;
 		}
 		break;
 	case GSALPHATEST:
-		rwStateCache.gsalpha = value;
+		dc->rwStateCache.gsalpha = value;
 		break;
 	case GSALPHATESTREF:
-		rwStateCache.gsalpharef = value;
+		dc->rwStateCache.gsalpharef = value;
 	}
 }
 
@@ -1232,85 +1129,85 @@ getRenderState(int32 state)
 	RGBA rgba;
 	switch(state){
 	case TEXTURERASTER:
-		return rwStateCache.texstage[0].raster;
+		return dc->rwStateCache.texstage[0].raster;
 	case TEXTUREADDRESS:
-		if(rwStateCache.texstage[0].addressingU == rwStateCache.texstage[0].addressingV)
-			val = rwStateCache.texstage[0].addressingU;
+		if(dc->rwStateCache.texstage[0].addressingU == dc->rwStateCache.texstage[0].addressingV)
+			val = dc->rwStateCache.texstage[0].addressingU;
 		else
 			val = 0;	// invalid
 		break;
 	case TEXTUREADDRESSU:
-		val = rwStateCache.texstage[0].addressingU;
+		val = dc->rwStateCache.texstage[0].addressingU;
 		break;
 	case TEXTUREADDRESSV:
-		val = rwStateCache.texstage[0].addressingV;
+		val = dc->rwStateCache.texstage[0].addressingV;
 		break;
 	case TEXTUREFILTER:
-		val = rwStateCache.texstage[0].filter;
+		val = dc->rwStateCache.texstage[0].filter;
 		break;
 
 	case VERTEXALPHA:
-		val = rwStateCache.vertexAlpha;
+		val = dc->rwStateCache.vertexAlpha;
 		break;
 	case SRCBLEND:
-		val = rwStateCache.srcblend;
+		val = dc->rwStateCache.srcblend;
 		break;
 	case DESTBLEND:
-		val = rwStateCache.destblend;
+		val = dc->rwStateCache.destblend;
 		break;
 	case ZTESTENABLE:
-		val = rwStateCache.ztest;
+		val = dc->rwStateCache.ztest;
 		break;
 	case ZWRITEENABLE:
-		val = rwStateCache.zwrite;
+		val = dc->rwStateCache.zwrite;
 		break;
 	case FOGENABLE:
-		val = rwStateCache.fogEnable;
+		val = dc->rwStateCache.fogEnable;
 		break;
 	case FOGCOLOR:
-		convColor(&rgba, &uniformState.fogColor);
+		convColor(&rgba, &dc->uniformState.fogColor);
 		val = RWRGBAINT(rgba.red, rgba.green, rgba.blue, rgba.alpha);
 		break;
 	case CULLMODE:
-		val = rwStateCache.cullmode;
+		val = dc->rwStateCache.cullmode;
 		break;
 
 	case STENCILENABLE:
-		val = rwStateCache.stencilenable;
+		val = dc->rwStateCache.stencilenable;
 		break;
 	case STENCILFAIL:
-		val = rwStateCache.stencilfail;
+		val = dc->rwStateCache.stencilfail;
 		break;
 	case STENCILZFAIL:
-		val = rwStateCache.stencilzfail;
+		val = dc->rwStateCache.stencilzfail;
 		break;
 	case STENCILPASS:
-		val = rwStateCache.stencilpass;
+		val = dc->rwStateCache.stencilpass;
 		break;
 	case STENCILFUNCTION:
-		val = rwStateCache.stencilfunc;
+		val = dc->rwStateCache.stencilfunc;
 		break;
 	case STENCILFUNCTIONREF:
-		val = rwStateCache.stencilref;
+		val = dc->rwStateCache.stencilref;
 		break;
 	case STENCILFUNCTIONMASK:
-		val = rwStateCache.stencilmask;
+		val = dc->rwStateCache.stencilmask;
 		break;
 	case STENCILFUNCTIONWRITEMASK:
-		val = rwStateCache.stencilwritemask;
+		val = dc->rwStateCache.stencilwritemask;
 		break;
 
 	case ALPHATESTFUNC:
-		val = rwStateCache.alphaFunc;
+		val = dc->rwStateCache.alphaFunc;
 		break;
 	case ALPHATESTREF:
-		val = (uint32)(alphaRef*255.0f + 0.5f);
+		val = (uint32)(dc->alphaRef*255.0f + 0.5f);
 		break;
 	case GSALPHATEST:
-		val = rwStateCache.gsalpha;
+		val = dc->rwStateCache.gsalpha;
 		break;
 	case GSALPHATESTREF:
-		val = rwStateCache.gsalpharef;
+		val = dc->rwStateCache.gsalpharef;
 		break;
 	default:
 		val = 0;
@@ -1321,89 +1218,89 @@ getRenderState(int32 state)
 void
 resetRenderState(void)
 {
-	rwStateCache.alphaFunc = ALPHAGREATEREQUAL;
-	alphaFunc = 0;
-	alphaRef = 10.0f/255.0f;
-	uniformState.fogDisable = 1.0f;
-	uniformState.fogStart = 0.0f;
-	uniformState.fogEnd = 0.0f;
-	uniformState.fogRange = 0.0f;
-	uniformState.fogColor = { 1.0f, 1.0f, 1.0f, 1.0f };
-	rwStateCache.gsalpha = 0;
-	rwStateCache.gsalpharef = 128;
-	stateDirty = 1;
-	sceneDirty = 1;
-	objectDirty = 1;
+	dc->rwStateCache.alphaFunc = ALPHAGREATEREQUAL;
+	dc->alphaFunc = 0;
+	dc->alphaRef = 10.0f/255.0f;
+	dc->uniformState.fogDisable = 1.0f;
+	dc->uniformState.fogStart = 0.0f;
+	dc->uniformState.fogEnd = 0.0f;
+	dc->uniformState.fogRange = 0.0f;
+	dc->uniformState.fogColor = { 1.0f, 1.0f, 1.0f, 1.0f };
+	dc->rwStateCache.gsalpha = 0;
+	dc->rwStateCache.gsalpharef = 128;
+	dc->stateDirty = 1;
+	dc->sceneDirty = 1;
+	dc->objectDirty = 1;
 
-	rwStateCache.vertexAlpha = 0;
-	rwStateCache.textureAlpha = 0;
-	rwStateCache.alphaTestEnable = 0;
+	dc->rwStateCache.vertexAlpha = 0;
+	dc->rwStateCache.textureAlpha = 0;
+	dc->rwStateCache.alphaTestEnable = 0;
 
-	rwStateCache.blendEnable = 0;
-	rwStateCache.srcblend = BLENDSRCALPHA;
-	rwStateCache.destblend = BLENDINVSRCALPHA;
+	dc->rwStateCache.blendEnable = 0;
+	dc->rwStateCache.srcblend = BLENDSRCALPHA;
+	dc->rwStateCache.destblend = BLENDINVSRCALPHA;
 
-	rwStateCache.zwrite = 1;
-	rwStateCache.ztest = 1;
+	dc->rwStateCache.zwrite = 1;
+	dc->rwStateCache.ztest = 1;
 	updateDepthState();
 
-	rwStateCache.cullmode = CULLNONE;
-	curDynState.cullMode = VK_CULL_MODE_NONE;
-	curDynState.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	dc->rwStateCache.cullmode = CULLNONE;
+	dc->curDynState.cullMode = VK_CULL_MODE_NONE;
+	dc->curDynState.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 
-	rwStateCache.stencilenable = 0;
-	curDynState.stencilTest = VK_FALSE;
-	rwStateCache.stencilfail = STENCILKEEP;
-	curDynState.stencilFail = VK_STENCIL_OP_KEEP;
-	rwStateCache.stencilzfail = STENCILKEEP;
-	curDynState.stencilZFail = VK_STENCIL_OP_KEEP;
-	rwStateCache.stencilpass = STENCILKEEP;
-	curDynState.stencilPass = VK_STENCIL_OP_KEEP;
-	rwStateCache.stencilfunc = STENCILALWAYS;
-	curDynState.stencilCompare = VK_COMPARE_OP_ALWAYS;
-	rwStateCache.stencilref = 0;
-	curDynState.stencilRef = 0;
-	rwStateCache.stencilmask = 0xFFFFFFFF;
-	curDynState.stencilMask = 0xFFFFFFFF;
-	rwStateCache.stencilwritemask = 0xFFFFFFFF;
-	curDynState.stencilWriteMask = 0xFFFFFFFF;
+	dc->rwStateCache.stencilenable = 0;
+	dc->curDynState.stencilTest = VK_FALSE;
+	dc->rwStateCache.stencilfail = STENCILKEEP;
+	dc->curDynState.stencilFail = VK_STENCIL_OP_KEEP;
+	dc->rwStateCache.stencilzfail = STENCILKEEP;
+	dc->curDynState.stencilZFail = VK_STENCIL_OP_KEEP;
+	dc->rwStateCache.stencilpass = STENCILKEEP;
+	dc->curDynState.stencilPass = VK_STENCIL_OP_KEEP;
+	dc->rwStateCache.stencilfunc = STENCILALWAYS;
+	dc->curDynState.stencilCompare = VK_COMPARE_OP_ALWAYS;
+	dc->rwStateCache.stencilref = 0;
+	dc->curDynState.stencilRef = 0;
+	dc->rwStateCache.stencilmask = 0xFFFFFFFF;
+	dc->curDynState.stencilMask = 0xFFFFFFFF;
+	dc->rwStateCache.stencilwritemask = 0xFFFFFFFF;
+	dc->curDynState.stencilWriteMask = 0xFFFFFFFF;
 
-	curDynState.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-	curDynState.shadingRate = 1;
+	dc->curDynState.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	dc->curDynState.shadingRate = 1;
 
 	for(int i = 0; i < MAXNUMSTAGES; i++){
-		rwStateCache.texstage[i].raster = nil;
-		rwStateCache.texstage[i].filter = Texture::NEAREST;
-		rwStateCache.texstage[i].addressingU = Texture::WRAP;
-		rwStateCache.texstage[i].addressingV = Texture::WRAP;
-		rwStateCache.texstage[i].maxAniso = 1;
+		dc->rwStateCache.texstage[i].raster = nil;
+		dc->rwStateCache.texstage[i].filter = Texture::NEAREST;
+		dc->rwStateCache.texstage[i].addressingU = Texture::WRAP;
+		dc->rwStateCache.texstage[i].addressingV = Texture::WRAP;
+		dc->rwStateCache.texstage[i].maxAniso = 1;
 	}
-	textureSetDirty = 1;
+	dc->textureSetDirty = 1;
 	// force everything onto the command buffer again
-	lastCmd = VK_NULL_HANDLE;
+	dc->lastCmd = VK_NULL_HANDLE;
 }
 
 void
 setRenderTargetFormats(VkFormat color, VkFormat depth, uint32 samples, bool bottomUp, bool32 motion)
 {
-	curColorFormat = color;
-	curDepthFormat = depth;
-	curSamples = samples;
-	curMotion = motion;
+	dc->curColorFormat = color;
+	dc->curDepthFormat = depth;
+	dc->curSamples = samples;
+	dc->curMotion = motion;
 	// the shaders flip y so the picture is gl's and its winding stays counter clockwise,
 	// targets stored bottom up like gl's flip it once more
-	curDynState.frontFace = bottomUp ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	dc->curDynState.frontFace = bottomUp ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
 	// rendering (re)started, sampled rasters may have changed layout
-	texCheckDirty = 1;
+	dc->texCheckDirty = 1;
 }
 
 void
 setFogPlanes(float32 start, float32 end)
 {
-	if(rwStateCache.fogStart != start || rwStateCache.fogEnd != end){
-		rwStateCache.fogStart = start;
-		rwStateCache.fogEnd = end;
-		stateDirty = 1;
+	if(dc->rwStateCache.fogStart != start || dc->rwStateCache.fogEnd != end){
+		dc->rwStateCache.fogStart = start;
+		dc->rwStateCache.fogEnd = end;
+		dc->stateDirty = 1;
 	}
 }
 
@@ -1417,23 +1314,23 @@ setVertexLayout(const VkVertexInputBindingDescription *bindings, int numBindings
 {
 	// room for the zero binding
 	assert(numBindings < MAX_VTX_BINDINGS && numAttribs <= MAX_VTX_ATTRIBS);
-	curNumBindings = numBindings;
-	curNumAttribs = numAttribs;
-	memcpy(curBindings, bindings, numBindings*sizeof(*bindings));
-	memcpy(curAttribs, attribs, numAttribs*sizeof(*attribs));
+	dc->curNumBindings = numBindings;
+	dc->curNumAttribs = numAttribs;
+	memcpy(dc->curBindings, bindings, numBindings*sizeof(*bindings));
+	memcpy(dc->curAttribs, attribs, numAttribs*sizeof(*attribs));
 	uint32 have = 0;
 	for(int i = 0; i < numAttribs; i++)
 		have |= 1<<attribs[i].location;
 	if((have & ((1<<NUM_SHADER_INPUTS)-1)) != (1<<NUM_SHADER_INPUTS)-1){
-		VkVertexInputBindingDescription *b = &curBindings[curNumBindings++];
+		VkVertexInputBindingDescription *b = &dc->curBindings[dc->curNumBindings++];
 		b->binding = ZERO_BINDING;
 		b->stride = 0;
 		b->inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 		for(uint32 loc = 0; loc < NUM_SHADER_INPUTS; loc++){
 			if(have & (1<<loc))
 				continue;
-			assert(curNumAttribs < MAX_VTX_ATTRIBS);
-			VkVertexInputAttributeDescription *a = &curAttribs[curNumAttribs++];
+			assert(dc->curNumAttribs < MAX_VTX_ATTRIBS);
+			VkVertexInputAttributeDescription *a = &dc->curAttribs[dc->curNumAttribs++];
 			a->location = loc;
 			a->binding = ZERO_BINDING;
 			a->format = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -1443,8 +1340,8 @@ setVertexLayout(const VkVertexInputBindingDescription *bindings, int numBindings
 	uint64 h = fnv1a(&numBindings, sizeof(numBindings));
 	h = fnv1a(bindings, numBindings*sizeof(*bindings), h);
 	h = fnv1a(&numAttribs, sizeof(numAttribs), h);
-	curLayoutHash = fnv1a(attribs, numAttribs*sizeof(*attribs), h);
-	vertexInputDirty = 1;
+	dc->curLayoutHash = fnv1a(attribs, numAttribs*sizeof(*attribs), h);
+	dc->vertexInputDirty = 1;
 }
 
 void
@@ -1459,7 +1356,7 @@ hashVertexLayout(VertexLayout *l)
 bool32
 setVertexLayoutCached(const VertexLayout *l)
 {
-	if(l->hash == curLayoutHash)
+	if(l->hash == dc->curLayoutHash)
 		return 0;
 	setVertexLayout(l->bindings, l->numBindings, l->attribs, l->numAttribs);
 	return 1;
@@ -1468,7 +1365,7 @@ setVertexLayoutCached(const VertexLayout *l)
 void
 setPrimitiveTopology(VkPrimitiveTopology topology)
 {
-	curDynState.topology = topology;
+	dc->curDynState.topology = topology;
 }
 
 static uint32
@@ -1489,20 +1386,20 @@ VkBuffer getZeroBuffer(void) { return zeroBuffer; }
 static void
 checkCommandBuffer(void)
 {
-	if(lastCmd == vkGlobals.cmd)
+	if(dc->lastCmd == vkGlobals.cmd)
 		return;
-	lastCmd = vkGlobals.cmd;
-	boundPipeline = VK_NULL_HANDLE;
+	dc->lastCmd = vkGlobals.cmd;
+	dc->boundPipeline = VK_NULL_HANDLE;
 	VkDeviceSize zeroOffset = 0;
 	streamBindVertexBuffers(ZERO_BINDING, 1, &zeroBuffer, &zeroOffset);
-	memset(&oldDynState, 0xFE, sizeof(oldDynState));
-	uniformSetDirty = 1;
-	textureSetDirty = 1;
-	texCheckDirty = 1;
-	rtSetsDirty = 1;
-	boundTexSet = VK_NULL_HANDLE;
-	pushDirty = 1;
-	vertexInputDirty = 1;
+	memset(&dc->oldDynState, 0xFE, sizeof(dc->oldDynState));
+	dc->uniformSetDirty = 1;
+	dc->textureSetDirty = 1;
+	dc->texCheckDirty = 1;
+	dc->rtSetsDirty = 1;
+	dc->boundTexSet = VK_NULL_HANDLE;
+	dc->pushDirty = 1;
+	dc->vertexInputDirty = 1;
 }
 
 static void
@@ -1510,28 +1407,28 @@ flushVertexInput(void)
 {
 	VkVertexInputBindingDescription2EXT bindings[MAX_VTX_BINDINGS] = {};
 	VkVertexInputAttributeDescription2EXT attribs[MAX_VTX_ATTRIBS] = {};
-	for(int i = 0; i < curNumBindings; i++){
+	for(int i = 0; i < dc->curNumBindings; i++){
 		bindings[i].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
-		bindings[i].binding = curBindings[i].binding;
-		bindings[i].stride = curBindings[i].stride;
-		bindings[i].inputRate = curBindings[i].inputRate;
+		bindings[i].binding = dc->curBindings[i].binding;
+		bindings[i].stride = dc->curBindings[i].stride;
+		bindings[i].inputRate = dc->curBindings[i].inputRate;
 		bindings[i].divisor = 1;
 	}
-	for(int i = 0; i < curNumAttribs; i++){
+	for(int i = 0; i < dc->curNumAttribs; i++){
 		attribs[i].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
-		attribs[i].location = curAttribs[i].location;
-		attribs[i].binding = curAttribs[i].binding;
-		attribs[i].format = curAttribs[i].format;
-		attribs[i].offset = curAttribs[i].offset;
+		attribs[i].location = dc->curAttribs[i].location;
+		attribs[i].binding = dc->curAttribs[i].binding;
+		attribs[i].format = dc->curAttribs[i].format;
+		attribs[i].offset = dc->curAttribs[i].offset;
 	}
-	streamVertexInput(curNumBindings, bindings, curNumAttribs, attribs);
-	vertexInputDirty = 0;
+	streamVertexInput(dc->curNumBindings, bindings, dc->curNumAttribs, attribs);
+	dc->vertexInputDirty = 0;
 }
 
 static void
 flushDynamicState(void)
 {
-	VkDynState *c = &curDynState, *o = &oldDynState;
+	VkDynState *c = &dc->curDynState, *o = &dc->oldDynState;
 	uint32 mask = 0;
 	if(o->cullMode != c->cullMode)
 		mask |= DYN_CULL;
@@ -1580,7 +1477,7 @@ flushDynamicState(void)
 	streamDynamicState(mask, &s);
 }
 
-static FrameStats curFrameStats, lastFrameStats;
+static FrameStats lastFrameStats;
 
 void
 getFrameStats(FrameStats *stats)
@@ -1595,70 +1492,70 @@ getFrameStats(FrameStats *stats)
 void
 setCoarseShading(bool32 coarse)
 {
-	curDynState.shadingRate = coarse ? 2 : 1;
+	dc->curDynState.shadingRate = coarse ? 2 : 1;
 }
 
 void
 setFarDepthState(bool32 on)
 {
-	farDepth = on;
+	dc->farDepth = on;
 	updateDepthState();
 }
 
 void
 bindPipeline(int shader)
 {
-	curFrameStats.numDraws++;
+	dc->curFrameStats.numDraws++;
 	checkCommandBuffer();
 	if(!inRendering())
 		beginRendering();
 
 	// like gl3 a disabled blend keeps no factors, so they don't split the key
 	uint32 blend = 0;
-	if(rwStateCache.blendEnable)
-		blend = 1 | rwStateCache.srcblend<<1 | rwStateCache.destblend<<5;
-	uint32 topo = topologyClass(curDynState.topology);
+	if(dc->rwStateCache.blendEnable)
+		blend = 1 | dc->rwStateCache.srcblend<<1 | dc->rwStateCache.destblend<<5;
+	uint32 topo = topologyClass(dc->curDynState.topology);
 	// a moving atomic's own motion, where it's what's in front: what doesn't write the depth leaves it to what's behind
 	uint32 motion = MOTION_NONE;
-	if(curMotion){
+	if(dc->curMotion){
 		motion = MOTION_KEEP;
-		if(topo >= 2 && curDynState.depthWrite && motionDrawWanted() && hasShaderMotion(shader)){
+		if(topo >= 2 && dc->curDynState.depthWrite && motionDrawWanted() && hasShaderMotion(shader)){
 			motion = MOTION_WRITE;
 			motionPrepareDraw();
 		}
 	}
 	// a dynamic vertex layout is set on the command buffer, not part of the pipeline
-	uint64 layoutHash = curLayoutHash;
+	uint64 layoutHash = dc->curLayoutHash;
 	if(vkGlobals.vertexInputDynamic){
 		layoutHash = 0;
-		if(vertexInputDirty)
+		if(dc->vertexInputDirty)
 			flushVertexInput();
 	}
 	// usually nothing changed since the last draw
-	static PipelineKey key;
-	if(boundPipeline != VK_NULL_HANDLE &&
+	PipelineKey &key = dc->pipeKey;
+	if(dc->boundPipeline != VK_NULL_HANDLE &&
 	   key.layoutHash == layoutHash && key.shader == shader && key.blend == blend &&
-	   key.colorFormat == curColorFormat && key.depthFormat == curDepthFormat &&
-	   key.samples == curSamples && key.topologyClass == topo && key.motion == motion){
+	   key.colorFormat == dc->curColorFormat && key.depthFormat == dc->curDepthFormat &&
+	   key.samples == dc->curSamples && key.topologyClass == topo && key.motion == motion){
 		flushDynamicState();
 		return;
 	}
 	key.layoutHash = layoutHash;
 	key.shader = shader;
 	key.blend = blend;
-	key.colorFormat = curColorFormat;
-	key.depthFormat = curDepthFormat;
-	key.samples = curSamples;
+	key.colorFormat = dc->curColorFormat;
+	key.depthFormat = dc->curDepthFormat;
+	key.samples = dc->curSamples;
 	key.topologyClass = topo;
 	key.motion = motion;
 
 	VkPipeline p = getPipeline(&key);
 	if(p == VK_NULL_HANDLE)
 		key.shader = -1;	// look up again next time
-	if(p != boundPipeline && p != VK_NULL_HANDLE){
-		boundPipeline = p;
+	if(p != dc->boundPipeline && p != VK_NULL_HANDLE){
+		dc->boundPipeline = p;
 		streamBindPipeline(p);
-		curFrameStats.numPipelineBinds++;
+		dc->curFrameStats.numPipelineBinds++;
 	}
 	flushDynamicState();
 }
@@ -1670,17 +1567,17 @@ bindPipeline(int shader)
 void
 setTessParams(const float32 *params)
 {
-	if(memcmp(uniformPush.tessParams, params, sizeof(uniformPush.tessParams)) == 0)
+	if(memcmp(dc->uniformPush.tessParams, params, sizeof(dc->uniformPush.tessParams)) == 0)
 		return;
-	memcpy(uniformPush.tessParams, params, sizeof(uniformPush.tessParams));
-	pushDirty = 1;
+	memcpy(dc->uniformPush.tessParams, params, sizeof(dc->uniformPush.tessParams));
+	dc->pushDirty = 1;
 }
 
 void
 setWorldMatrix(Matrix *mat)
 {
-	convMatrix(&uniformPush.world, mat);
-	pushDirty = 1;
+	convMatrix(&dc->uniformPush.world, mat);
+	dc->pushDirty = 1;
 }
 
 // optimisation: memcmp is a call for the sizes that aren't constant, this inlines. size is a multiple of 4
@@ -1698,12 +1595,12 @@ differs(const void *a, const void *b, uint32 size)
 static bool
 lightsDiffer(int32 n)
 {
-	return !lastObjectValid ||
-		differs(&uniformObject.ambLight, &lastObject.ambLight, sizeof(RGBAf)) ||
-		differs(uniformObject.lightParams, lastObject.lightParams, n*sizeof(V4d)) ||
-		differs(uniformObject.lightPosition, lastObject.lightPosition, n*sizeof(V4d)) ||
-		differs(uniformObject.lightDirection, lastObject.lightDirection, n*sizeof(V4d)) ||
-		differs(uniformObject.lightColor, lastObject.lightColor, n*sizeof(RGBAf));
+	return !dc->lastObjectValid ||
+		differs(&dc->uniformObject.ambLight, &dc->lastObject.ambLight, sizeof(RGBAf)) ||
+		differs(dc->uniformObject.lightParams, dc->lastObject.lightParams, n*sizeof(V4d)) ||
+		differs(dc->uniformObject.lightPosition, dc->lastObject.lightPosition, n*sizeof(V4d)) ||
+		differs(dc->uniformObject.lightDirection, dc->lastObject.lightDirection, n*sizeof(V4d)) ||
+		differs(dc->uniformObject.lightColor, dc->lastObject.lightColor, n*sizeof(RGBAf));
 }
 
 int32
@@ -1713,7 +1610,7 @@ setLights(WorldLights *lightData)
 	Light *l;
 	int32 bits;
 
-	uniformObject.ambLight = lightData->ambient;
+	dc->uniformObject.ambLight = lightData->ambient;
 
 	bits = 0;
 
@@ -1723,9 +1620,9 @@ setLights(WorldLights *lightData)
 	n = 0;
 	for(i = 0; i < lightData->numDirectionals && i < 8; i++){
 		l = lightData->directionals[i];
-		uniformObject.lightParams[n].x = 1.0f;
-		uniformObject.lightColor[n] = l->color;
-		memcpy(&uniformObject.lightDirection[n], &l->getFrame()->getLTM()->at, sizeof(V3d));
+		dc->uniformObject.lightParams[n].x = 1.0f;
+		dc->uniformObject.lightColor[n] = l->color;
+		memcpy(&dc->uniformObject.lightDirection[n], &l->getFrame()->getLTM()->at, sizeof(V3d));
 		bits |= VSLIGHT_DIRECT;
 		n++;
 		if(n >= MAX_LIGHTS)
@@ -1737,10 +1634,10 @@ setLights(WorldLights *lightData)
 
 		switch(l->getType()){
 		case Light::POINT:
-			uniformObject.lightParams[n].x = 2.0f;
-			uniformObject.lightParams[n].y = l->radius;
-			uniformObject.lightColor[n] = l->color;
-			memcpy(&uniformObject.lightPosition[n], &l->getFrame()->getLTM()->pos, sizeof(V3d));
+			dc->uniformObject.lightParams[n].x = 2.0f;
+			dc->uniformObject.lightParams[n].y = l->radius;
+			dc->uniformObject.lightColor[n] = l->color;
+			memcpy(&dc->uniformObject.lightPosition[n], &l->getFrame()->getLTM()->pos, sizeof(V3d));
 			bits |= VSLIGHT_POINT;
 			n++;
 			if(n >= MAX_LIGHTS)
@@ -1748,17 +1645,17 @@ setLights(WorldLights *lightData)
 			break;
 		case Light::SPOT:
 		case Light::SOFTSPOT:
-			uniformObject.lightParams[n].x = 3.0f;
-			uniformObject.lightParams[n].z = l->minusCosAngle;
-			uniformObject.lightParams[n].y = l->radius;
-			uniformObject.lightColor[n] = l->color;
-			memcpy(&uniformObject.lightPosition[n], &l->getFrame()->getLTM()->pos, sizeof(V3d));
-			memcpy(&uniformObject.lightDirection[n], &l->getFrame()->getLTM()->at, sizeof(V3d));
+			dc->uniformObject.lightParams[n].x = 3.0f;
+			dc->uniformObject.lightParams[n].z = l->minusCosAngle;
+			dc->uniformObject.lightParams[n].y = l->radius;
+			dc->uniformObject.lightColor[n] = l->color;
+			memcpy(&dc->uniformObject.lightPosition[n], &l->getFrame()->getLTM()->pos, sizeof(V3d));
+			memcpy(&dc->uniformObject.lightDirection[n], &l->getFrame()->getLTM()->at, sizeof(V3d));
 			// lower bound of falloff
 			if(l->getType() == Light::SOFTSPOT)
-				uniformObject.lightParams[n].w = 0.0f;
+				dc->uniformObject.lightParams[n].w = 0.0f;
 			else
-				uniformObject.lightParams[n].w = 1.0f;
+				dc->uniformObject.lightParams[n].w = 1.0f;
 			bits |= VSLIGHT_SPOT;
 			n++;
 			if(n >= MAX_LIGHTS)
@@ -1768,27 +1665,27 @@ setLights(WorldLights *lightData)
 	}
 
 	// the list ends at the first type 0, a full list has none
-	uniformObject.lightParams[n].x = 0.0f;
+	dc->uniformObject.lightParams[n].x = 0.0f;
 	n++;
 full:
 	// mostly the same lights as last time, only look at the ones in use
-	if(!objectDirty && lightsDiffer(n))
-		objectDirty = 1;
+	if(!dc->objectDirty && lightsDiffer(n))
+		dc->objectDirty = 1;
 	return bits;
 }
 
 void
 setProjectionMatrix(float32 *mat)
 {
-	memcpy(&uniformScene.proj, mat, 64);
-	sceneDirty = 1;
+	memcpy(&dc->uniformScene.proj, mat, 64);
+	dc->sceneDirty = 1;
 }
 
 void
 setViewMatrix(float32 *mat)
 {
-	memcpy(&uniformScene.view, mat, 64);
-	sceneDirty = 1;
+	memcpy(&dc->uniformScene.view, mat, 64);
+	dc->sceneDirty = 1;
 }
 
 static uint32 uniformSizes[NUM_UNIFORMS] = { 16, 16, 64, 64, 16, 16, 16, 16 };
@@ -1800,33 +1697,33 @@ setUniform(int32 id, const void *data)
 	switch(id){
 	case U_MATCOLOR:
 	case U_SURFPROPS:
-		dst = id == U_MATCOLOR ? (void*)&uniformPush.matColor : (void*)uniformPush.surfProps;
+		dst = id == U_MATCOLOR ? (void*)&dc->uniformPush.matColor : (void*)dc->uniformPush.surfProps;
 		if(differs(dst, data, 16)){
 			memcpy(dst, data, 16);
-			pushDirty = 1;
+			dc->pushDirty = 1;
 		}
 		return;
-	case U_TEXMATRIX0: dst = uniformObject.texMatrix0; break;
-	case U_TEXMATRIX: dst = uniformObject.texMatrix; break;
-	case U_COLORCLAMP: dst = &uniformObject.colorClamp; break;
-	case U_ENVCOLOR: dst = &uniformObject.envColor; break;
-	case U_FXPARAMS: dst = uniformObject.fxparams; break;
-	case U_XFORM: dst = uniformObject.xform; break;
+	case U_TEXMATRIX0: dst = dc->uniformObject.texMatrix0; break;
+	case U_TEXMATRIX: dst = dc->uniformObject.texMatrix; break;
+	case U_COLORCLAMP: dst = &dc->uniformObject.colorClamp; break;
+	case U_ENVCOLOR: dst = &dc->uniformObject.envColor; break;
+	case U_FXPARAMS: dst = dc->uniformObject.fxparams; break;
+	case U_XFORM: dst = dc->uniformObject.xform; break;
 	default:
 		id -= NUM_UNIFORMS;
 		if(id >= 0 && id < numUserUniforms){
 			UserUniform *u = &userUniforms[id];
-			dst = (uint8*)uniformUser.data + u->offset;
+			dst = (uint8*)dc->uniformUser.data + u->offset;
 			if(differs(dst, data, u->size)){
 				memcpy(dst, data, u->size);
-				userDirty = 1;
+				dc->userDirty = 1;
 			}
 		}
 		return;
 	}
 	if(differs(dst, data, uniformSizes[id])){
 		memcpy(dst, data, uniformSizes[id]);
-		objectDirty = 1;
+		dc->objectDirty = 1;
 	}
 }
 
@@ -1868,40 +1765,40 @@ registerUniform(const char *name, UniformType type, int32 num)
 void
 setBoneMatrices(uint32 offset)
 {
-	if(dynOffsets[BINDING_BONES] != offset){
-		dynOffsets[BINDING_BONES] = offset;
-		uniformSetDirty = 1;
+	if(dc->dynOffsets[BINDING_BONES] != offset){
+		dc->dynOffsets[BINDING_BONES] = offset;
+		dc->uniformSetDirty = 1;
 	}
 }
 
 uint32
 getBoneMatrices(void)
 {
-	return dynOffsets[BINDING_BONES];
+	return dc->dynOffsets[BINDING_BONES];
 }
 
 void
 setPrevBoneMatrices(uint32 offset)
 {
-	if(dynOffsets[BINDING_PREV_BONES] != offset){
-		dynOffsets[BINDING_PREV_BONES] = offset;
-		uniformSetDirty = 1;
+	if(dc->dynOffsets[BINDING_PREV_BONES] != offset){
+		dc->dynOffsets[BINDING_PREV_BONES] = offset;
+		dc->uniformSetDirty = 1;
 	}
 }
 
 void
 setMotionUniforms(const UniformMotion *motion)
 {
-	memcpy(allocUniform(sizeof(UniformMotion), &dynOffsets[BINDING_MOTION]), motion, sizeof(UniformMotion));
-	uniformSetDirty = 1;
+	memcpy(allocUniform(sizeof(UniformMotion), &dc->dynOffsets[BINDING_MOTION]), motion, sizeof(UniformMotion));
+	dc->uniformSetDirty = 1;
 }
 
 void
 setMotionMatrices(const float32 *viewProj, const float32 *prevViewProj)
 {
-	memcpy(uniformScene.motionViewProj, viewProj, 64);
-	memcpy(uniformScene.motionPrevViewProj, prevViewProj, 64);
-	sceneDirty = 1;
+	memcpy(dc->uniformScene.motionViewProj, viewProj, 64);
+	memcpy(dc->uniformScene.motionPrevViewProj, prevViewProj, 64);
+	dc->sceneDirty = 1;
 }
 
 void
@@ -1992,7 +1889,7 @@ growUniformRing(UniformRing *ring, uint32 need)
 	// offsets handed out this frame (bones, bound blocks) stay valid in the new buffer
 	memcpy(ring->data, old->data, ringPos);
 	deferDestroy(destroyRing, old);
-	uniformSetDirty = 1;
+	dc->uniformSetDirty = 1;
 }
 
 // before the frame uses it, so frames like the last one don't grow it midway
@@ -2207,8 +2104,8 @@ getTextureSet(Raster **rasters, VkImageView *views, VkSampler *samplers)
 static void
 bindTextureSet(VkDescriptorSet set)
 {
-	if(set != boundTexSet){
-		boundTexSet = set;
+	if(set != dc->boundTexSet){
+		dc->boundTexSet = set;
 		streamBindSets(pipelineLayout, SET_TEXTURES, 1, &set, 0, nil);
 	}
 }
@@ -2217,11 +2114,11 @@ static void
 flushTextures(void)
 {
 	// mostly one texture, its raster remembers the set
-	RwRasterStateCache *ts = &rwStateCache.texstage[0];
+	RwRasterStateCache *ts = &dc->rwStateCache.texstage[0];
 	VkRaster *natras = ts->raster ? GETVKRASTEREXT(ts->raster) : nil;
 	bool single = natras != nil;
 	for(int i = 1; i < NUM_TEXTURE_BINDINGS; i++)
-		if(rwStateCache.texstage[i].raster)
+		if(dc->rwStateCache.texstage[i].raster)
 			single = false;
 	if(single && natras->texSet && natras->texSetEpoch == texSetEpoch && natras->texSetLodBias == texLodBias &&
 	   natras->texSetFilter == ts->filter && natras->texSetMaxAniso == ts->maxAniso &&
@@ -2234,7 +2131,7 @@ flushTextures(void)
 	VkImageView views[NUM_TEXTURE_BINDINGS];
 	VkSampler samplers[NUM_TEXTURE_BINDINGS];
 	for(int i = 0; i < NUM_TEXTURE_BINDINGS; i++){
-		RwRasterStateCache *ts = &rwStateCache.texstage[i];
+		RwRasterStateCache *ts = &dc->rwStateCache.texstage[i];
 		rasters[i] = ts->raster;
 		if(ts->raster){
 			VkRaster *natras = PLUGINOFFSET(VkRaster, ts->raster, nativeRasterOffset);
@@ -2266,70 +2163,70 @@ flushUniforms(void)
 	checkCommandBuffer();
 	uint8 *p;
 
-	if(stateDirty){
-		switch(alphaFunc){
+	if(dc->stateDirty){
+		switch(dc->alphaFunc){
 		case ALPHAALWAYS:
 		default:
-			uniformState.alphaRefLow = -1000.0f;
-			uniformState.alphaRefHigh = 1000.0f;
+			dc->uniformState.alphaRefLow = -1000.0f;
+			dc->uniformState.alphaRefHigh = 1000.0f;
 			break;
 		case ALPHAGREATEREQUAL:
-			uniformState.alphaRefLow = alphaRef - ALPHA_HALF_STEP;
-			uniformState.alphaRefHigh = 1000.0f;
+			dc->uniformState.alphaRefLow = dc->alphaRef - ALPHA_HALF_STEP;
+			dc->uniformState.alphaRefHigh = 1000.0f;
 			break;
 		case ALPHALESS:
-			uniformState.alphaRefLow = -1000.0f;
-			uniformState.alphaRefHigh = alphaRef - ALPHA_HALF_STEP;
+			dc->uniformState.alphaRefLow = -1000.0f;
+			dc->uniformState.alphaRefHigh = dc->alphaRef - ALPHA_HALF_STEP;
 			break;
 		case ALPHAGREATER:
-			uniformState.alphaRefLow = alphaRef + ALPHA_HALF_STEP;
-			uniformState.alphaRefHigh = 1000.0f;
+			dc->uniformState.alphaRefLow = dc->alphaRef + ALPHA_HALF_STEP;
+			dc->uniformState.alphaRefHigh = 1000.0f;
 			break;
 		}
-		uniformState.fogDisable = rwStateCache.fogEnable ? 0.0f : 1.0f;
-		uniformState.fogStart = rwStateCache.fogStart;
-		uniformState.fogEnd = rwStateCache.fogEnd;
-		uniformState.fogRange = 1.0f/(rwStateCache.fogStart - rwStateCache.fogEnd);
-		p = allocUniform(sizeof(UniformState), &dynOffsets[BINDING_STATE]);
-		memcpy(p, &uniformState, sizeof(UniformState));
-		stateDirty = 0;
-		uniformSetDirty = 1;
+		dc->uniformState.fogDisable = dc->rwStateCache.fogEnable ? 0.0f : 1.0f;
+		dc->uniformState.fogStart = dc->rwStateCache.fogStart;
+		dc->uniformState.fogEnd = dc->rwStateCache.fogEnd;
+		dc->uniformState.fogRange = 1.0f/(dc->rwStateCache.fogStart - dc->rwStateCache.fogEnd);
+		p = allocUniform(sizeof(UniformState), &dc->dynOffsets[BINDING_STATE]);
+		memcpy(p, &dc->uniformState, sizeof(UniformState));
+		dc->stateDirty = 0;
+		dc->uniformSetDirty = 1;
 	}
-	if(sceneDirty){
-		p = allocUniform(sizeof(UniformScene), &dynOffsets[BINDING_SCENE]);
-		memcpy(p, &uniformScene, sizeof(UniformScene));
-		sceneDirty = 0;
-		uniformSetDirty = 1;
+	if(dc->sceneDirty){
+		p = allocUniform(sizeof(UniformScene), &dc->dynOffsets[BINDING_SCENE]);
+		memcpy(p, &dc->uniformScene, sizeof(UniformScene));
+		dc->sceneDirty = 0;
+		dc->uniformSetDirty = 1;
 	}
 	// setters only flag it when something changed
-	if(objectDirty){
-		p = allocUniform(sizeof(UniformObject), &dynOffsets[BINDING_OBJECT]);
-		memcpy(p, &uniformObject, sizeof(UniformObject));
-		lastObject = uniformObject;
-		lastObjectValid = 1;
-		uniformSetDirty = 1;
-		objectDirty = 0;
+	if(dc->objectDirty){
+		p = allocUniform(sizeof(UniformObject), &dc->dynOffsets[BINDING_OBJECT]);
+		memcpy(p, &dc->uniformObject, sizeof(UniformObject));
+		dc->lastObject = dc->uniformObject;
+		dc->lastObjectValid = 1;
+		dc->uniformSetDirty = 1;
+		dc->objectDirty = 0;
 	}
-	if(userDirty){
-		p = allocUniform(sizeof(UniformUser), &dynOffsets[BINDING_USER]);
+	if(dc->userDirty){
+		p = allocUniform(sizeof(UniformUser), &dc->dynOffsets[BINDING_USER]);
 		// optimisation: only what's registered
-		memcpy(p, &uniformUser, userUniformSize);
-		userDirty = 0;
-		uniformSetDirty = 1;
+		memcpy(p, &dc->uniformUser, userUniformSize);
+		dc->userDirty = 0;
+		dc->uniformSetDirty = 1;
 	}
-	if(pushDirty){
-		streamPushConstants(pipelineLayout, uniformStages(), sizeof(UniformPush), &uniformPush);
-		pushDirty = 0;
+	if(dc->pushDirty){
+		streamPushConstants(pipelineLayout, uniformStages(), sizeof(UniformPush), &dc->uniformPush);
+		dc->pushDirty = 0;
 	}
-	if(uniformSetDirty){
-		streamBindSets(pipelineLayout, SET_UNIFORMS, 1, &rings[vkGlobals.frame].set, NUM_UNIFORM_BINDINGS, dynOffsets);
-		uniformSetDirty = 0;
+	if(dc->uniformSetDirty){
+		streamBindSets(pipelineLayout, SET_UNIFORMS, 1, &rings[vkGlobals.frame].set, NUM_UNIFORM_BINDINGS, dc->dynOffsets);
+		dc->uniformSetDirty = 0;
 	}
 	// sampled rasters have to be shader readable, which can't change while rendering
 	// layouts only change outside of rendering, so check when it restarted
-	if(textureSetDirty || texCheckDirty){
+	if(dc->textureSetDirty || dc->texCheckDirty){
 		for(int i = 0; i < NUM_TEXTURE_BINDINGS; i++){
-			Raster *r = rwStateCache.texstage[i].raster;
+			Raster *r = dc->rwStateCache.texstage[i].raster;
 			if(r == nil)
 				continue;
 			GETVKRASTEREXT(r)->useSerial = recordSerial;
@@ -2339,16 +2236,16 @@ flushUniforms(void)
 				beginRendering();
 			}
 		}
-		texCheckDirty = 0;
+		dc->texCheckDirty = 0;
 	}
-	if(textureSetDirty){
+	if(dc->textureSetDirty){
 		flushTextures();
-		textureSetDirty = 0;
+		dc->textureSetDirty = 0;
 	}
 	// the ray traced reflections' sets, bound once
-	if(rtSetsDirty){
+	if(dc->rtSetsDirty){
 		rtBindReflectSets();
-		rtSetsDirty = 0;
+		dc->rtSetsDirty = 0;
 	}
 }
 
@@ -2499,16 +2396,16 @@ openState(void)
 	openPipelineKeys();
 	if(cacheDirty)
 		savePipelineCache();
-	curColorFormat = vkGlobals.colorFormat;
-	curDepthFormat = vkGlobals.depthFormat;
-	curSamples = 1;
+	dc->curColorFormat = vkGlobals.colorFormat;
+	dc->curDepthFormat = vkGlobals.depthFormat;
+	dc->curSamples = 1;
 	resetRenderState();
 }
 
 void
 dirtyCmdState(void)
 {
-	lastCmd = VK_NULL_HANDLE;
+	dc->lastCmd = VK_NULL_HANDLE;
 }
 
 void
@@ -2516,14 +2413,14 @@ invalidateCmdState(void)
 {
 	// everything recorded so far has finished
 	recordSerial++;
-	lastCmd = VK_NULL_HANDLE;
+	dc->lastCmd = VK_NULL_HANDLE;
 }
 
 void
 beginFrameState(void)
 {
-	lastFrameStats = curFrameStats;
-	curFrameStats = {};
+	lastFrameStats = dc->curFrameStats;
+	dc->curFrameStats = {};
 	recordSerial++;
 	ringHighWater = ringPos;
 	sizeUniformRing();
@@ -2534,16 +2431,16 @@ beginFrameState(void)
 	if(cacheDirty && ++framesSinceSave >= PIPELINE_SAVE_FRAMES)
 		savePipelineCache();
 	// the offsets point into the previous frame's region
-	stateDirty = 1;
-	sceneDirty = 1;
-	objectDirty = 1;
-	userDirty = 1;
-	lastObjectValid = 0;
+	dc->stateDirty = 1;
+	dc->sceneDirty = 1;
+	dc->objectDirty = 1;
+	dc->userDirty = 1;
+	dc->lastObjectValid = 0;
 	// the bones binding must always be valid: a zero block for non-skin shaders, the motion's too
-	memset(allocUniform(sizeof(UniformBones), &dynOffsets[BINDING_BONES]), 0, sizeof(UniformBones));
-	dynOffsets[BINDING_MOTION] = dynOffsets[BINDING_BONES];
-	dynOffsets[BINDING_PREV_BONES] = dynOffsets[BINDING_BONES];
-	lastCmd = VK_NULL_HANDLE;
+	memset(allocUniform(sizeof(UniformBones), &dc->dynOffsets[BINDING_BONES]), 0, sizeof(UniformBones));
+	dc->dynOffsets[BINDING_MOTION] = dc->dynOffsets[BINDING_BONES];
+	dc->dynOffsets[BINDING_PREV_BONES] = dc->dynOffsets[BINDING_BONES];
+	dc->lastCmd = VK_NULL_HANDLE;
 }
 
 void
@@ -2588,7 +2485,7 @@ closeState(void)
 	freeSets = nil;
 	numFreeSets = maxFreeSets = 0;
 	memset(rasterCounts, 0, sizeof(rasterCounts));
-	boundTexSet = VK_NULL_HANDLE;
+	dc->boundTexSet = VK_NULL_HANDLE;
 	for(int i = 0; i < vkGlobals.numFrames; i++){
 		vkDestroyDescriptorPool(dev, rings[i].pool, nil);
 		vmaDestroyBuffer(vkGlobals.allocator, rings[i].buf, rings[i].alloc);
@@ -2601,7 +2498,7 @@ closeState(void)
 	vkDestroyDescriptorSetLayout(dev, uniformSetLayout, nil);
 	vkDestroyDescriptorSetLayout(dev, textureSetLayout, nil);
 	rtDestroyLayouts();
-	lastCmd = VK_NULL_HANDLE;
+	dc->lastCmd = VK_NULL_HANDLE;
 }
 
 }

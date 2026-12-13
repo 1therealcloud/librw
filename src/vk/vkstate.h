@@ -20,8 +20,6 @@ enum {
 	NUM_UNIFORMS
 };
 
-extern int32   alphaFunc;
-extern float32 alphaRef;
 extern VkPipelineLayout pipelineLayout;
 
 // lifetime, called by the device

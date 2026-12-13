@@ -17,6 +17,7 @@
 #include "vkstream.h"
 #include "vkshader.h"
 #include "vkstate.h"
+#include "vkcontext.h"
 #include "vkpipe.h"
 
 namespace rw {
@@ -25,14 +26,7 @@ namespace vk {
 // the least error setTessellation takes, in pixels
 #define MIN_TESS_ERROR_PIXELS 0.05f
 
-// shader picked by the render cb, rebound before every draw since
-// the gs alpha emulation changes render states between draws
-static int curShader;
-
-void setCurrentShader(int shader) { curShader = shader; }
-
-// drawInstTess sets it, the draws are the header's patches
-static bool32 patchDraw;
+void setCurrentShader(int shader) { dc->curShader = shader; }
 
 /*
  * buffers
@@ -213,23 +207,12 @@ deleteBuffer(VkBuf *buf)
  * vertex input
  */
 
-// current bindings, rebound in a new recording. submitAndWait restarts
-// the same command buffer, so the handle can't tell, the serial can
-static uint32 bindSerial;
-static VkBuffer bindBufs[2];
-static VkDeviceSize bindOffsets[2];
-static int bindNum;
-static VkBuffer bindIbo;
-// where the current header's buffers start, in elements
-static int32 vertexBase;
-static uint32 indexBase;
-
 static void
 bindVertexInput(void)
 {
-	bindSerial = recordSerial;
-	streamBindVertexBuffers(0, bindNum, bindBufs, bindOffsets);
-	streamBindIndexBuffer(bindIbo, 0);
+	dc->bindSerial = recordSerial;
+	streamBindVertexBuffers(0, dc->bindNum, dc->bindBufs, dc->bindOffsets);
+	streamBindIndexBuffer(dc->bindIbo, 0);
 }
 
 void
@@ -273,7 +256,7 @@ buildVertexLayout(InstanceDataHeader *header)
 void
 resetVertexInput(void)
 {
-	bindSerial = 0;
+	dc->bindSerial = 0;
 }
 
 void
@@ -285,20 +268,20 @@ setupVertexInput(InstanceDataHeader *header)
 	bool32 dirty = setVertexLayoutCached(l);
 	setPrimitiveTopology((VkPrimitiveTopology)header->primType);
 	assert(l->bindings[0].stride == 0 || getVkHeader(header)->vbo.offset % l->bindings[0].stride == 0);
-	vertexBase = l->bindings[0].stride ? getVkHeader(header)->vbo.offset/l->bindings[0].stride : 0;
-	indexBase = getVkHeader(header)->ibo.offset/2;
+	dc->vertexBase = l->bindings[0].stride ? getVkHeader(header)->vbo.offset/l->bindings[0].stride : 0;
+	dc->indexBase = getVkHeader(header)->ibo.offset/2;
 
 	VkBuffer vbo = getVkHeader(header)->vbo.buffer;
 	VkBuffer nrm = l->numBindings > 1 ? getZeroBuffer() : VK_NULL_HANDLE;
-	if(!dirty && bindSerial == recordSerial && bindNum == l->numBindings &&
-	   bindBufs[0] == vbo && bindBufs[1] == nrm && bindIbo == getVkHeader(header)->ibo.buffer)
+	if(!dirty && dc->bindSerial == recordSerial && dc->bindNum == l->numBindings &&
+	   dc->bindBufs[0] == vbo && dc->bindBufs[1] == nrm && dc->bindIbo == getVkHeader(header)->ibo.buffer)
 		return;
-	bindBufs[0] = vbo;
-	bindBufs[1] = nrm;
-	bindOffsets[0] = 0;
-	bindOffsets[1] = 0;
-	bindNum = l->numBindings;
-	bindIbo = getVkHeader(header)->ibo.buffer;
+	dc->bindBufs[0] = vbo;
+	dc->bindBufs[1] = nrm;
+	dc->bindOffsets[0] = 0;
+	dc->bindOffsets[1] = 0;
+	dc->bindNum = l->numBindings;
+	dc->bindIbo = getVkHeader(header)->ibo.buffer;
 	bindVertexInput();
 }
 
@@ -315,20 +298,20 @@ teardownVertexInput(InstanceDataHeader *header)
 void
 drawInst_simple(InstanceDataHeader *header, InstanceData *inst)
 {
-	bindPipeline(curShader);
+	bindPipeline(dc->curShader);
 	flushUniforms();
-	if(bindSerial != recordSerial)
+	if(dc->bindSerial != recordSerial)
 		bindVertexInput();
-	if(patchDraw){
+	if(dc->patchDraw){
 		// the patches' indices for this draw, the mesh's after it
 		InstanceDataHeaderVk *h = getVkHeader(header);
 		uint32 m = inst - header->inst;
 		streamBindIndexBuffer(h->pnIbo.buffer, 0);
-		streamDrawIndexed(h->pnOffsets[m+1] - h->pnOffsets[m], h->pnIbo.offset/2 + h->pnOffsets[m], vertexBase);
-		streamBindIndexBuffer(bindIbo, 0);
+		streamDrawIndexed(h->pnOffsets[m+1] - h->pnOffsets[m], h->pnIbo.offset/2 + h->pnOffsets[m], dc->vertexBase);
+		streamBindIndexBuffer(dc->bindIbo, 0);
 		return;
 	}
-	streamDrawIndexed(inst->numIndex, indexBase + inst->offset/2, vertexBase);
+	streamDrawIndexed(inst->numIndex, dc->indexBase + inst->offset/2, dc->vertexBase);
 }
 
 // emulate ps2 alpha test FB_ONLY: failed alpha writes to frame but not depth buffer
@@ -429,9 +412,9 @@ void
 drawInstTess(InstanceDataHeader *header, InstanceData *inst)
 {
 	setPrimitiveTopology(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
-	patchDraw = 1;
+	dc->patchDraw = 1;
 	drawInst(header, inst);
-	patchDraw = 0;
+	dc->patchDraw = 0;
 	setPrimitiveTopology((VkPrimitiveTopology)header->primType);
 }
 
@@ -498,14 +481,14 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		// fog and alpha ref are state uniforms, flushUniforms picks them up
 		if((vsBits & VSLIGHT_MASK) == 0){
 			if(getAlphaTest())
-				curShader = SHADER_DEFAULT;
+				dc->curShader = SHADER_DEFAULT;
 			else
-				curShader = SHADER_DEFAULT_NOAT;
+				dc->curShader = SHADER_DEFAULT_NOAT;
 		}else{
 			if(getAlphaTest())
-				curShader = SHADER_DEFAULT_FULLLIGHT;
+				dc->curShader = SHADER_DEFAULT_FULLLIGHT;
 			else
-				curShader = SHADER_DEFAULT_FULLLIGHT_NOAT;
+				dc->curShader = SHADER_DEFAULT_FULLLIGHT_NOAT;
 		}
 
 		drawInst(header, inst);
