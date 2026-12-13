@@ -188,6 +188,7 @@ struct VkDynState {
 	VkCompareOp stencilCompare;
 	uint32 stencilRef, stencilMask, stencilWriteMask;
 	VkPrimitiveTopology topology;
+	uint32 shadingRate;
 };
 static VkDynState curDynState, oldDynState;
 
@@ -493,14 +494,18 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 		VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
 		VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
 		VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-		VK_DYNAMIC_STATE_VERTEX_INPUT_EXT,	// must stay last
 	};
+	VkDynamicState dyn[nelem(dynStates) + 2];
+	uint32 numDyn = nelem(dynStates);
+	memcpy(dyn, dynStates, sizeof(dynStates));
+	if(vkGlobals.vertexInputDynamic)
+		dyn[numDyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
+	if(vkGlobals.shadingRate)
+		dyn[numDyn++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
 	VkPipelineDynamicStateCreateInfo dynamic = {};
 	dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-	dynamic.dynamicStateCount = nelem(dynStates);
-	if(!vkGlobals.vertexInputDynamic)
-		dynamic.dynamicStateCount--;
-	dynamic.pDynamicStates = dynStates;
+	dynamic.dynamicStateCount = numDyn;
+	dynamic.pDynamicStates = dyn;
 
 	VkPipelineRenderingCreateInfo rendering = {};
 	rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
@@ -1354,6 +1359,7 @@ resetRenderState(void)
 	curDynState.stencilWriteMask = 0xFFFFFFFF;
 
 	curDynState.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	curDynState.shadingRate = 1;
 
 	for(int i = 0; i < MAXNUMSTAGES; i++){
 		rwStateCache.texstage[i].raster = nil;
@@ -1528,6 +1534,12 @@ flushDynamicState(VkCommandBuffer cmd)
 		o->topology = c->topology;
 		vkCmdSetPrimitiveTopology(cmd, c->topology);
 	}
+	if(vkGlobals.shadingRate && o->shadingRate != c->shadingRate){
+		o->shadingRate = c->shadingRate;
+		VkExtent2D size = { c->shadingRate, c->shadingRate };
+		VkFragmentShadingRateCombinerOpKHR ops[2] = { VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
+		vkCmdSetFragmentShadingRateKHR(cmd, &size, ops);
+	}
 	if(o->depthTest != c->depthTest){
 		o->depthTest = c->depthTest;
 		vkCmdSetDepthTestEnable(cmd, c->depthTest);
@@ -1577,6 +1589,12 @@ getFrameStats(FrameStats *stats)
 	stats->waitTime = getWaitTime();
 	stats->presentMode = getPresentModeName();
 	stats->numImages = vkGlobals.numImages;
+}
+
+void
+setCoarseShading(bool32 coarse)
+{
+	curDynState.shadingRate = coarse ? 2 : 1;
 }
 
 void

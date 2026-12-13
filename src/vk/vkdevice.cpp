@@ -2484,6 +2484,11 @@ startVulkan(void)
 		ibf.independentBlend = VK_TRUE;
 		vkGlobals.independentBlend = phys.enable_features_if_present(ibf);
 	}
+	// coarser shading of what's smooth where we have it
+	VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR };
+	fsr.pipelineFragmentShadingRate = VK_TRUE;
+	vkGlobals.shadingRate = phys.enable_extension_if_present(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) &&
+		phys.enable_extension_features_if_present(fsr);
 #ifdef USE_AMD_FSR
 	// fsr picks its fp16 and wave size shaders by what's enabled
 	VkPhysicalDeviceVulkan11Features fsr11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };

@@ -111,6 +111,8 @@ struct VkGlobals
 	bool32 depthBounds;
 	// independentBlend, the motion vectors (vkmotion.h)
 	bool32 independentBlend;
+	// pipelineFragmentShadingRate, setCoarseShading
+	bool32 shadingRate;
 	// VK_NV_low_latency2 with present ids, nvidia reflex
 	bool32 lowLatency;
 #ifdef USE_AMD_FSR
