@@ -37,7 +37,7 @@ namespace vk {
 #define STREAM_SIZE (4*1024*1024)
 // how long the worker looks for more before it sleeps, in pauses
 #define STREAM_SPIN 4000
-// the main thread hands over what it queued every this many bytes, and at every draw
+// the main thread hands over what it queued every this many bytes, more often costs it more than the worker gains
 #define STREAM_PUBLISH 4096
 
 enum {
@@ -342,10 +342,10 @@ allocPacket(uint32 op, uint32 size)
 }
 
 static void
-commit(const void *p, bool draw)
+commit(const void *p)
 {
 	writePos += ((const Packet*)p)->size;
-	if(draw || writePos - publishedPos >= STREAM_PUBLISH)
+	if(writePos - publishedPos >= STREAM_PUBLISH)
 		publish();
 }
 
@@ -405,7 +405,7 @@ streamBindPipeline(VkPipeline pipeline)
 	}
 	PipelinePacket *p = (PipelinePacket*)allocPacket(OP_PIPELINE, ALIGN8(sizeof(PipelinePacket)));
 	p->pipeline = pipeline;
-	commit(p, false);
+	commit(p);
 }
 
 void
@@ -425,7 +425,7 @@ streamBindSets(VkPipelineLayout layout, uint32 first, uint32 count, const VkDesc
 	p->numDynamic = numDynamic;
 	memcpy(p->sets, sets, count*sizeof(VkDescriptorSet));
 	memcpy(p->dynamicOffsets, dynamicOffsets, numDynamic*sizeof(uint32));
-	commit(p, false);
+	commit(p);
 }
 
 void
@@ -440,7 +440,7 @@ streamPushConstants(VkPipelineLayout layout, VkShaderStageFlags stages, uint32 s
 	p->stages = stages;
 	p->dataSize = size;
 	memcpy(p+1, data, size);
-	commit(p, false);
+	commit(p);
 }
 
 void
@@ -456,7 +456,7 @@ streamBindVertexBuffers(uint32 first, uint32 count, const VkBuffer *buffers, con
 	p->count = count;
 	memcpy(p->buffers, buffers, count*sizeof(VkBuffer));
 	memcpy(p->offsets, offsets, count*sizeof(VkDeviceSize));
-	commit(p, false);
+	commit(p);
 }
 
 void
@@ -469,7 +469,7 @@ streamBindIndexBuffer(VkBuffer buffer, VkDeviceSize offset)
 	IndexBufferPacket *p = (IndexBufferPacket*)allocPacket(OP_INDEX_BUFFER, ALIGN8(sizeof(IndexBufferPacket)));
 	p->buffer = buffer;
 	p->offset = offset;
-	commit(p, false);
+	commit(p);
 }
 
 void
@@ -483,7 +483,7 @@ streamDraw(uint32 numVertices, uint32 firstVertex)
 	p->num = numVertices;
 	p->first = firstVertex;
 	p->vertexOffset = 0;
-	commit(p, true);
+	commit(p);
 }
 
 void
@@ -497,7 +497,7 @@ streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset)
 	p->num = numIndices;
 	p->first = firstIndex;
 	p->vertexOffset = vertexOffset;
-	commit(p, true);
+	commit(p);
 }
 
 void
@@ -517,7 +517,7 @@ streamVertexInput(uint32 numBindings, const VkVertexInputBindingDescription2EXT 
 	memcpy(d, bindings, bsize);
 	memcpy(d + bsize, attribs, asize);
 	// the descriptions' pNext stay nil
-	commit(p, false);
+	commit(p);
 }
 
 void
@@ -531,7 +531,7 @@ streamBarrier(const VkImageMemoryBarrier2 *barrier)
 		execute(vkGlobals.cmd, p);
 		return;
 	}
-	commit(p, false);
+	commit(p);
 }
 
 void
@@ -553,7 +553,7 @@ streamBeginRendering(const VkRenderingInfo *info)
 		execute(vkGlobals.cmd, p);
 		return;
 	}
-	commit(p, false);
+	commit(p);
 }
 
 void
@@ -564,7 +564,7 @@ streamEndRendering(void)
 		return;
 	}
 	Packet *p = (Packet*)allocPacket(OP_END_RENDERING, ALIGN8(sizeof(Packet)));
-	commit(p, false);
+	commit(p);
 }
 
 void
@@ -579,7 +579,7 @@ streamViewport(const VkViewport *viewport, const VkRect2D *scissor)
 		execute(vkGlobals.cmd, p);
 		return;
 	}
-	commit(p, false);
+	commit(p);
 }
 
 void
@@ -596,7 +596,7 @@ streamClearAttachments(uint32 count, const VkClearAttachment *attachments, const
 		execute(vkGlobals.cmd, p);
 		return;
 	}
-	commit(p, true);
+	commit(p);
 }
 
 void
@@ -614,7 +614,7 @@ streamDynamicState(uint32 mask, const StreamDynState *state)
 	p = (DynamicPacket*)allocPacket(OP_DYNAMIC, ALIGN8(sizeof(DynamicPacket)));
 	p->mask = mask;
 	p->state = *state;
-	commit(p, false);
+	commit(p);
 }
 
 }
