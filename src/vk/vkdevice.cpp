@@ -59,16 +59,17 @@ ProfileZone::ProfileZone(const char *name)
 	size_t len = strlen(name);
 	cpu = new tracy::ScopedZone(0, "", 0, name, len, name, len, 0);
 	gpu = nil;
-	if(tracyCtx && vkGlobals.frameStarted)
-		gpu = new tracy::VkCtxScope(tracyCtx, 0, "", 0, name, len, name, len, recordCmd(), true);
+	// queued, the frame it's in remembered: one still open at its end is ended there
+	if(tracyCtx && vkGlobals.frameStarted){
+		streamZoneBegin(name, len);
+		gpu = (void*)(uintptr)(vkGlobals.frameIndex+1);
+	}
 }
 
 ProfileZone::~ProfileZone(void)
 {
-	// its end goes in after what was queued in it
-	if(gpu)
-		recordCmd();
-	delete (tracy::VkCtxScope*)gpu;
+	if(gpu && vkGlobals.frameStarted && (uintptr)gpu == vkGlobals.frameIndex+1)
+		streamZoneEnd();
 	delete (tracy::ScopedZone*)cpu;
 }
 #endif
@@ -2255,6 +2256,9 @@ showRaster(Raster *raster, uint32 flags)
 		return;
 	// everything queued goes in before the frame ends
 	recordCmd();
+#ifdef TRACY_ENABLE
+	streamCloseZones();
+#endif
 	// a scene that wasn't upscaled is shown as it is
 	endScene();
 	endRendering();

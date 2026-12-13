@@ -15,7 +15,8 @@ extern TracyVkCtx tracyCtx;
 #ifdef TRACY_ENABLE
 VkCommandBuffer recordCmd(void);
 
-// starts and ends after what's queued (vkstream.h), the given cmd isn't used
+// starts and ends after what's queued (vkstream.h), the given cmd isn't used. synchronous: what it's around
+// records into the command buffer directly
 struct StreamVkZone
 {
 	tracy::VkCtxScope scope;

@@ -55,7 +55,9 @@ enum {
 	OP_BEGIN_RENDERING,
 	OP_END_RENDERING,
 	OP_VIEWPORT,
-	OP_CLEAR
+	OP_CLEAR,
+	OP_ZONE_BEGIN,
+	OP_ZONE_END
 };
 
 struct Packet
@@ -142,6 +144,13 @@ struct ClearPacket : Packet
 	VkClearRect rect;
 };
 
+// a tracy gpu zone
+struct ZonePacket : Packet
+{
+	const char *name;
+	size_t len;
+};
+
 static uint8 *ring;
 // positions only grow, the ring wraps them
 static uint64 writePos;	// main thread's
@@ -155,10 +164,44 @@ static std::thread worker;
 static bool quit;
 static bool streaming;
 
+#ifdef TRACY_ENABLE
+// the open gpu zones, the worker's while streaming
+#define MAX_ZONES 32
+static tracy::VkCtxScope *zones[MAX_ZONES];
+static int32 numZones;
+
+static void
+beginZone(VkCommandBuffer cmd, const char *name, size_t len)
+{
+	tracy::VkCtxScope *z = new tracy::VkCtxScope(tracyCtx, 0, "", 0, name, len, name, len, cmd, true);
+	if(numZones < MAX_ZONES)
+		zones[numZones++] = z;
+	else
+		delete z;
+}
+
+static void
+endZone(void)
+{
+	if(numZones)
+		delete zones[--numZones];
+}
+#endif
+
 static void
 execute(VkCommandBuffer cmd, const Packet *p)
 {
 	switch(p->op){
+#ifdef TRACY_ENABLE
+	case OP_ZONE_BEGIN: {
+		const ZonePacket *z = (const ZonePacket*)p;
+		beginZone(cmd, z->name, z->len);
+		break;
+	}
+	case OP_ZONE_END:
+		endZone();
+		break;
+#endif
 	case OP_PIPELINE:
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ((const PipelinePacket*)p)->pipeline);
 		break;
@@ -395,6 +438,42 @@ recordCmd(void)
 	}
 	return vkGlobals.cmd;
 }
+
+#ifdef TRACY_ENABLE
+void
+streamZoneBegin(const char *name, size_t len)
+{
+	if(!streaming){
+		beginZone(vkGlobals.cmd, name, len);
+		return;
+	}
+	ZonePacket *p = (ZonePacket*)allocPacket(OP_ZONE_BEGIN, ALIGN8(sizeof(ZonePacket)));
+	p->name = name;
+	p->len = len;
+	commit(p);
+}
+
+void
+streamZoneEnd(void)
+{
+	if(!streaming){
+		endZone();
+		return;
+	}
+	Packet *p = (Packet*)allocPacket(OP_ZONE_END, ALIGN8(sizeof(Packet)));
+	commit(p);
+}
+
+void
+streamCloseZones(void)
+{
+	// by the worker, the thread they began on
+	recordCmd();
+	for(int32 n = numZones; n > 0; n--)
+		streamZoneEnd();
+	recordCmd();
+}
+#endif
 
 void
 streamBindPipeline(VkPipeline pipeline)

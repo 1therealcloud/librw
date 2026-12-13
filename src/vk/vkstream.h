@@ -10,6 +10,14 @@ void closeStream(void);
 // the frame's command buffer once everything queued is in it
 VkCommandBuffer recordCmd(void);
 
+#ifdef TRACY_ENABLE
+// tracy gpu zones in the queue's order, the worker opens and closes them. only around queued commands, the name has
+// to outlive the zone
+void streamZoneBegin(const char *name, size_t len);
+void streamZoneEnd(void);
+// the frame's end: the ones still open end in its command buffer
+void streamCloseZones(void);
+#endif
 void streamBindPipeline(VkPipeline pipeline);
 void streamBindSets(VkPipelineLayout layout, uint32 first, uint32 count, const VkDescriptorSet *sets,
 	uint32 numDynamic, const uint32 *dynamicOffsets);
