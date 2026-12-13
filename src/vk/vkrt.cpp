@@ -19,6 +19,7 @@
 #include "rwvk.h"
 #include "rwvkpipe.h"
 #include "vkdevice.h"
+#include "vkstream.h"
 #include "vkraster.h"
 #include "vkshader.h"
 #include "vkstate.h"
@@ -3040,9 +3041,9 @@ rtBuild(void)
 	TracyPlot("rt lights", (int64)numLights);
 	TracyPlot("rt hazy lights", (int64)numHazy);
 
-	VkCommandBuffer cmd = vkGlobals.cmd;
 	bool wasRendering = inRendering();
 	endRendering();
+	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "rt build");
 	// uploads and the last builds of anything, readers of what is rebuilt
 	memoryBarrier(cmd,
@@ -3743,7 +3744,7 @@ viewLightBound(RtFrame *f, Camera *cam)
 static void
 renderPasses(RtShadowPush *push, Camera *cam, bool32 rays, int32 ssaoMode)
 {
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	VkPipeline shadow;
 	VkPipeline scatter = VK_NULL_HANDLE;
 	VkPipeline haze = VK_NULL_HANDLE;
@@ -3940,7 +3941,7 @@ rtRenderShadows(void)
 	push.lights[0] = (uint32)lights;
 	push.lights[1] = (uint32)(lights >> 32);
 	push.numLights = f->numLights;
-	TracyVkZone(tracyCtx, vkGlobals.cmd, "rt shadows");
+	TracyVkZone(tracyCtx, recordCmd(), "rt shadows");
 	renderPasses(&push, cam, 1, 0);
 }
 
@@ -3956,12 +3957,12 @@ rtReflectionsReady(void)
 }
 
 void
-rtBindReflectSets(VkCommandBuffer cmd)
+rtBindReflectSets(void)
 {
 	if(!rtReflectionsReady())
 		return;
 	VkDescriptorSet sets[2] = { rtFrames[vkGlobals.frame].reflectSet, textureSet };
-	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, SET_RT_REFLECT, 2, sets, 0, nil);
+	streamBindSets(pipelineLayout, SET_RT_REFLECT, 2, sets, 0, nil);
 }
 
 // how far from the camera the ground is wet, it fades out from the start. keep in sync with rtwet.frag's use of u_ao
@@ -4017,7 +4018,7 @@ rtRenderWet(float32 wetness, float32 ripples, float32 time)
 	memset(push.clouds, 0, sizeof(push.clouds));
 	push.clouds[0] = ripples > 1.0f ? 1.0f : ripples < 0.0f ? 0.0f : ripples;
 	push.clouds[1] = time;
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	RtFrame *f = &rtFrames[vkGlobals.frame];
 	TracyVkZone(tracyCtx, cmd, "rt wet");
 	// the camera's pass ends for its depth to be read, the reflections are traced at half resolution and blended
@@ -4086,7 +4087,7 @@ ssaoRender(int32 mode, float32 strength, float32 radius, float32 range)
 	push.ao[0] = strength > 1.0f ? 1.0f : strength;
 	push.ao[1] = radius;
 	push.ao[2] = range;
-	TracyVkZone(tracyCtx, vkGlobals.cmd, "ssao");
+	TracyVkZone(tracyCtx, recordCmd(), "ssao");
 	renderPasses(&push, cam, 0, mode);
 }
 
@@ -4399,7 +4400,7 @@ copyScene(void)
 	DepthReadPass pass;
 	if(!beginDepthReadPass(&pass))
 		return 0;
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "scene copy");
 	setPassPush(&push, &pass);
 	int32 w = pass.rect.w > 1 ? pass.rect.w >> 1 : 1;
@@ -4446,7 +4447,7 @@ copySceneDist(Raster **raster)
 	DepthReadPass pass;
 	if(!beginDepthReadPass(&pass))
 		return 0;
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "scene distance");
 	setPassPush(&push, &pass);
 	int32 w = pass.rect.w;
@@ -4970,7 +4971,7 @@ cloudsRender(bool32 high)
 	RtShadowPush shadowPush;
 	if(cam == nil || !setShadowPush(&shadowPush, cam))
 		return;
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "clouds");
 	DepthReadPass pass;
 	if(!beginDepthReadPass(&pass))

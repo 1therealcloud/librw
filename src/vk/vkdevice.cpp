@@ -28,6 +28,7 @@
 #include "vkrt.h"
 #include "vkmotion.h"
 #include "vkprofile.h"
+#include "vkstream.h"
 #include <tracy/Tracy.hpp>
 #include <SDL3/SDL_vulkan.h>
 #include <VkBootstrap.h>
@@ -59,11 +60,14 @@ ProfileZone::ProfileZone(const char *name)
 	cpu = new tracy::ScopedZone(0, "", 0, name, len, name, len, 0);
 	gpu = nil;
 	if(tracyCtx && vkGlobals.frameStarted)
-		gpu = new tracy::VkCtxScope(tracyCtx, 0, "", 0, name, len, name, len, vkGlobals.cmd, true);
+		gpu = new tracy::VkCtxScope(tracyCtx, 0, "", 0, name, len, name, len, recordCmd(), true);
 }
 
 ProfileZone::~ProfileZone(void)
 {
+	// its end goes in after what was queued in it
+	if(gpu)
+		recordCmd();
 	delete (tracy::VkCtxScope*)gpu;
 	delete (tracy::ScopedZone*)cpu;
 }
@@ -1620,6 +1624,7 @@ submitAndWait(void)
 	if(!vkGlobals.frameStarted)
 		return;
 	endRendering();
+	recordCmd();
 
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];
 	vkEndCommandBuffer(f->cmd);
@@ -2248,12 +2253,14 @@ showRaster(Raster *raster, uint32 flags)
 	beginFrame();
 	if(!vkGlobals.frameStarted)
 		return;
+	// everything queued goes in before the frame ends
+	recordCmd();
 	// a scene that wasn't upscaled is shown as it is
 	endScene();
 	endRendering();
 	if(!vkGlobals.minimized){
-		applyGamma(vkGlobals.cmd);
-		drawOverlay(vkGlobals.cmd);
+		applyGamma(recordCmd());
+		drawOverlay(recordCmd());
 	}
 
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];
@@ -2856,6 +2863,7 @@ startVulkan(void)
 	if(!createSwapchain())
 		return 0;
 	startPresentThread();
+	openStream();
 	vkGlobals.presentWidth = 0;
 	vkGlobals.presentHeight = 0;
 	vkGlobals.presentOffX = 0;
@@ -2867,6 +2875,7 @@ static int
 stopVulkan(void)
 {
 	int i;
+	closeStream();
 	stopPresentThread();
 	deviceWaitIdle();
 	// defers its semaphores, the loop below runs them

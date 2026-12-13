@@ -13,6 +13,7 @@
 #if defined(RW_VULKAN) && defined(USE_AMD_FSR)
 #include "rwvk.h"
 #include "vkdevice.h"
+#include "vkstream.h"
 #include "vkstate.h"
 #include "vktarget.h"
 #include "vkprofile.h"
@@ -416,7 +417,7 @@ upscaleDispatch(const UpscaleDispatch *d)
 	beginFrame();
 	if(inRendering())
 		endRendering();
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 
 	// the inputs are read in compute in SHADER_READ_ONLY_OPTIMAL, the output written in GENERAL.
 	// the backend puts them back in those when it's done
@@ -646,7 +647,7 @@ upscaleSceneOpaque(void)
 		return;
 	bool32 wasRendering = inRendering();
 	endRendering();
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "fsr opaque copy");
 	// the old contents go
 	transitionImage(cmd, opaqueImage.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -760,7 +761,7 @@ upscaleEndScene(float32 sharpness, float32 frameTimeMs)
 		                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 	if(ok){
 		endRendering();
-		VkCommandBuffer cmd = vkGlobals.cmd;
+		VkCommandBuffer cmd = recordCmd();
 		TracyVkZone(tracyCtx, cmd, "fsr");
 		VkImageLayout *colorLayout = getCameraLayout();
 		bool32 reactive = generateReactive(cmd, colorLayout, ext);

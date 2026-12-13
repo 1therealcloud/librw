@@ -13,6 +13,7 @@
 #include "rwvk.h"
 #include "rwvkpipe.h"
 #include "vkdevice.h"
+#include "vkstream.h"
 #include "vkraster.h"
 #include "vkstate.h"
 #include "vktarget.h"
@@ -114,12 +115,12 @@ layoutMasks(VkImageLayout layout, VkPipelineStageFlags2 *stage, VkAccessFlags2 *
 	}
 }
 
-void
-transitionImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
+static bool32
+makeImageBarrier(VkImageMemoryBarrier2 *out, VkImage image, VkImageAspectFlags aspect,
 	VkImageLayout oldLayout, VkImageLayout newLayout)
 {
 	if(oldLayout == newLayout)
-		return;
+		return 0;
 	VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
 	layoutMasks(oldLayout, &b.srcStageMask, &b.srcAccessMask);
 	layoutMasks(newLayout, &b.dstStageMask, &b.dstAccessMask);
@@ -134,10 +135,29 @@ transitionImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
 	b.subresourceRange.aspectMask = aspect;
 	b.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
 	b.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+	*out = b;
+	return 1;
+}
+
+void
+transitionImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
+	VkImageLayout oldLayout, VkImageLayout newLayout)
+{
+	VkImageMemoryBarrier2 b;
+	if(!makeImageBarrier(&b, image, aspect, oldLayout, newLayout))
+		return;
 	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
 	dep.imageMemoryBarrierCount = 1;
 	dep.pImageMemoryBarriers = &b;
 	vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+void
+queueTransitionImage(VkImage image, VkImageAspectFlags aspect, VkImageLayout oldLayout, VkImageLayout newLayout)
+{
+	VkImageMemoryBarrier2 b;
+	if(makeImageBarrier(&b, image, aspect, oldLayout, newLayout))
+		streamBarrier(&b);
 }
 
 VkImage
@@ -201,6 +221,17 @@ transitionColor(VkCommandBuffer cmd, Raster *fb, VkImageLayout layout)
 		*l = layout;
 	}else
 		transitionRaster(cmd, fb, layout);
+}
+
+static void
+queueTransitionColor(Raster *fb, VkImageLayout layout)
+{
+	if(fb->type == Raster::CAMERA){
+		VkImageLayout *l = getCameraLayout();
+		queueTransitionImage(getCameraImage(), VK_IMAGE_ASPECT_COLOR_BIT, *l, layout);
+		*l = layout;
+	}else
+		queueTransitionRaster(fb, layout);
 }
 
 static Rect
@@ -285,25 +316,40 @@ setFrameBuffer(Camera *cam)
 }
 
 static void
-setViewport(VkCommandBuffer cmd)
+getViewport(VkViewport *vp, VkRect2D *sc)
 {
 	Rect r = target.rect;
 	// the shaders turn gl's clip space into vulkan's,
 	// a negative height flips it back for bottom up images
+	vp->x = (float)r.x;
+	vp->y = (float)(target.bottomUp ? r.y + r.h : r.y);
+	vp->width = (float)r.w;
+	vp->height = (float)(target.bottomUp ? -r.h : r.h);
+	vp->minDepth = farDepth ? 1.0f : 0.0f;
+	vp->maxDepth = 1.0f;
+	sc->offset.x = r.x;
+	sc->offset.y = r.y;
+	sc->extent.width = r.w;
+	sc->extent.height = r.h;
+}
+
+static void
+setViewport(VkCommandBuffer cmd)
+{
 	VkViewport vp;
-	vp.x = (float)r.x;
-	vp.y = (float)(target.bottomUp ? r.y + r.h : r.y);
-	vp.width = (float)r.w;
-	vp.height = (float)(target.bottomUp ? -r.h : r.h);
-	vp.minDepth = farDepth ? 1.0f : 0.0f;
-	vp.maxDepth = 1.0f;
-	vkCmdSetViewport(cmd, 0, 1, &vp);
 	VkRect2D sc;
-	sc.offset.x = r.x;
-	sc.offset.y = r.y;
-	sc.extent.width = r.w;
-	sc.extent.height = r.h;
+	getViewport(&vp, &sc);
+	vkCmdSetViewport(cmd, 0, 1, &vp);
 	vkCmdSetScissor(cmd, 0, 1, &sc);
+}
+
+static void
+queueViewport(void)
+{
+	VkViewport vp;
+	VkRect2D sc;
+	getViewport(&vp, &sc);
+	streamViewport(&vp, &sc);
 }
 
 void
@@ -313,12 +359,12 @@ beginRendering(void)
 		return;
 	assert(target.fb);
 	beginFrame();
-	VkCommandBuffer cmd = vkGlobals.cmd;
 	Raster *fb = target.fb->parent;
 
-	transitionColor(cmd, fb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	// optimisation: with the draws, the main thread doesn't wait for them
+	queueTransitionColor(fb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	if(target.zb && target.samples == 1)
-		transitionRaster(cmd, target.zb, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+		queueTransitionRaster(target.zb, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
 	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 	color.imageView = target.colorView;
@@ -341,7 +387,7 @@ beginRendering(void)
 	bool32 motion = 0;
 	if(target.motion){
 		VkAttachmentLoadOp loadOp;
-		colors[1].imageView = motionBeginRendering(cmd, target.extent, &loadOp);
+		colors[1].imageView = motionBeginRendering(target.extent, &loadOp);
 		colors[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		colors[1].loadOp = loadOp;
 		colors[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -360,9 +406,9 @@ beginRendering(void)
 		if(hasStencil(target.depthFormat))
 			info.pStencilAttachment = &depth;
 	}
-	vkCmdBeginRendering(cmd, &info);
+	streamBeginRendering(&info);
 	rendering = true;
-	setViewport(cmd);
+	queueViewport();
 }
 
 void
@@ -370,7 +416,7 @@ endRendering(void)
 {
 	if(!rendering)
 		return;
-	vkCmdEndRendering(vkGlobals.cmd);
+	streamEndRendering();
 	rendering = false;
 }
 
@@ -382,7 +428,7 @@ setFarDepth(bool32 on)
 	farDepth = on;
 	setFarDepthState(on);
 	if(rendering)
-		setViewport(vkGlobals.cmd);
+		queueViewport();
 }
 
 bool32
@@ -400,7 +446,7 @@ beginDepthReadPass(DepthReadPass *pass)
 		return 0;
 
 	endRendering();
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	if(target.samples > 1)
 		transitionImage(cmd, vkGlobals.msaaDepth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
 			VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
@@ -419,7 +465,7 @@ beginDepthReadPass(DepthReadPass *pass)
 void
 beginDepthReadColor(bool32 depthTest)
 {
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	transitionColor(cmd, target.fb->parent, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	// the camera's rendering resolves the multisampled color when it ends, not this
 	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
@@ -450,7 +496,7 @@ beginDepthReadColor(bool32 depthTest)
 void
 endDepthReadPass(bool32 colorBegun)
 {
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	if(colorBegun)
 		vkCmdEndRendering(cmd);
 	// beginRendering takes the z raster back
@@ -465,7 +511,7 @@ static void
 blitColor(VkImage dst, int32 w, int32 h, VkFilter filter)
 {
 	Rect r = target.rect;
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	Raster *fb = target.fb->parent;
 	// what's resolved, the swapchain when multisampled
 	transitionColor(cmd, fb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -498,7 +544,7 @@ blitTargetColor(Raster *dst, VkFilter filter)
 	VkRaster *natdst = GETVKRASTEREXT(dst);
 	if(target.fb == nil || rendering || natdst->image == VK_NULL_HANDLE)
 		return 0;
-	transitionRaster(vkGlobals.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	transitionRaster(recordCmd(), dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	blitColor(natdst->image, dst->width, dst->height, filter);
 	return 1;
 }
@@ -651,7 +697,7 @@ discardToTransferDst(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspe
 static void
 copyDepth(bool toSaved)
 {
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
 	if(hasStencil(savedDepth.format))
 		aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -742,7 +788,7 @@ saveDepth(void)
 		return 0;
 	endRendering();
 	{
-		TracyVkZone(tracyCtx, vkGlobals.cmd, "rt depth save");
+		TracyVkZone(tracyCtx, recordCmd(), "rt depth save");
 		copyDepth(true);
 	}
 	savedZb = target.zb;
@@ -761,7 +807,7 @@ restoreDepth(void)
 		swapDepth();
 		return;
 	}
-	TracyVkZone(tracyCtx, vkGlobals.cmd, "rt depth restore");
+	TracyVkZone(tracyCtx, recordCmd(), "rt depth restore");
 	copyDepth(false);
 }
 
@@ -835,7 +881,7 @@ beginUpdate(Camera *cam)
 
 	setFrameBuffer(cam);
 	if(rendering)
-		setViewport(vkGlobals.cmd);
+		queueViewport();
 }
 
 void
@@ -890,7 +936,7 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 	rect.rect.extent.height = target.rect.h;
 	rect.baseArrayLayer = 0;
 	rect.layerCount = 1;
-	vkCmdClearAttachments(vkGlobals.cmd, n, att, 1, &rect);
+	streamClearAttachments(n, att, &rect);
 }
 
 bool32
@@ -910,7 +956,7 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 			// copies can't happen inside a render pass, the next draw begins it again
 			bool wasRendering = rendering;
 			endRendering();
-			VkCommandBuffer cmd = vkGlobals.cmd;
+			VkCommandBuffer cmd = recordCmd();
 			VkRaster *natdst = GETVKRASTEREXT(dst);
 			VkImageLayout dstLayout = natdst->layout;
 
@@ -1188,7 +1234,7 @@ endSceneWith(VkImage src, VkImageLayout *srcLayout, VkExtent2D srcExtent)
 	if(!scene.active)
 		return;
 	endRendering();
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	{
 		TracyVkZone(tracyCtx, cmd, "scene show");
 		transitionImage(cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, *srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

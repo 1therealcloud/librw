@@ -58,6 +58,8 @@ void layoutMasks(VkImageLayout layout, VkPipelineStageFlags2 *stage, VkAccessFla
 // image layout transition with synchronization2, coarse stage/access masks derived from the layouts
 void transitionImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
 	VkImageLayout oldLayout, VkImageLayout newLayout);
+// into the frame's command buffer with the queued draws (vkstream.h), for what goes through them after it
+void queueTransitionImage(VkImage image, VkImageAspectFlags aspect, VkImageLayout oldLayout, VkImageLayout newLayout);
 
 // read a camera raster (the swapchain for Raster::CAMERA) back as RGBA8888 rows, top row first,
 // out is width*height*4 bytes. flushes and waits for the frame's work

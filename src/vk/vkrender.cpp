@@ -14,6 +14,7 @@
 #include "rwvk.h"
 #include "rwvkpipe.h"
 #include "vkdevice.h"
+#include "vkstream.h"
 #include "vkshader.h"
 #include "vkstate.h"
 #include "vkpipe.h"
@@ -226,10 +227,9 @@ static uint32 indexBase;
 static void
 bindVertexInput(void)
 {
-	VkCommandBuffer cmd = vkGlobals.cmd;
 	bindSerial = recordSerial;
-	vkCmdBindVertexBuffers(cmd, 0, bindNum, bindBufs, bindOffsets);
-	vkCmdBindIndexBuffer(cmd, bindIbo, 0, VK_INDEX_TYPE_UINT16);
+	streamBindVertexBuffers(0, bindNum, bindBufs, bindOffsets);
+	streamBindIndexBuffer(bindIbo, 0);
 }
 
 void
@@ -323,14 +323,12 @@ drawInst_simple(InstanceDataHeader *header, InstanceData *inst)
 		// the patches' indices for this draw, the mesh's after it
 		InstanceDataHeaderVk *h = getVkHeader(header);
 		uint32 m = inst - header->inst;
-		VkCommandBuffer cmd = vkGlobals.cmd;
-		vkCmdBindIndexBuffer(cmd, h->pnIbo.buffer, 0, VK_INDEX_TYPE_UINT16);
-		vkCmdDrawIndexed(cmd, h->pnOffsets[m+1] - h->pnOffsets[m], 1,
-			h->pnIbo.offset/2 + h->pnOffsets[m], vertexBase, 0);
-		vkCmdBindIndexBuffer(cmd, bindIbo, 0, VK_INDEX_TYPE_UINT16);
+		streamBindIndexBuffer(h->pnIbo.buffer, 0);
+		streamDrawIndexed(h->pnOffsets[m+1] - h->pnOffsets[m], h->pnIbo.offset/2 + h->pnOffsets[m], vertexBase);
+		streamBindIndexBuffer(bindIbo, 0);
 		return;
 	}
-	vkCmdDrawIndexed(vkGlobals.cmd, inst->numIndex, 1, indexBase + inst->offset/2, vertexBase, 0);
+	streamDrawIndexed(inst->numIndex, indexBase + inst->offset/2, vertexBase);
 }
 
 // emulate ps2 alpha test FB_ONLY: failed alpha writes to frame but not depth buffer

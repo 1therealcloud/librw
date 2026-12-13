@@ -14,6 +14,7 @@
 #include "rwvk.h"
 #include "rwvkpipe.h"
 #include "vkdevice.h"
+#include "vkstream.h"
 #include "vkraster.h"
 #include "vkshader.h"
 #include "vkstate.h"
@@ -490,12 +491,13 @@ motionSetTarget(bool32 motion)
 }
 
 VkImageView
-motionBeginRendering(VkCommandBuffer cmd, VkExtent2D extent, VkAttachmentLoadOp *loadOp)
+motionBeginRendering(VkExtent2D extent, VkAttachmentLoadOp *loadOp)
 {
 	if(!reserveImage(&attach, MOTION_FORMAT, extent,
 	                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
 		return VK_NULL_HANDLE;
-	setImageLayout(cmd, &attach, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	queueTransitionImage(attach.image, VK_IMAGE_ASPECT_COLOR_BIT, attach.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	attach.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	*loadOp = clearedFrame == motionFrame ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
 	clearedFrame = motionFrame;
 	return attach.view;
@@ -761,14 +763,14 @@ beginMotionPass(DepthReadPass *pass, MotionPush *push, VkDescriptorSet *set)
 		endDepthReadPass(0);
 		return 0;
 	}
-	setImageLayout(vkGlobals.cmd, &attach, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	setImageLayout(recordCmd(), &attach, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	return 1;
 }
 
 static void
 drawMotionPass(VkPipeline pipeline, VkDescriptorSet set, MotionPush *push)
 {
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, passLayout, 0, 1, &set, 0, nil);
 	vkCmdPushConstants(cmd, passLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*push), push);
@@ -778,7 +780,7 @@ drawMotionPass(VkPipeline pipeline, VkDescriptorSet set, MotionPush *push)
 static void
 endMotionPass(void)
 {
-	setImageLayout(vkGlobals.cmd, &attach, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	setImageLayout(recordCmd(), &attach, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	// the render state's pipeline, sets and push constants are bound again
 	dirtyCmdState();
 	endDepthReadPass(0);
@@ -818,7 +820,7 @@ motionResolve(void)
 	VkDescriptorSet set;
 	if(!beginMotionPass(&pass, &push, &set))
 		return 0;
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "motion resolve");
 	VkExtent2D extent = { (uint32)pass.rect.w, (uint32)pass.rect.h };
 	if(!reserveImage(&resolved, MOTION_RESOLVED_FORMAT, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -864,7 +866,7 @@ motionRenderDebug(void)
 	if(pipeline){
 		beginDepthReadColor(0);
 		drawMotionPass(pipeline, set, &push);
-		vkCmdEndRendering(vkGlobals.cmd);
+		vkCmdEndRendering(recordCmd());
 	}
 	endMotionPass();
 }

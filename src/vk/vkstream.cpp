@@ -1,0 +1,623 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <assert.h>
+#include <thread>
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+#include <immintrin.h>
+#define cpuRelax() _mm_pause()
+#else
+#define cpuRelax() std::this_thread::yield()
+#endif
+
+#include "../rwbase.h"
+#include "../rwerror.h"
+#include "../rwplg.h"
+#include "../rwrender.h"
+#include "../rwengine.h"
+#include "../rwpipeline.h"
+#include "../rwobjects.h"
+#ifdef RW_VULKAN
+
+#include "rwvk.h"
+#include "rwvkpipe.h"
+#include "vkdevice.h"
+#include "vkshader.h"
+#include "vkstream.h"
+#include "vkprofile.h"
+#include <tracy/Tracy.hpp>
+
+namespace rw {
+namespace vk {
+
+// big enough that the main thread rarely waits for room
+#define STREAM_SIZE (4*1024*1024)
+// how long the worker looks for more before it sleeps, in pauses
+#define STREAM_SPIN 4000
+// the main thread hands over what it queued every this many bytes, and at every draw
+#define STREAM_PUBLISH 4096
+
+enum {
+	OP_WRAP,	// the rest of the ring is unused, go on from its start
+	OP_PIPELINE,
+	OP_SETS,
+	OP_PUSH,
+	OP_VERTEX_BUFFERS,
+	OP_INDEX_BUFFER,
+	OP_DRAW,
+	OP_DRAW_INDEXED,
+	OP_VERTEX_INPUT,
+	OP_DYNAMIC,
+	OP_BARRIER,
+	OP_BEGIN_RENDERING,
+	OP_END_RENDERING,
+	OP_VIEWPORT,
+	OP_CLEAR
+};
+
+struct Packet
+{
+	uint32 op;
+	uint32 size;	// all of it, a multiple of 8
+};
+
+struct SetsPacket : Packet
+{
+	VkPipelineLayout layout;
+	uint32 first, count, numDynamic;
+	VkDescriptorSet sets[4];
+	uint32 dynamicOffsets[NUM_UNIFORM_BINDINGS];
+};
+
+struct PushPacket : Packet
+{
+	VkPipelineLayout layout;
+	VkShaderStageFlags stages;
+	uint32 dataSize;
+	// the data follows
+};
+
+struct VertexBuffersPacket : Packet
+{
+	uint32 first, count;
+	VkBuffer buffers[8];
+	VkDeviceSize offsets[8];
+};
+
+struct IndexBufferPacket : Packet
+{
+	VkBuffer buffer;
+	VkDeviceSize offset;
+};
+
+struct DrawPacket : Packet
+{
+	uint32 num, first;
+	int32 vertexOffset;
+};
+
+struct VertexInputPacket : Packet
+{
+	uint32 numBindings, numAttribs;
+	// the bindings and the attributes follow
+};
+
+struct DynamicPacket : Packet
+{
+	uint32 mask;
+	StreamDynState state;
+};
+
+struct PipelinePacket : Packet
+{
+	VkPipeline pipeline;
+};
+
+struct BarrierPacket : Packet
+{
+	VkImageMemoryBarrier2 barrier;
+};
+
+struct BeginRenderingPacket : Packet
+{
+	VkRenderingInfo info;
+	VkRenderingAttachmentInfo colors[2];
+	VkRenderingAttachmentInfo depth;
+	bool32 hasDepth, hasStencil;
+};
+
+struct ViewportPacket : Packet
+{
+	VkViewport viewport;
+	VkRect2D scissor;
+};
+
+struct ClearPacket : Packet
+{
+	uint32 count;
+	VkClearAttachment attachments[2];
+	VkClearRect rect;
+};
+
+static uint8 *ring;
+// positions only grow, the ring wraps them
+static uint64 writePos;	// main thread's
+static uint64 publishedPos;	// main thread's copy of what it handed over last
+alignas(64) static std::atomic<uint64> handedPos;	// what the worker may record up to
+alignas(64) static std::atomic<uint64> donePos;	// what the worker has recorded
+alignas(64) static std::atomic<bool> sleeping;
+static std::mutex sleepLock;
+static std::condition_variable sleepCond;
+static std::thread worker;
+static bool quit;
+static bool streaming;
+
+static void
+execute(VkCommandBuffer cmd, const Packet *p)
+{
+	switch(p->op){
+	case OP_PIPELINE:
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ((const PipelinePacket*)p)->pipeline);
+		break;
+	case OP_SETS: {
+		const SetsPacket *s = (const SetsPacket*)p;
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->layout, s->first, s->count, s->sets,
+			s->numDynamic, s->dynamicOffsets);
+		break;
+	}
+	case OP_PUSH: {
+		const PushPacket *s = (const PushPacket*)p;
+		vkCmdPushConstants(cmd, s->layout, s->stages, 0, s->dataSize, s+1);
+		break;
+	}
+	case OP_VERTEX_BUFFERS: {
+		const VertexBuffersPacket *s = (const VertexBuffersPacket*)p;
+		vkCmdBindVertexBuffers(cmd, s->first, s->count, s->buffers, s->offsets);
+		break;
+	}
+	case OP_INDEX_BUFFER: {
+		const IndexBufferPacket *s = (const IndexBufferPacket*)p;
+		vkCmdBindIndexBuffer(cmd, s->buffer, s->offset, VK_INDEX_TYPE_UINT16);
+		break;
+	}
+	case OP_DRAW: {
+		const DrawPacket *s = (const DrawPacket*)p;
+		vkCmdDraw(cmd, s->num, 1, s->first, 0);
+		break;
+	}
+	case OP_DRAW_INDEXED: {
+		const DrawPacket *s = (const DrawPacket*)p;
+		vkCmdDrawIndexed(cmd, s->num, 1, s->first, s->vertexOffset, 0);
+		break;
+	}
+	case OP_VERTEX_INPUT: {
+		const VertexInputPacket *s = (const VertexInputPacket*)p;
+		const VkVertexInputBindingDescription2EXT *bindings = (const VkVertexInputBindingDescription2EXT*)(s+1);
+		const VkVertexInputAttributeDescription2EXT *attribs =
+			(const VkVertexInputAttributeDescription2EXT*)(bindings + s->numBindings);
+		vkCmdSetVertexInputEXT(cmd, s->numBindings, bindings, s->numAttribs, attribs);
+		break;
+	}
+	case OP_BARRIER: {
+		VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+		dep.imageMemoryBarrierCount = 1;
+		dep.pImageMemoryBarriers = &((const BarrierPacket*)p)->barrier;
+		vkCmdPipelineBarrier2(cmd, &dep);
+		break;
+	}
+	case OP_BEGIN_RENDERING: {
+		const BeginRenderingPacket *s = (const BeginRenderingPacket*)p;
+		VkRenderingInfo info = s->info;
+		info.pColorAttachments = s->colors;
+		info.pDepthAttachment = s->hasDepth ? &s->depth : nil;
+		info.pStencilAttachment = s->hasStencil ? &s->depth : nil;
+		vkCmdBeginRendering(cmd, &info);
+		break;
+	}
+	case OP_END_RENDERING:
+		vkCmdEndRendering(cmd);
+		break;
+	case OP_VIEWPORT: {
+		const ViewportPacket *s = (const ViewportPacket*)p;
+		vkCmdSetViewport(cmd, 0, 1, &s->viewport);
+		vkCmdSetScissor(cmd, 0, 1, &s->scissor);
+		break;
+	}
+	case OP_CLEAR: {
+		const ClearPacket *s = (const ClearPacket*)p;
+		vkCmdClearAttachments(cmd, s->count, s->attachments, 1, &s->rect);
+		break;
+	}
+	case OP_DYNAMIC: {
+		const DynamicPacket *s = (const DynamicPacket*)p;
+		const StreamDynState *c = &s->state;
+		uint32 m = s->mask;
+		if(m & DYN_CULL)
+			vkCmdSetCullMode(cmd, c->cullMode);
+		if(m & DYN_FRONT)
+			vkCmdSetFrontFace(cmd, c->frontFace);
+		if(m & DYN_TOPOLOGY)
+			vkCmdSetPrimitiveTopology(cmd, c->topology);
+		if(m & DYN_SHADING_RATE){
+			VkExtent2D size = { c->shadingRate, c->shadingRate };
+			VkFragmentShadingRateCombinerOpKHR ops[2] = { VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+				VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
+			vkCmdSetFragmentShadingRateKHR(cmd, &size, ops);
+		}
+		if(m & DYN_DEPTH_TEST)
+			vkCmdSetDepthTestEnable(cmd, c->depthTest);
+		if(m & DYN_DEPTH_WRITE)
+			vkCmdSetDepthWriteEnable(cmd, c->depthWrite);
+		if(m & DYN_DEPTH_COMPARE)
+			vkCmdSetDepthCompareOp(cmd, c->depthCompare);
+		if(m & DYN_STENCIL_TEST)
+			vkCmdSetStencilTestEnable(cmd, c->stencilTest);
+		if(m & DYN_STENCIL_OP)
+			vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
+				c->stencilFail, c->stencilPass, c->stencilZFail, c->stencilCompare);
+		if(m & DYN_STENCIL_REF)
+			vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->stencilRef);
+		if(m & DYN_STENCIL_MASK)
+			vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->stencilMask);
+		if(m & DYN_STENCIL_WRITE_MASK)
+			vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->stencilWriteMask);
+		break;
+	}
+	}
+}
+
+static void
+workerMain(void)
+{
+#ifdef TRACY_ENABLE
+	tracy::SetThreadName("vk record");
+#endif
+	uint64 pos = 0;
+	for(;;){
+		uint64 end = handedPos.load(std::memory_order_acquire);
+		if(end == pos){
+			int spin = 0;
+			while(spin < STREAM_SPIN && (end = handedPos.load(std::memory_order_acquire)) == pos){
+				cpuRelax();
+				spin++;
+			}
+			if(end == pos){
+				std::unique_lock<std::mutex> l(sleepLock);
+				sleeping.store(true);
+				sleepCond.wait(l, [&]{ return quit || handedPos.load() != pos; });
+				sleeping.store(false);
+				if(quit)
+					return;
+				continue;
+			}
+		}
+		// the command buffer only changes while nothing is queued
+		VkCommandBuffer cmd = vkGlobals.cmd;
+		while(pos != end){
+			const Packet *p = (const Packet*)(ring + pos%STREAM_SIZE);
+			execute(cmd, p);
+			pos += p->size;
+		}
+		donePos.store(pos, std::memory_order_release);
+	}
+}
+
+static void
+publish(void)
+{
+	publishedPos = writePos;
+	handedPos.store(writePos, std::memory_order_seq_cst);
+	if(sleeping.load(std::memory_order_seq_cst)){
+		std::lock_guard<std::mutex> l(sleepLock);
+		sleepCond.notify_one();
+	}
+}
+
+// room for a packet of size bytes, a multiple of 8
+static void*
+allocPacket(uint32 op, uint32 size)
+{
+	uint32 off = (uint32)(writePos % STREAM_SIZE);
+	uint32 skip = off + size > STREAM_SIZE ? STREAM_SIZE - off : 0;
+	if(writePos + skip + size - donePos.load(std::memory_order_acquire) > STREAM_SIZE){
+		ZoneScopedN("vk stream full");
+		publish();
+		while(writePos + skip + size - donePos.load(std::memory_order_acquire) > STREAM_SIZE)
+			cpuRelax();
+	}
+	if(skip){
+		Packet *w = (Packet*)(ring + off);
+		w->op = OP_WRAP;
+		w->size = skip;
+		writePos += skip;
+		off = 0;
+	}
+	Packet *p = (Packet*)(ring + off);
+	p->op = op;
+	p->size = size;
+	return p;
+}
+
+static void
+commit(const void *p, bool draw)
+{
+	writePos += ((const Packet*)p)->size;
+	if(draw || writePos - publishedPos >= STREAM_PUBLISH)
+		publish();
+}
+
+#define ALIGN8(x) (((x)+7) & ~7u)
+
+void
+openStream(void)
+{
+	if(worker.joinable())
+		return;
+	ring = (uint8*)malloc(STREAM_SIZE);
+	writePos = publishedPos = 0;
+	handedPos.store(0);
+	donePos.store(0);
+	sleeping.store(false);
+	quit = false;
+	worker = std::thread(workerMain);
+	streaming = true;
+}
+
+void
+closeStream(void)
+{
+	if(!worker.joinable())
+		return;
+	recordCmd();
+	{
+		std::lock_guard<std::mutex> l(sleepLock);
+		quit = true;
+	}
+	sleepCond.notify_one();
+	worker.join();
+	free(ring);
+	ring = nil;
+	streaming = false;
+}
+
+VkCommandBuffer
+recordCmd(void)
+{
+	if(streaming && donePos.load(std::memory_order_acquire) != writePos){
+		ZoneScopedN("vk stream wait");
+		if(publishedPos != writePos)
+			publish();
+		while(donePos.load(std::memory_order_acquire) != writePos)
+			cpuRelax();
+	}
+	return vkGlobals.cmd;
+}
+
+void
+streamBindPipeline(VkPipeline pipeline)
+{
+	if(!streaming){
+		vkCmdBindPipeline(vkGlobals.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+		return;
+	}
+	PipelinePacket *p = (PipelinePacket*)allocPacket(OP_PIPELINE, ALIGN8(sizeof(PipelinePacket)));
+	p->pipeline = pipeline;
+	commit(p, false);
+}
+
+void
+streamBindSets(VkPipelineLayout layout, uint32 first, uint32 count, const VkDescriptorSet *sets,
+	uint32 numDynamic, const uint32 *dynamicOffsets)
+{
+	if(!streaming){
+		vkCmdBindDescriptorSets(vkGlobals.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, first, count, sets,
+			numDynamic, dynamicOffsets);
+		return;
+	}
+	assert(count <= nelem(((SetsPacket*)0)->sets) && numDynamic <= NUM_UNIFORM_BINDINGS);
+	SetsPacket *p = (SetsPacket*)allocPacket(OP_SETS, ALIGN8(sizeof(SetsPacket)));
+	p->layout = layout;
+	p->first = first;
+	p->count = count;
+	p->numDynamic = numDynamic;
+	memcpy(p->sets, sets, count*sizeof(VkDescriptorSet));
+	memcpy(p->dynamicOffsets, dynamicOffsets, numDynamic*sizeof(uint32));
+	commit(p, false);
+}
+
+void
+streamPushConstants(VkPipelineLayout layout, VkShaderStageFlags stages, uint32 size, const void *data)
+{
+	if(!streaming){
+		vkCmdPushConstants(vkGlobals.cmd, layout, stages, 0, size, data);
+		return;
+	}
+	PushPacket *p = (PushPacket*)allocPacket(OP_PUSH, ALIGN8(sizeof(PushPacket) + size));
+	p->layout = layout;
+	p->stages = stages;
+	p->dataSize = size;
+	memcpy(p+1, data, size);
+	commit(p, false);
+}
+
+void
+streamBindVertexBuffers(uint32 first, uint32 count, const VkBuffer *buffers, const VkDeviceSize *offsets)
+{
+	if(!streaming){
+		vkCmdBindVertexBuffers(vkGlobals.cmd, first, count, buffers, offsets);
+		return;
+	}
+	assert(count <= nelem(((VertexBuffersPacket*)0)->buffers));
+	VertexBuffersPacket *p = (VertexBuffersPacket*)allocPacket(OP_VERTEX_BUFFERS, ALIGN8(sizeof(VertexBuffersPacket)));
+	p->first = first;
+	p->count = count;
+	memcpy(p->buffers, buffers, count*sizeof(VkBuffer));
+	memcpy(p->offsets, offsets, count*sizeof(VkDeviceSize));
+	commit(p, false);
+}
+
+void
+streamBindIndexBuffer(VkBuffer buffer, VkDeviceSize offset)
+{
+	if(!streaming){
+		vkCmdBindIndexBuffer(vkGlobals.cmd, buffer, offset, VK_INDEX_TYPE_UINT16);
+		return;
+	}
+	IndexBufferPacket *p = (IndexBufferPacket*)allocPacket(OP_INDEX_BUFFER, ALIGN8(sizeof(IndexBufferPacket)));
+	p->buffer = buffer;
+	p->offset = offset;
+	commit(p, false);
+}
+
+void
+streamDraw(uint32 numVertices, uint32 firstVertex)
+{
+	if(!streaming){
+		vkCmdDraw(vkGlobals.cmd, numVertices, 1, firstVertex, 0);
+		return;
+	}
+	DrawPacket *p = (DrawPacket*)allocPacket(OP_DRAW, ALIGN8(sizeof(DrawPacket)));
+	p->num = numVertices;
+	p->first = firstVertex;
+	p->vertexOffset = 0;
+	commit(p, true);
+}
+
+void
+streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset)
+{
+	if(!streaming){
+		vkCmdDrawIndexed(vkGlobals.cmd, numIndices, 1, firstIndex, vertexOffset, 0);
+		return;
+	}
+	DrawPacket *p = (DrawPacket*)allocPacket(OP_DRAW_INDEXED, ALIGN8(sizeof(DrawPacket)));
+	p->num = numIndices;
+	p->first = firstIndex;
+	p->vertexOffset = vertexOffset;
+	commit(p, true);
+}
+
+void
+streamVertexInput(uint32 numBindings, const VkVertexInputBindingDescription2EXT *bindings,
+	uint32 numAttribs, const VkVertexInputAttributeDescription2EXT *attribs)
+{
+	if(!streaming){
+		vkCmdSetVertexInputEXT(vkGlobals.cmd, numBindings, bindings, numAttribs, attribs);
+		return;
+	}
+	uint32 bsize = numBindings*sizeof(VkVertexInputBindingDescription2EXT);
+	uint32 asize = numAttribs*sizeof(VkVertexInputAttributeDescription2EXT);
+	VertexInputPacket *p = (VertexInputPacket*)allocPacket(OP_VERTEX_INPUT, ALIGN8(sizeof(VertexInputPacket) + bsize + asize));
+	p->numBindings = numBindings;
+	p->numAttribs = numAttribs;
+	uint8 *d = (uint8*)(p+1);
+	memcpy(d, bindings, bsize);
+	memcpy(d + bsize, attribs, asize);
+	// the descriptions' pNext stay nil
+	commit(p, false);
+}
+
+void
+streamBarrier(const VkImageMemoryBarrier2 *barrier)
+{
+	BarrierPacket b;
+	BarrierPacket *p = streaming ? (BarrierPacket*)allocPacket(OP_BARRIER, ALIGN8(sizeof(BarrierPacket))) : &b;
+	p->op = OP_BARRIER;
+	p->barrier = *barrier;
+	if(!streaming){
+		execute(vkGlobals.cmd, p);
+		return;
+	}
+	commit(p, false);
+}
+
+void
+streamBeginRendering(const VkRenderingInfo *info)
+{
+	BeginRenderingPacket b;
+	BeginRenderingPacket *p = streaming ?
+		(BeginRenderingPacket*)allocPacket(OP_BEGIN_RENDERING, ALIGN8(sizeof(BeginRenderingPacket))) : &b;
+	assert(info->colorAttachmentCount <= 2 && info->pNext == nil);
+	assert(info->pStencilAttachment == nil || info->pStencilAttachment == info->pDepthAttachment);
+	p->op = OP_BEGIN_RENDERING;
+	p->info = *info;
+	memcpy(p->colors, info->pColorAttachments, info->colorAttachmentCount*sizeof(VkRenderingAttachmentInfo));
+	p->hasDepth = info->pDepthAttachment != nil;
+	p->hasStencil = info->pStencilAttachment != nil;
+	if(p->hasDepth)
+		p->depth = *info->pDepthAttachment;
+	if(!streaming){
+		execute(vkGlobals.cmd, p);
+		return;
+	}
+	commit(p, false);
+}
+
+void
+streamEndRendering(void)
+{
+	if(!streaming){
+		vkCmdEndRendering(vkGlobals.cmd);
+		return;
+	}
+	Packet *p = (Packet*)allocPacket(OP_END_RENDERING, ALIGN8(sizeof(Packet)));
+	commit(p, false);
+}
+
+void
+streamViewport(const VkViewport *viewport, const VkRect2D *scissor)
+{
+	ViewportPacket b;
+	ViewportPacket *p = streaming ? (ViewportPacket*)allocPacket(OP_VIEWPORT, ALIGN8(sizeof(ViewportPacket))) : &b;
+	p->op = OP_VIEWPORT;
+	p->viewport = *viewport;
+	p->scissor = *scissor;
+	if(!streaming){
+		execute(vkGlobals.cmd, p);
+		return;
+	}
+	commit(p, false);
+}
+
+void
+streamClearAttachments(uint32 count, const VkClearAttachment *attachments, const VkClearRect *rect)
+{
+	ClearPacket b;
+	ClearPacket *p = streaming ? (ClearPacket*)allocPacket(OP_CLEAR, ALIGN8(sizeof(ClearPacket))) : &b;
+	assert(count <= 2);
+	p->op = OP_CLEAR;
+	p->count = count;
+	memcpy(p->attachments, attachments, count*sizeof(VkClearAttachment));
+	p->rect = *rect;
+	if(!streaming){
+		execute(vkGlobals.cmd, p);
+		return;
+	}
+	commit(p, true);
+}
+
+void
+streamDynamicState(uint32 mask, const StreamDynState *state)
+{
+	DynamicPacket *p;
+	if(!streaming){
+		DynamicPacket d;
+		d.op = OP_DYNAMIC;
+		d.mask = mask;
+		d.state = *state;
+		execute(vkGlobals.cmd, &d);
+		return;
+	}
+	p = (DynamicPacket*)allocPacket(OP_DYNAMIC, ALIGN8(sizeof(DynamicPacket)));
+	p->mask = mask;
+	p->state = *state;
+	commit(p, false);
+}
+
+}
+}
+
+#endif

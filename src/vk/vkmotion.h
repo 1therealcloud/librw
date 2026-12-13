@@ -25,7 +25,7 @@ bool32 motionEligible(Camera *cam);
 // by beginUpdate before the projection's set: jitters proj, the motion camera's matrices for this frame
 void motionCameraUpdate(Camera *cam, float32 *proj, const float32 *view);
 // the attachment's view for the motion camera's pass, cleared by its first in the frame. nil if it can't be made
-VkImageView motionBeginRendering(VkCommandBuffer cmd, VkExtent2D extent, VkAttachmentLoadOp *loadOp);
+VkImageView motionBeginRendering(VkExtent2D extent, VkAttachmentLoadOp *loadOp);
 void motionSetTarget(bool32 motion);	// the pass about to be rendered has it
 
 // around an atomic's render cb

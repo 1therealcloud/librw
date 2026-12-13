@@ -1,0 +1,61 @@
+namespace rw {
+namespace vk {
+
+// the draws' commands: the main thread queues them and a worker records them into the frame's command buffer, so the
+// driver's recording runs next to the game. whatever records into it directly takes it with recordCmd(), which waits
+// for what's queued
+
+void openStream(void);
+void closeStream(void);
+// the frame's command buffer once everything queued is in it
+VkCommandBuffer recordCmd(void);
+
+void streamBindPipeline(VkPipeline pipeline);
+void streamBindSets(VkPipelineLayout layout, uint32 first, uint32 count, const VkDescriptorSet *sets,
+	uint32 numDynamic, const uint32 *dynamicOffsets);
+void streamPushConstants(VkPipelineLayout layout, VkShaderStageFlags stages, uint32 size, const void *data);
+void streamBindVertexBuffers(uint32 first, uint32 count, const VkBuffer *buffers, const VkDeviceSize *offsets);
+void streamBindIndexBuffer(VkBuffer buffer, VkDeviceSize offset);
+void streamDraw(uint32 numVertices, uint32 firstVertex);
+void streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset);
+void streamVertexInput(uint32 numBindings, const VkVertexInputBindingDescription2EXT *bindings,
+	uint32 numAttribs, const VkVertexInputAttributeDescription2EXT *attribs);
+void streamBarrier(const VkImageMemoryBarrier2 *barrier);
+// at most two colour attachments, the stencil's is the depth's or none
+void streamBeginRendering(const VkRenderingInfo *info);
+void streamEndRendering(void);
+void streamViewport(const VkViewport *viewport, const VkRect2D *scissor);
+void streamClearAttachments(uint32 count, const VkClearAttachment *attachments, const VkClearRect *rect);
+
+// the dynamic states that changed, set in the order of the mask's bits
+enum {
+	DYN_CULL = 1<<0,
+	DYN_FRONT = 1<<1,
+	DYN_TOPOLOGY = 1<<2,
+	DYN_SHADING_RATE = 1<<3,
+	DYN_DEPTH_TEST = 1<<4,
+	DYN_DEPTH_WRITE = 1<<5,
+	DYN_DEPTH_COMPARE = 1<<6,
+	DYN_STENCIL_TEST = 1<<7,
+	DYN_STENCIL_OP = 1<<8,
+	DYN_STENCIL_REF = 1<<9,
+	DYN_STENCIL_MASK = 1<<10,
+	DYN_STENCIL_WRITE_MASK = 1<<11
+};
+struct StreamDynState
+{
+	VkCullModeFlags cullMode;
+	VkFrontFace frontFace;
+	VkPrimitiveTopology topology;
+	uint32 shadingRate;
+	VkBool32 depthTest, depthWrite;
+	VkCompareOp depthCompare;
+	VkBool32 stencilTest;
+	VkStencilOp stencilFail, stencilPass, stencilZFail;
+	VkCompareOp stencilCompare;
+	uint32 stencilRef, stencilMask, stencilWriteMask;
+};
+void streamDynamicState(uint32 mask, const StreamDynState *state);
+
+}
+}

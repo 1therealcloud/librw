@@ -14,6 +14,7 @@
 #include "rwvk.h"
 #include "rwvkpipe.h"
 #include "vkdevice.h"
+#include "vkstream.h"
 #include "vkshader.h"
 #include "vkstate.h"
 #include "vkimmed.h"
@@ -229,7 +230,6 @@ im2DSetup(PrimitiveType primType)
 void
 im2DRenderPrimitive(PrimitiveType primType, void *vertices, int32 numVertices)
 {
-	VkCommandBuffer cmd = vkGlobals.cmd;
 	uint32 vbase;
 	VkBuffer vb = imRingUpload(&im2DVertexRing, vertices,
 		numVertices*sizeof(Im2DVertex), sizeof(Im2DVertex), &vbase);
@@ -237,8 +237,8 @@ im2DRenderPrimitive(PrimitiveType primType, void *vertices, int32 numVertices)
 	im2DSetup(primType);
 
 	VkDeviceSize off = 0;
-	vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &off);
-	vkCmdDraw(cmd, numVertices, 1, vbase/sizeof(Im2DVertex), 0);
+	streamBindVertexBuffers(0, 1, &vb, &off);
+	streamDraw(numVertices, vbase/sizeof(Im2DVertex));
 }
 
 void
@@ -246,7 +246,6 @@ im2DRenderIndexedPrimitive(PrimitiveType primType,
 	void *vertices, int32 numVertices,
 	void *indices, int32 numIndices)
 {
-	VkCommandBuffer cmd = vkGlobals.cmd;
 	uint32 ibase, vbase;
 	VkBuffer ib = imRingUpload(&im2DIndexRing, indices, numIndices*2, 4, &ibase);
 	VkBuffer vb = imRingUpload(&im2DVertexRing, vertices,
@@ -256,9 +255,9 @@ im2DRenderIndexedPrimitive(PrimitiveType primType,
 
 	// indices are relative to the first vertex
 	VkDeviceSize off = 0;
-	vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &off);
-	vkCmdBindIndexBuffer(cmd, ib, ibase, VK_INDEX_TYPE_UINT16);
-	vkCmdDrawIndexed(cmd, numIndices, 1, 0, vbase/sizeof(Im2DVertex), 0);
+	streamBindVertexBuffers(0, 1, &vb, &off);
+	streamBindIndexBuffer(ib, ibase);
+	streamDrawIndexed(numIndices, 0, vbase/sizeof(Im2DVertex));
 }
 
 // Im3D
@@ -335,14 +334,14 @@ im3DSetup(PrimitiveType primType)
 	flushUniforms();
 	// buffer starts at the vertices so plain and indexed draws both index from 0
 	VkDeviceSize off = im3DVbase;
-	vkCmdBindVertexBuffers(vkGlobals.cmd, 0, 1, &im3DVb, &off);
+	streamBindVertexBuffers(0, 1, &im3DVb, &off);
 }
 
 void
 im3DRenderPrimitive(PrimitiveType primType)
 {
 	im3DSetup(primType);
-	vkCmdDraw(vkGlobals.cmd, num3DVertices, 1, 0, 0);
+	streamDraw(num3DVertices, 0);
 }
 
 void
@@ -352,8 +351,8 @@ im3DRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndic
 	VkBuffer ib = imRingUpload(&im3DIndexRing, indices, numIndices*2, 4, &ibase);
 
 	im3DSetup(primType);
-	vkCmdBindIndexBuffer(vkGlobals.cmd, ib, ibase, VK_INDEX_TYPE_UINT16);
-	vkCmdDrawIndexed(vkGlobals.cmd, numIndices, 1, 0, 0, 0);
+	streamBindIndexBuffer(ib, ibase);
+	streamDrawIndexed(numIndices, 0, 0);
 }
 
 void

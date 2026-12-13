@@ -13,6 +13,7 @@
 #include "rwvk.h"
 #include "rwvkpipe.h"
 #include "vkdevice.h"
+#include "vkstream.h"
 #include "vkraster.h"
 #include "vkstate.h"
 #include "vktarget.h"
@@ -160,7 +161,7 @@ usedUnsubmitted(VkRaster *natras)
 }
 
 static void
-levelBarrier(VkCommandBuffer cmd, VkRaster *natras, int32 base, int32 count,
+makeLevelBarrier(VkImageMemoryBarrier2 *out, VkRaster *natras, int32 base, int32 count,
 	VkImageLayout from, VkImageLayout to)
 {
 	VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
@@ -178,7 +179,15 @@ levelBarrier(VkCommandBuffer cmd, VkRaster *natras, int32 base, int32 count,
 	b.subresourceRange.baseMipLevel = base;
 	b.subresourceRange.levelCount = count;
 	b.subresourceRange.layerCount = 1;
+	*out = b;
+}
 
+static void
+levelBarrier(VkCommandBuffer cmd, VkRaster *natras, int32 base, int32 count,
+	VkImageLayout from, VkImageLayout to)
+{
+	VkImageMemoryBarrier2 b;
+	makeLevelBarrier(&b, natras, base, count, from, to);
 	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
 	dep.imageMemoryBarrierCount = 1;
 	dep.pImageMemoryBarriers = &b;
@@ -195,6 +204,19 @@ transitionRaster(VkCommandBuffer cmd, Raster *raster, VkImageLayout layout)
 	if(natras->image == VK_NULL_HANDLE || natras->layout == layout)
 		return;
 	levelBarrier(cmd, natras, 0, natras->numMips, natras->layout, layout);
+	natras->layout = layout;
+}
+
+void
+queueTransitionRaster(Raster *raster, VkImageLayout layout)
+{
+	VkRaster *natras = GETVKRASTEREXT(raster);
+	natras->useSerial = recordSerial;
+	if(natras->image == VK_NULL_HANDLE || natras->layout == layout)
+		return;
+	VkImageMemoryBarrier2 b;
+	makeLevelBarrier(&b, natras, 0, natras->numMips, natras->layout, layout);
+	streamBarrier(&b);
 	natras->layout = layout;
 }
 

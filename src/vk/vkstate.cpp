@@ -22,6 +22,7 @@
 #include "rwvk.h"
 #include "rwvkpipe.h"
 #include "vkdevice.h"
+#include "vkstream.h"
 #include "vkraster.h"
 #include "vkshader.h"
 #include "vkstate.h"
@@ -1493,7 +1494,7 @@ checkCommandBuffer(void)
 	lastCmd = vkGlobals.cmd;
 	boundPipeline = VK_NULL_HANDLE;
 	VkDeviceSize zeroOffset = 0;
-	vkCmdBindVertexBuffers(lastCmd, ZERO_BINDING, 1, &zeroBuffer, &zeroOffset);
+	streamBindVertexBuffers(ZERO_BINDING, 1, &zeroBuffer, &zeroOffset);
 	memset(&oldDynState, 0xFE, sizeof(oldDynState));
 	uniformSetDirty = 1;
 	textureSetDirty = 1;
@@ -1505,7 +1506,7 @@ checkCommandBuffer(void)
 }
 
 static void
-flushVertexInput(VkCommandBuffer cmd)
+flushVertexInput(void)
 {
 	VkVertexInputBindingDescription2EXT bindings[MAX_VTX_BINDINGS] = {};
 	VkVertexInputAttributeDescription2EXT attribs[MAX_VTX_ATTRIBS] = {};
@@ -1523,69 +1524,60 @@ flushVertexInput(VkCommandBuffer cmd)
 		attribs[i].format = curAttribs[i].format;
 		attribs[i].offset = curAttribs[i].offset;
 	}
-	vkCmdSetVertexInputEXT(cmd, curNumBindings, bindings, curNumAttribs, attribs);
+	streamVertexInput(curNumBindings, bindings, curNumAttribs, attribs);
 	vertexInputDirty = 0;
 }
 
 static void
-flushDynamicState(VkCommandBuffer cmd)
+flushDynamicState(void)
 {
 	VkDynState *c = &curDynState, *o = &oldDynState;
-	if(o->cullMode != c->cullMode){
-		o->cullMode = c->cullMode;
-		vkCmdSetCullMode(cmd, c->cullMode);
-	}
-	if(o->frontFace != c->frontFace){
-		o->frontFace = c->frontFace;
-		vkCmdSetFrontFace(cmd, c->frontFace);
-	}
-	if(o->topology != c->topology){
-		o->topology = c->topology;
-		vkCmdSetPrimitiveTopology(cmd, c->topology);
-	}
-	if(vkGlobals.shadingRate && o->shadingRate != c->shadingRate){
-		o->shadingRate = c->shadingRate;
-		VkExtent2D size = { c->shadingRate, c->shadingRate };
-		VkFragmentShadingRateCombinerOpKHR ops[2] = { VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
-		vkCmdSetFragmentShadingRateKHR(cmd, &size, ops);
-	}
-	if(o->depthTest != c->depthTest){
-		o->depthTest = c->depthTest;
-		vkCmdSetDepthTestEnable(cmd, c->depthTest);
-	}
-	if(o->depthWrite != c->depthWrite){
-		o->depthWrite = c->depthWrite;
-		vkCmdSetDepthWriteEnable(cmd, c->depthWrite);
-	}
-	if(o->depthCompare != c->depthCompare){
-		o->depthCompare = c->depthCompare;
-		vkCmdSetDepthCompareOp(cmd, c->depthCompare);
-	}
-	if(o->stencilTest != c->stencilTest){
-		o->stencilTest = c->stencilTest;
-		vkCmdSetStencilTestEnable(cmd, c->stencilTest);
-	}
+	uint32 mask = 0;
+	if(o->cullMode != c->cullMode)
+		mask |= DYN_CULL;
+	if(o->frontFace != c->frontFace)
+		mask |= DYN_FRONT;
+	if(o->topology != c->topology)
+		mask |= DYN_TOPOLOGY;
+	if(vkGlobals.shadingRate && o->shadingRate != c->shadingRate)
+		mask |= DYN_SHADING_RATE;
+	if(o->depthTest != c->depthTest)
+		mask |= DYN_DEPTH_TEST;
+	if(o->depthWrite != c->depthWrite)
+		mask |= DYN_DEPTH_WRITE;
+	if(o->depthCompare != c->depthCompare)
+		mask |= DYN_DEPTH_COMPARE;
+	if(o->stencilTest != c->stencilTest)
+		mask |= DYN_STENCIL_TEST;
 	if(o->stencilFail != c->stencilFail || o->stencilPass != c->stencilPass ||
-	   o->stencilZFail != c->stencilZFail || o->stencilCompare != c->stencilCompare){
-		o->stencilFail = c->stencilFail;
-		o->stencilPass = c->stencilPass;
-		o->stencilZFail = c->stencilZFail;
-		o->stencilCompare = c->stencilCompare;
-		vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
-			c->stencilFail, c->stencilPass, c->stencilZFail, c->stencilCompare);
-	}
-	if(o->stencilRef != c->stencilRef){
-		o->stencilRef = c->stencilRef;
-		vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->stencilRef);
-	}
-	if(o->stencilMask != c->stencilMask){
-		o->stencilMask = c->stencilMask;
-		vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->stencilMask);
-	}
-	if(o->stencilWriteMask != c->stencilWriteMask){
-		o->stencilWriteMask = c->stencilWriteMask;
-		vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->stencilWriteMask);
-	}
+	   o->stencilZFail != c->stencilZFail || o->stencilCompare != c->stencilCompare)
+		mask |= DYN_STENCIL_OP;
+	if(o->stencilRef != c->stencilRef)
+		mask |= DYN_STENCIL_REF;
+	if(o->stencilMask != c->stencilMask)
+		mask |= DYN_STENCIL_MASK;
+	if(o->stencilWriteMask != c->stencilWriteMask)
+		mask |= DYN_STENCIL_WRITE_MASK;
+	if(mask == 0)
+		return;
+	*o = *c;
+	StreamDynState s;
+	s.cullMode = c->cullMode;
+	s.frontFace = c->frontFace;
+	s.topology = c->topology;
+	s.shadingRate = c->shadingRate;
+	s.depthTest = c->depthTest;
+	s.depthWrite = c->depthWrite;
+	s.depthCompare = c->depthCompare;
+	s.stencilTest = c->stencilTest;
+	s.stencilFail = c->stencilFail;
+	s.stencilPass = c->stencilPass;
+	s.stencilZFail = c->stencilZFail;
+	s.stencilCompare = c->stencilCompare;
+	s.stencilRef = c->stencilRef;
+	s.stencilMask = c->stencilMask;
+	s.stencilWriteMask = c->stencilWriteMask;
+	streamDynamicState(mask, &s);
 }
 
 static FrameStats curFrameStats, lastFrameStats;
@@ -1620,7 +1612,6 @@ bindPipeline(int shader)
 	checkCommandBuffer();
 	if(!inRendering())
 		beginRendering();
-	VkCommandBuffer cmd = vkGlobals.cmd;
 
 	// like gl3 a disabled blend keeps no factors, so they don't split the key
 	uint32 blend = 0;
@@ -1641,7 +1632,7 @@ bindPipeline(int shader)
 	if(vkGlobals.vertexInputDynamic){
 		layoutHash = 0;
 		if(vertexInputDirty)
-			flushVertexInput(cmd);
+			flushVertexInput();
 	}
 	// usually nothing changed since the last draw
 	static PipelineKey key;
@@ -1649,7 +1640,7 @@ bindPipeline(int shader)
 	   key.layoutHash == layoutHash && key.shader == shader && key.blend == blend &&
 	   key.colorFormat == curColorFormat && key.depthFormat == curDepthFormat &&
 	   key.samples == curSamples && key.topologyClass == topo && key.motion == motion){
-		flushDynamicState(cmd);
+		flushDynamicState();
 		return;
 	}
 	key.layoutHash = layoutHash;
@@ -1666,10 +1657,10 @@ bindPipeline(int shader)
 		key.shader = -1;	// look up again next time
 	if(p != boundPipeline && p != VK_NULL_HANDLE){
 		boundPipeline = p;
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+		streamBindPipeline(p);
 		curFrameStats.numPipelineBinds++;
 	}
-	flushDynamicState(cmd);
+	flushDynamicState();
 }
 
 /*
@@ -2202,17 +2193,16 @@ getTextureSet(Raster **rasters, VkImageView *views, VkSampler *samplers)
 }
 
 static void
-bindTextureSet(VkCommandBuffer cmd, VkDescriptorSet set)
+bindTextureSet(VkDescriptorSet set)
 {
 	if(set != boundTexSet){
 		boundTexSet = set;
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
-			SET_TEXTURES, 1, &set, 0, nil);
+		streamBindSets(pipelineLayout, SET_TEXTURES, 1, &set, 0, nil);
 	}
 }
 
 static void
-flushTextures(VkCommandBuffer cmd)
+flushTextures(void)
 {
 	// mostly one texture, its raster remembers the set
 	RwRasterStateCache *ts = &rwStateCache.texstage[0];
@@ -2224,7 +2214,7 @@ flushTextures(VkCommandBuffer cmd)
 	if(single && natras->texSet && natras->texSetEpoch == texSetEpoch && natras->texSetLodBias == texLodBias &&
 	   natras->texSetFilter == ts->filter && natras->texSetMaxAniso == ts->maxAniso &&
 	   natras->texSetAddressU == ts->addressingU && natras->texSetAddressV == ts->addressingV){
-		bindTextureSet(cmd, natras->texSet);
+		bindTextureSet(natras->texSet);
 		return;
 	}
 
@@ -2255,14 +2245,13 @@ flushTextures(VkCommandBuffer cmd)
 		natras->texSetAddressU = ts->addressingU;
 		natras->texSetAddressV = ts->addressingV;
 	}
-	bindTextureSet(cmd, set);
+	bindTextureSet(set);
 }
 
 void
 flushUniforms(void)
 {
 	checkCommandBuffer();
-	VkCommandBuffer cmd = vkGlobals.cmd;
 	uint8 *p;
 
 	if(stateDirty){
@@ -2317,13 +2306,11 @@ flushUniforms(void)
 		uniformSetDirty = 1;
 	}
 	if(pushDirty){
-		vkCmdPushConstants(cmd, pipelineLayout, uniformStages(),
-			0, sizeof(UniformPush), &uniformPush);
+		streamPushConstants(pipelineLayout, uniformStages(), sizeof(UniformPush), &uniformPush);
 		pushDirty = 0;
 	}
 	if(uniformSetDirty){
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
-			SET_UNIFORMS, 1, &rings[vkGlobals.frame].set, NUM_UNIFORM_BINDINGS, dynOffsets);
+		streamBindSets(pipelineLayout, SET_UNIFORMS, 1, &rings[vkGlobals.frame].set, NUM_UNIFORM_BINDINGS, dynOffsets);
 		uniformSetDirty = 0;
 	}
 	// sampled rasters have to be shader readable, which can't change while rendering
@@ -2336,19 +2323,19 @@ flushUniforms(void)
 			GETVKRASTEREXT(r)->useSerial = recordSerial;
 			if(GETVKRASTEREXT(r)->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
 				endRendering();
-				transitionRaster(cmd, r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+				queueTransitionRaster(r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 				beginRendering();
 			}
 		}
 		texCheckDirty = 0;
 	}
 	if(textureSetDirty){
-		flushTextures(cmd);
+		flushTextures();
 		textureSetDirty = 0;
 	}
 	// the ray traced reflections' sets, bound once
 	if(rtSetsDirty){
-		rtBindReflectSets(cmd);
+		rtBindReflectSets();
 		rtSetsDirty = 0;
 	}
 }

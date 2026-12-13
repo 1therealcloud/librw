@@ -127,6 +127,8 @@ if(LIBRW_PLATFORM_VULKAN)
             vk/vkskin.h
             vk/vkstate.cpp
             vk/vkstate.h
+            vk/vkstream.cpp
+            vk/vkstream.h
             vk/vktarget.cpp
             vk/vktarget.h
             vk/vkupscale.cpp

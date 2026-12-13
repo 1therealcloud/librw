@@ -13,6 +13,7 @@
 #if defined(RW_VULKAN) && defined(USE_AMD_FSR)
 #include "rwvk.h"
 #include "vkdevice.h"
+#include "vkstream.h"
 #include "vkstate.h"
 #include "vktarget.h"
 #include "vkprofile.h"
@@ -437,7 +438,7 @@ frameGenPrepare(const UpscaleDispatch *d, Camera *cam)
 	// the prepare flips the resources the last present's generation reads, that has to be recorded first
 	waitPresentDone();
 	endRendering();
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "fsr frame generation prepare");
 
 	const UpscaleImage *images[2] = { &d->depth, &d->motion };
@@ -503,7 +504,7 @@ frameGenHudless(void)
 		return;
 	bool32 wasRendering = inRendering();
 	endRendering();
-	VkCommandBuffer cmd = vkGlobals.cmd;
+	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "fsr frame generation hudless");
 	VkImage image = getSwapchainImage();
 	VkImageLayout *layout = getSwapchainLayout();

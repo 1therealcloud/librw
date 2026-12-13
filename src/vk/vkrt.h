@@ -27,7 +27,7 @@ void registerRtPlugin(void);
 int32 rtMainSetLayouts(VkDescriptorSetLayout *layouts);
 void rtDestroyLayouts(void);	// after closing the render state
 // binds this frame's reflections' sets with the render state's layout, if it has them
-void rtBindReflectSets(VkCommandBuffer cmd);
+void rtBindReflectSets(void);
 // the passes over the depth, with ray queries the ray tracing too: turns them off if anything fails
 void openRt(void);
 void closeRt(void);
