@@ -430,6 +430,8 @@ void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
 bool32 rasterHasAlpha(Raster *raster);
 // shades 2x2 pixels at once, for what's smooth over the screen. ignored where the device can't
 void setCoarseShading(bool32 coarse);
+// drawn at the far plane, only where nothing's been drawn: the sky after the world
+void setFarDepth(bool32 on);
 // a raster with alpha that is never under half, the shadows' alpha test keeps all of it
 void setSolidAlpha(Raster *raster, bool32 solid);
 

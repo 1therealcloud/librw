@@ -13,6 +13,8 @@ bool32 rasterRenderFast(Raster *raster, int32 x, int32 y);
 void beginRendering(void);
 void endRendering(void);
 bool inRendering(void);
+// vkstate's depth test for setFarDepth
+void setFarDepthState(bool32 on);
 
 // full screen passes over what the camera drew: its depth turns shader readable,
 // beginDepthReadColor then renders into the color, depth tested against it but not written with depthTest.

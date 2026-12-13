@@ -48,6 +48,7 @@ struct Target
 
 static Target target;
 static bool rendering;
+static bool32 farDepth;
 
 // the main camera drawn at another size into images of its own (beginScene), shown by endScene
 struct Scene
@@ -294,7 +295,7 @@ setViewport(VkCommandBuffer cmd)
 	vp.y = (float)(target.bottomUp ? r.y + r.h : r.y);
 	vp.width = (float)r.w;
 	vp.height = (float)(target.bottomUp ? -r.h : r.h);
-	vp.minDepth = 0.0f;
+	vp.minDepth = farDepth ? 1.0f : 0.0f;
 	vp.maxDepth = 1.0f;
 	vkCmdSetViewport(cmd, 0, 1, &vp);
 	VkRect2D sc;
@@ -374,6 +375,15 @@ endRendering(void)
 }
 
 bool inRendering(void) { return rendering; }
+
+void
+setFarDepth(bool32 on)
+{
+	farDepth = on;
+	setFarDepthState(on);
+	if(rendering)
+		setViewport(vkGlobals.cmd);
+}
 
 bool32
 beginDepthReadPass(DepthReadPass *pass)

@@ -941,9 +941,18 @@ getAlphaBlend(void)
 
 bool32 getAlphaTest(void) { return rwStateCache.alphaTestEnable; }
 
+static bool32 farDepth;
+
 static void
 updateDepthState(void)
 {
+	if(farDepth){
+		// only where nothing's been drawn, the depth's still the clear's
+		curDynState.depthTest = VK_TRUE;
+		curDynState.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
+		curDynState.depthWrite = VK_FALSE;
+		return;
+	}
 	if(rwStateCache.zwrite && !rwStateCache.ztest){
 		// have to switch on ztest so writing can work
 		curDynState.depthTest = VK_TRUE;
@@ -1595,6 +1604,13 @@ void
 setCoarseShading(bool32 coarse)
 {
 	curDynState.shadingRate = coarse ? 2 : 1;
+}
+
+void
+setFarDepthState(bool32 on)
+{
+	farDepth = on;
+	updateDepthState();
 }
 
 void
