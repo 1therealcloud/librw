@@ -22,7 +22,7 @@
 namespace rw {
 namespace vk {
 
-int32 im2dOverrideShader = -1;
+Shader *im2dOverrideShader;
 Shader *im3dOverrideShader;
 
 // immediate geometry is appended to per frame host visible ring buffers
@@ -221,7 +221,7 @@ im2DSetup(PrimitiveType primType)
 	setVertexLayoutCached(&im2dLayout);
 	resetVertexInput();
 	setPrimitiveTopology(primTypeMap[primType]);
-	bindPipeline(im2dOverrideShader >= 0 ? im2dOverrideShader : SHADER_IM2D);
+	bindPipeline(im2dOverrideShader ? im2dOverrideShader->id : SHADER_IM2D);
 	im2DSetXform();
 	flushUniforms();
 }

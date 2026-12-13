@@ -15,8 +15,5 @@ void im3DRenderPrimitive(PrimitiveType primType);
 void im3DRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices);
 void im3DEnd(void);
 
-// shader id used instead of the im2d one, -1 for none
-extern int32 im2dOverrideShader;
-
 }
 }

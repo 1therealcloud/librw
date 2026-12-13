@@ -79,6 +79,8 @@ struct Shader
 	void destroy(void);
 };
 
+// used instead of the im2d shader, nil for none
+extern Shader *im2dOverrideShader;
 // used instead of the im3d shader for unlit im3d geometry, nil for none
 extern Shader *im3dOverrideShader;
 
