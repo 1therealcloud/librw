@@ -1460,6 +1460,9 @@ getPresentModeName(void)
 	}
 }
 
+// frames between vma's budget fetches
+static const uint32 budgetFrames = 64;
+
 void
 beginFrame(void)
 {
@@ -1558,8 +1561,10 @@ beginFrame(void)
 	}
 	vkGlobals.cmd = f->cmd;
 	vkGlobals.frameStarted = 1;
-	// vma fetches the budget again
-	vmaSetCurrentFrameIndex(vkGlobals.allocator, ++vkGlobals.frameIndex);
+	// vma fetches the budget again. optimisation: not every frame, it's a call into the kernel and only the console
+	// shows it. vma counts its own allocations in between
+	if(++vkGlobals.frameIndex % budgetFrames == 0)
+		vmaSetCurrentFrameIndex(vkGlobals.allocator, vkGlobals.frameIndex);
 	TracyVkCollect(tracyCtx, f->cmd);
 
 	// contents of the last frame are not kept, as with a flip swap effect
