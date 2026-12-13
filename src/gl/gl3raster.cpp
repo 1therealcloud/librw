@@ -273,6 +273,12 @@ rasterCreateZbuffer(Raster *raster)
 #endif
 
 
+bool32
+rasterHasAlpha(Raster *raster)
+{
+	return GETGL3RASTEREXT(raster)->hasAlpha;
+}
+
 void
 allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha)
 {

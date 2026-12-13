@@ -427,6 +427,7 @@ bool32 getMotionInfo(MotionInfo *info);
 void *destroyNativeData(void *object, int32, int32);
 
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
+bool32 rasterHasAlpha(Raster *raster);
 // a raster with alpha that is never under half, the shadows' alpha test keeps all of it
 void setSolidAlpha(Raster *raster, bool32 solid);
 

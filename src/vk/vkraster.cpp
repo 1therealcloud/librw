@@ -878,6 +878,12 @@ imageSolidAlpha(Image *image)
 	return true;
 }
 
+bool32
+rasterHasAlpha(Raster *raster)
+{
+	return GETVKRASTEREXT(raster)->hasAlpha;
+}
+
 void
 setSolidAlpha(Raster *raster, bool32 solid)
 {

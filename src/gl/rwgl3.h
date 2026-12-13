@@ -323,6 +323,7 @@ bool32 getVideoMemory(uint64 *total, uint64 *available);
 extern bool32 needToReadBackTextures;
 
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
+bool32 rasterHasAlpha(Raster *raster);
 
 Texture *readNativeTexture(Stream *stream);
 void writeNativeTexture(Texture *tex, Stream *stream);
