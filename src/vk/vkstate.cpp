@@ -1683,15 +1683,27 @@ setWorldMatrix(Matrix *mat)
 	pushDirty = 1;
 }
 
+// optimisation: memcmp is a call for the sizes that aren't constant, this inlines. size is a multiple of 4
+static inline bool
+differs(const void *a, const void *b, uint32 size)
+{
+	const uint32 *x = (const uint32*)a;
+	const uint32 *y = (const uint32*)b;
+	uint32 diff = 0;
+	for(uint32 i = 0; i < size/4; i++)
+		diff |= x[i] ^ y[i];
+	return diff != 0;
+}
+
 static bool
 lightsDiffer(int32 n)
 {
 	return !lastObjectValid ||
-		memcmp(&uniformObject.ambLight, &lastObject.ambLight, sizeof(RGBAf)) != 0 ||
-		memcmp(uniformObject.lightParams, lastObject.lightParams, n*sizeof(V4d)) != 0 ||
-		memcmp(uniformObject.lightPosition, lastObject.lightPosition, n*sizeof(V4d)) != 0 ||
-		memcmp(uniformObject.lightDirection, lastObject.lightDirection, n*sizeof(V4d)) != 0 ||
-		memcmp(uniformObject.lightColor, lastObject.lightColor, n*sizeof(RGBAf)) != 0;
+		differs(&uniformObject.ambLight, &lastObject.ambLight, sizeof(RGBAf)) ||
+		differs(uniformObject.lightParams, lastObject.lightParams, n*sizeof(V4d)) ||
+		differs(uniformObject.lightPosition, lastObject.lightPosition, n*sizeof(V4d)) ||
+		differs(uniformObject.lightDirection, lastObject.lightDirection, n*sizeof(V4d)) ||
+		differs(uniformObject.lightColor, lastObject.lightColor, n*sizeof(RGBAf));
 }
 
 int32
@@ -1789,7 +1801,7 @@ setUniform(int32 id, const void *data)
 	case U_MATCOLOR:
 	case U_SURFPROPS:
 		dst = id == U_MATCOLOR ? (void*)&uniformPush.matColor : (void*)uniformPush.surfProps;
-		if(memcmp(dst, data, 16) != 0){
+		if(differs(dst, data, 16)){
 			memcpy(dst, data, 16);
 			pushDirty = 1;
 		}
@@ -1805,14 +1817,14 @@ setUniform(int32 id, const void *data)
 		if(id >= 0 && id < numUserUniforms){
 			UserUniform *u = &userUniforms[id];
 			dst = (uint8*)uniformUser.data + u->offset;
-			if(memcmp(dst, data, u->size) != 0){
+			if(differs(dst, data, u->size)){
 				memcpy(dst, data, u->size);
 				userDirty = 1;
 			}
 		}
 		return;
 	}
-	if(memcmp(dst, data, uniformSizes[id]) != 0){
+	if(differs(dst, data, uniformSizes[id])){
 		memcpy(dst, data, uniformSizes[id]);
 		objectDirty = 1;
 	}
