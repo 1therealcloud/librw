@@ -352,6 +352,10 @@ queueViewport(void)
 	streamViewport(&vp, &sc);
 }
 
+// the clears the next pass begins with, as load ops (see clearCamera)
+static uint32 loadClear;
+static VkClearValue loadClearColor, loadClearDepth;
+
 void
 beginRendering(void)
 {
@@ -369,7 +373,8 @@ beginRendering(void)
 	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 	color.imageView = target.colorView;
 	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	color.loadOp = loadClear & VK_IMAGE_ASPECT_COLOR_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+	color.clearValue = loadClearColor;
 	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	if(target.resolveView){
 		color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
@@ -380,8 +385,12 @@ beginRendering(void)
 	VkRenderingAttachmentInfo depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 	depth.imageView = target.depthView;
 	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	depth.loadOp = loadClear & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 	depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	depth.clearValue = loadClearDepth;
+	VkRenderingAttachmentInfo stencil = depth;
+	stencil.loadOp = loadClear & VK_IMAGE_ASPECT_STENCIL_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+	loadClear = 0;
 
 	VkRenderingAttachmentInfo colors[2] = { color, { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO } };
 	bool32 motion = 0;
@@ -404,7 +413,7 @@ beginRendering(void)
 	if(target.zb){
 		info.pDepthAttachment = &depth;
 		if(hasStencil(target.depthFormat))
-			info.pStencilAttachment = &depth;
+			info.pStencilAttachment = &stencil;
 	}
 	streamBeginRendering(&info);
 	rendering = true;
@@ -897,7 +906,6 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 
 	beginFrame();
 	setFrameBuffer(cam);
-	beginRendering();
 
 	convColor(&colf, col);
 	VkClearAttachment att[2];
@@ -925,8 +933,25 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 			n++;
 		}
 	}
-	if(n == 0)
+	if(n == 0){
+		beginRendering();
 		return;
+	}
+
+	// optimisation: a pass that isn't begun yet clears as it begins, a fast clear on most gpus
+	if(!rendering && target.rect.x == 0 && target.rect.y == 0 &&
+	   (uint32)target.rect.w == target.extent.width && (uint32)target.rect.h == target.extent.height){
+		for(int i = 0; i < n; i++){
+			loadClear |= att[i].aspectMask;
+			if(att[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
+				loadClearColor = att[i].clearValue;
+			else
+				loadClearDepth = att[i].clearValue;
+		}
+		beginRendering();
+		return;
+	}
+	beginRendering();
 
 	// only the part of the framebuffer that is subrastered
 	VkClearRect rect;
