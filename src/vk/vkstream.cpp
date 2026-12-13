@@ -620,7 +620,8 @@ streamBeginRendering(const VkRenderingInfo *info)
 	BeginRenderingPacket *p = streaming ?
 		(BeginRenderingPacket*)allocPacket(OP_BEGIN_RENDERING, ALIGN8(sizeof(BeginRenderingPacket))) : &b;
 	assert(info->colorAttachmentCount <= 2 && info->pNext == nil);
-	assert(info->pStencilAttachment == nil || info->pStencilAttachment == info->pDepthAttachment);
+	assert(info->pStencilAttachment == nil || info->pDepthAttachment == nil ||
+		info->pStencilAttachment->imageView == info->pDepthAttachment->imageView);
 	p->op = OP_BEGIN_RENDERING;
 	p->info = *info;
 	memcpy(p->colors, info->pColorAttachments, info->colorAttachmentCount*sizeof(VkRenderingAttachmentInfo));
