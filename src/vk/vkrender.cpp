@@ -285,6 +285,27 @@ setupVertexInput(InstanceDataHeader *header)
 	bindVertexInput();
 }
 
+// as setupVertexInput without a header, the draws' first index and vertex are their own
+void
+setupVertexInputRaw(const VertexLayout *l, VkBuffer vbo, VkBuffer ibo, uint32 primType)
+{
+	bool32 dirty = setVertexLayoutCached(l);
+	setPrimitiveTopology((VkPrimitiveTopology)primType);
+	dc->vertexBase = 0;
+	dc->indexBase = 0;
+	VkBuffer nrm = l->numBindings > 1 ? getZeroBuffer() : VK_NULL_HANDLE;
+	if(!dirty && dc->bindSerial == recordSerial && dc->bindNum == l->numBindings &&
+	   dc->bindBufs[0] == vbo && dc->bindBufs[1] == nrm && dc->bindIbo == ibo)
+		return;
+	dc->bindBufs[0] = vbo;
+	dc->bindBufs[1] = nrm;
+	dc->bindOffsets[0] = 0;
+	dc->bindOffsets[1] = 0;
+	dc->bindNum = l->numBindings;
+	dc->bindIbo = ibo;
+	bindVertexInput();
+}
+
 void
 teardownVertexInput(InstanceDataHeader *header)
 {

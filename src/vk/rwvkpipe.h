@@ -194,6 +194,94 @@ typedef int32 (*BatchMeshCB)(Atomic *atomic, InstanceDataHeader *header, Instanc
 bool32 batchAtomic(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, bool32 *skipped);
 void batchFlush(void);
 void batchEnd(void);
+// the current lights (lightingCB(void)) as a light set of this frame's batched and scene draws, none (black) if not
+// lit. its index for a record's, -1 if the frame's sets are used up. after the frame began (sceneBeginFrame)
+int32 batchLightSet(bool32 lit);
+
+// gpu culled draws (sceneSupported in rwvk.h): atomics' headers' batched meshes as models, their instances in device
+// tables. a frame's candidates are culled by the app's compute shader (sceneInit), which writes the visible meshes'
+// records (the batch shader's) and indirect draws, drawn by group with the batch shader. the tables change by copies
+// at the dispatch, in the queue's order, so the frames in flight keep what they read
+enum {
+	SCENE_INSTANCES = 131072,
+	SCENE_MODELS = 16384,
+	SCENE_MESHES = 65536,
+	SCENE_DRAWS = 262144,	// a frame's records and draws, the candidates' meshes past it aren't drawn
+	SCENE_CANDIDATES = 65536,	// a dispatch's
+	SCENE_BUCKETS = 256,	// vertex inputs, a model of another one isn't made
+	SCENE_APP_DATA = 1<<20,	// bytes
+	// an instance's flags: its group's draws are sceneDraw's, the rest are the app's
+	SCENE_CULL_NONE = 1,
+	SCENE_GROUP_SHIFT = 1,
+	SCENE_GROUPS = 4,
+	SCENE_VARIANTS = 8,	// a bucket's: the group <<1 | cull none
+	SCENE_MODEL_LIT = 1	// SceneModel's flags: geometry with normals and lights
+};
+// keep in sync with the app's cull shader
+struct SceneInstance
+{
+	float32 rows[12];	// the world matrix's x, y and z rows: right, up, at and pos's
+	uint32 model;	// sceneModel's index
+	uint32 flags;	// SCENE_CULL_NONE | group<<SCENE_GROUP_SHIFT, the app's from bit 3
+	uint32 lights;	// the app's
+	uint32 app;	// the app's
+	float32 appData[16];	// the app's
+};
+struct SceneModel
+{
+	uint32 firstMesh, numMeshes;
+	uint32 bucket;	// its draws' are bucket*SCENE_VARIANTS + the instance's variant
+	uint32 flags;	// SCENE_MODEL_*
+};
+// a mesh's draw and record parts, as batchAtomic's
+struct SceneMesh
+{
+	uint32 numIndex, firstIndex;
+	int32 vertexOffset;
+	uint32 flags;	// the BatchMesh's <<24
+	float32 matColor[4];
+	float32 surfProps[4];
+	uint32 texture, samplers, envTexture, pad;
+	float32 envFactor[4];
+};
+// the cull shader's push constants, device addresses
+struct ScenePush
+{
+	uint64 candidates;	// two uint32 each: the instance, the app's lights
+	uint64 instances, models, meshes;
+	uint64 records;	// the batch shader's, the draw's first instance is its record
+	uint64 cmds;	// VkDrawIndexedIndirectCommand
+	uint64 counts;	// uint32 a bucket: its draws, zero at the start
+	uint64 bases;	// two uint32 a bucket: its first command and record, how many it has room for
+	uint64 params;	// sceneDispatch's
+	uint64 appData;	// sceneAppData's
+	uint64 feedback;	// the app's, a uint32 an instance the host reads (sceneFeedback)
+	uint32 numCandidates;
+	uint32 frame;	// the dispatch's number, from 1
+};
+// once, the app's cull shader: local size 64, a candidate a thread. false if it can't
+bool32 sceneInit(const uint32 *code, uint32 size);
+// the header's meshes as a model, its handle, -1 if they can't be: as batchAtomic's, but all meshes drawn. once a
+// frame for each the frame's candidates have, before the dispatch, the dispatch leaves out what wasn't checked
+int32 sceneModel(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen);
+// an instance's slot, -1 if they're used up. a freed one isn't drawn from the next dispatch
+int32 sceneNewInstance(void);
+void sceneFreeInstance(int32 instance);
+// what it draws from the next dispatch: the model's handle, the world matrix, the rest as SceneInstance's
+void sceneSetInstance(int32 instance, int32 model, const Matrix *world, uint32 flags, uint32 lights, uint32 app,
+	const float32 *appData);
+// size bytes at offset of the shader's app data, copied at the next dispatch
+void sceneAppData(uint32 offset, const void *data, uint32 size);
+// the frame's commands begin, false if there's no frame. before batchLightSet
+bool32 sceneBeginFrame(void);
+// the frame's candidates, n pairs of an instance and the app's lights, culled with the app's params. after
+// sceneBeginFrame, outside the camera's update. false if nothing's drawn this frame
+bool32 sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size);
+// the group's draws in the pass's state, as batchFlush's. any number of times a frame
+void sceneDraw(int32 group, Shader *shader);
+// what the app's shader wrote to the feedback table, nil if there's none. done is the last dispatch's number the gpu
+// finished, 0 if none yet. later ones' writes may be in it too
+const uint32 *sceneFeedback(uint32 *done);
 
 int32 lightingCB(Atomic *atomic);
 int32 lightingCB(void);

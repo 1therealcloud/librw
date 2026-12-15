@@ -2386,11 +2386,11 @@ batchSupported(void)
 	return vkGlobals.rayQuery && vkGlobals.multiDrawIndirect && rtTextureSet() != VK_NULL_HANDLE;
 }
 
-bool32
-batchBegin(Shader *shader)
+// the buffer's made
+static bool32
+batchReady(void)
 {
-	batchShader = -1;
-	if(shader == nil || !batchSupported())
+	if(!batchSupported())
 		return 0;
 	if(batchData == nil){
 		if(batchFailed)
@@ -2400,6 +2400,15 @@ batchBegin(Shader *shader)
 			return 0;
 		}
 	}
+	return 1;
+}
+
+bool32
+batchBegin(Shader *shader)
+{
+	batchShader = -1;
+	if(shader == nil || !batchReady())
+		return 0;
 	batchShader = shader->id;
 	batchNumBuckets = 0;
 	batchLastBucket = -1;
@@ -2439,13 +2448,21 @@ struct BatchCache
 	int32 numDraws;
 	bool32 none;	// a mesh it can't batch
 	bool32 skipped;	// blended ones left out
+	bool32 lit;	// the geometry has normals and lights
+	int32 sceneModel;	// -1 none
 	BatchCacheMesh meshes[1];
 };
+
+static void sceneUpdateModel(BatchCache *c, InstanceDataHeader *header);
+static void sceneFreeModel(int32 model);
 
 void
 batchFreeCache(InstanceDataHeader *header)
 {
-	rwFree(getVkHeader(header)->batch);
+	BatchCache *c = getVkHeader(header)->batch;
+	if(c && c->sceneModel >= 0)
+		sceneFreeModel(c->sceneModel);
+	rwFree(c);
 	getVkHeader(header)->batch = nil;
 }
 
@@ -2531,12 +2548,15 @@ buildCache(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 ge
 	int32 n = header->numMeshes;
 	BatchCache *c = h->batch;
 	if(c == nil || c->numMeshes != n){
+		if(c && c->sceneModel >= 0)
+			sceneFreeModel(c->sceneModel);
 		rwFree(c);
 		c = (BatchCache*)rwMalloc(sizeof(BatchCache) + (n > 1 ? n-1 : 0)*sizeof(BatchCacheMesh),
 			MEMDUR_EVENT | ID_DRIVER);
 		h->batch = c;
 		if(c == nil)
 			return nil;
+		c->sceneModel = -1;
 	}
 	c->valid = 0;
 	c->vbo = h->vbo.buffer;
@@ -2550,6 +2570,7 @@ buildCache(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 ge
 	c->numDraws = 0;
 	c->none = 0;
 	c->skipped = 0;
+	c->lit = (atomic->geometry->flags & Geometry::LIGHT) != 0;
 	uint32 stride = h->layout.bindings[0].stride;
 	for(int32 i = 0; i < n; i++){
 		InstanceData *inst = &header->inst[i];
@@ -2593,6 +2614,8 @@ buildCache(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 ge
 		c->numDraws++;
 	}
 	c->valid = 1;
+	if(c->sceneModel >= 0)
+		sceneUpdateModel(c, header);
 	return c;
 }
 
@@ -2766,6 +2789,982 @@ batchEnd(void)
 	batchFlush();
 	batchShader = -1;
 }
+
+int32
+batchLightSet(bool32 lit)
+{
+	if(!vkGlobals.frameStarted || !batchReady() || batchNumLights >= BATCH_LIGHT_SETS)
+		return -1;
+	uint8 *dst = batchData + batchLightsOffset +
+		((VkDeviceSize)vkGlobals.frame*BATCH_LIGHT_SETS + batchNumLights)*sizeof(BatchLights);
+	if(lit){
+		lightingCB();
+		memcpy(dst, &dc->uniformObject, sizeof(BatchLights));
+	}else
+		// as lightingCB's for an unlit atomic: no ambient, the list ends at once
+		memset(dst, 0, sizeof(BatchLights));
+	// batchAtomic's next atomic gets its own
+	batchLastNumLights = -1;
+	return vkGlobals.frame*BATCH_LIGHT_SETS + batchNumLights++;
+}
+
+/*
+ * gpu culled draws (sceneInit in rwvkpipe.h): models are BatchCaches' meshes, instances the app's. both have a host
+ * copy, what changed goes to the device tables by copies from the frame's upload ring at the dispatch. the app's
+ * compute shader culls the frame's candidates and writes the visible meshes' records and draws into their bucket's
+ * room, which the host counted from the candidates' models
+ */
+
+enum {
+	SCENE_UPLOAD = 8<<20,	// a frame's upload ring
+	SCENE_INDICES = SCENE_BUCKETS*SCENE_VARIANTS,
+	SCENE_MODEL_BITS = 14,	// SCENE_MODELS
+	SCENE_GEN_MASK = 0x1FFFF,
+	SCENE_APP_RANGES = 16,
+	SCENE_GROUP_SIZE = 64	// keep in sync with the app's shader
+};
+enum { INST_FREE, INST_NEW, INST_LIVE };
+
+struct SceneBucket
+{
+	VertexLayout layout;
+	VkBuffer vbo, ibo;
+	uint32 primType;
+};
+struct SceneModelInfo
+{
+	InstanceDataHeader *header;	// nil free
+	uint32 gen;
+	uint32 stamp;	// the dispatch it was checked for
+	bool32 ok;
+	bool32 dirty;
+	uint32 firstMesh, maxMeshes, numMeshes;
+	int32 bucket;
+	bool32 lit;
+};
+struct SceneRing
+{
+	VkBuffer buf;
+	VmaAllocation alloc;
+	uint8 *data;
+	VkDeviceAddress addr;
+};
+struct SceneRange
+{
+	uint32 first, count;
+};
+struct SceneDispatch
+{
+	VkBuffer ring, dev;
+	const VkBufferCopy *copies;
+	uint32 numCopies;
+	VkDeviceSize countsOffset, countsSize;
+	uint32 numGroups;
+	ScenePush push;
+};
+struct SceneIndirect
+{
+	VkBuffer buf;
+	VkDeviceSize cmdOffset, countOffset;
+	uint32 max;
+};
+
+static VkPipelineLayout sceneLayout;
+static VkPipeline scenePipeline;
+static bool32 sceneFailed;
+// the device tables, one buffer
+static VkBuffer sceneDev;
+static VmaAllocation sceneDevAlloc;
+static VkDeviceAddress sceneDevAddr;
+static VkDeviceSize sceneInstOffset, sceneModelOffset, sceneMeshOffset, sceneAppOffset, sceneRecordOffset,
+	sceneCmdOffset, sceneCountOffset;
+static SceneRing sceneRings[VK_MAX_FRAMES];
+// the host copies
+static SceneInstance *sceneInsts;
+static int32 *sceneInstModel;	// the handle
+static uint8 *sceneInstState, *sceneInstDirty;
+static int32 *sceneInstFree, sceneNumInstFree, sceneNumInsts;
+static int32 *sceneDirtyInsts, sceneNumDirtyInsts;
+static SceneModelInfo *sceneModels;
+static SceneModel *sceneModelData;
+static SceneMesh *sceneMeshData;
+static int32 *sceneModelFree, sceneNumModelFree, sceneNumModels;
+static int32 *sceneDirtyModels, sceneNumDirtyModels;
+static SceneRange *sceneMeshFree;
+static int32 sceneNumMeshFree;
+static uint32 sceneNumMeshes;
+static SceneBucket sceneBuckets[SCENE_BUCKETS];
+static int32 sceneNumBuckets;
+static uint8 *sceneAppStage;
+static SceneRange sceneAppRanges[SCENE_APP_RANGES];
+static int32 sceneNumAppRanges;
+static VkBufferCopy *sceneCopies;	// per frame in flight, the record worker reads them later
+static VkBufferCopy *sceneFrameCopies;
+static uint32 sceneMaxCopies;
+static uint32 sceneFrame;	// the dispatches
+// the frame's buckets with draws
+static uint32 sceneCaps[SCENE_INDICES];
+static uint32 sceneBases[SCENE_INDICES];
+static uint32 sceneUsed[SCENE_INDICES];
+static int32 sceneNumUsed;
+static bool32 sceneDispatched;	// dispatched this frame
+// the app's feedback, and the dispatch each frame in flight has
+static VkBuffer sceneFeedbackBuf;
+static VmaAllocation sceneFeedbackAlloc;
+static uint32 *sceneFeedbackData;
+static VkDeviceAddress sceneFeedbackAddr;
+static uint32 sceneFrameDispatch[VK_MAX_FRAMES];
+static uint32 sceneDone;
+
+static VkDeviceSize
+sceneAlign(VkDeviceSize size, VkDeviceSize align)
+{
+	return (size + align-1)/align*align;
+}
+
+static int32
+sceneHandle(int32 model)
+{
+	return (int32)((sceneModels[model].gen & SCENE_GEN_MASK)<<SCENE_MODEL_BITS | (uint32)model);
+}
+
+static void
+sceneDirtyModel(int32 model)
+{
+	if(sceneModels[model].dirty)
+		return;
+	sceneModels[model].dirty = 1;
+	sceneDirtyModels[sceneNumDirtyModels++] = model;
+}
+
+static int32
+sceneFindBucket(InstanceDataHeader *header)
+{
+	InstanceDataHeaderVk *h = getVkHeader(header);
+	for(int32 i = 0; i < sceneNumBuckets; i++){
+		SceneBucket *b = &sceneBuckets[i];
+		if(b->vbo == h->vbo.buffer && b->ibo == h->ibo.buffer && b->layout.hash == h->layout.hash &&
+		   b->primType == header->primType)
+			return i;
+	}
+	if(sceneNumBuckets >= SCENE_BUCKETS)
+		return -1;
+	SceneBucket *b = &sceneBuckets[sceneNumBuckets];
+	b->layout = h->layout;
+	b->vbo = h->vbo.buffer;
+	b->ibo = h->ibo.buffer;
+	b->primType = header->primType;
+	return sceneNumBuckets++;
+}
+
+// a model's room in the mesh table
+static bool32
+sceneAllocMeshes(uint32 n, uint32 *first)
+{
+	for(int32 i = 0; i < sceneNumMeshFree; i++){
+		SceneRange *r = &sceneMeshFree[i];
+		if(r->count < n)
+			continue;
+		*first = r->first;
+		r->first += n;
+		r->count -= n;
+		if(r->count == 0)
+			sceneMeshFree[i] = sceneMeshFree[--sceneNumMeshFree];
+		return 1;
+	}
+	if(sceneNumMeshes + n > SCENE_MESHES)
+		return 0;
+	*first = sceneNumMeshes;
+	sceneNumMeshes += n;
+	return 1;
+}
+
+static void
+sceneFreeMeshes(uint32 first, uint32 n)
+{
+	if(n == 0)
+		return;
+	if(sceneNumMeshFree >= SCENE_MODELS){
+		// lost, as good as fragmented
+		return;
+	}
+	sceneMeshFree[sceneNumMeshFree].first = first;
+	sceneMeshFree[sceneNumMeshFree].count = n;
+	sceneNumMeshFree++;
+}
+
+static void
+sceneFreeModel(int32 model)
+{
+	SceneModelInfo *m = &sceneModels[model];
+	sceneFreeMeshes(m->firstMesh, m->maxMeshes);
+	m->header = nil;
+	m->ok = 0;
+	// its instances' handles are stale from now
+	m->gen++;
+	sceneModelFree[sceneNumModelFree++] = model;
+}
+
+// the cache's meshes into the model's
+static void
+sceneUpdateModel(BatchCache *c, InstanceDataHeader *header)
+{
+	SceneModelInfo *m = &sceneModels[c->sceneModel];
+	m->ok = 0;
+	if(!c->valid || c->none || c->skipped || c->numDraws == 0 || c->numDraws > (int32)m->maxMeshes)
+		return;
+	int32 b = sceneFindBucket(header);
+	if(b < 0)
+		return;
+	m->bucket = b;
+	m->lit = c->lit;
+	m->numMeshes = 0;
+	for(int32 i = 0; i < c->numMeshes; i++){
+		BatchCacheMesh *cm = &c->meshes[i];
+		if(cm->kind != BATCH_MESH_DRAW)
+			continue;
+		SceneMesh *sm = &sceneMeshData[m->firstMesh + m->numMeshes++];
+		sm->numIndex = cm->numIndex;
+		sm->firstIndex = cm->firstIndex;
+		sm->vertexOffset = cm->vertexOffset;
+		sm->flags = cm->flags;
+		memcpy(sm->matColor, &cm->matColor, sizeof(sm->matColor));
+		memcpy(sm->surfProps, cm->recSurfProps, sizeof(sm->surfProps));
+		sm->texture = cm->slot;
+		sm->samplers = cm->samplers;
+		sm->envTexture = cm->envSlot;
+		sm->pad = 0;
+		memcpy(sm->envFactor, cm->envFactor, sizeof(sm->envFactor));
+	}
+	SceneModel *d = &sceneModelData[c->sceneModel];
+	d->firstMesh = m->firstMesh;
+	d->numMeshes = m->numMeshes;
+	d->bucket = b;
+	d->flags = m->lit ? SCENE_MODEL_LIT : 0;
+	m->ok = 1;
+	sceneDirtyModel(c->sceneModel);
+}
+
+static int32
+sceneAllocModel(InstanceDataHeader *header)
+{
+	int32 i;
+	if(sceneNumModelFree > 0)
+		i = sceneModelFree[--sceneNumModelFree];
+	else if(sceneNumModels < SCENE_MODELS)
+		i = sceneNumModels++;
+	else
+		return -1;
+	SceneModelInfo *m = &sceneModels[i];
+	uint32 first;
+	if(!sceneAllocMeshes(header->numMeshes, &first)){
+		sceneModelFree[sceneNumModelFree++] = i;
+		return -1;
+	}
+	m->header = header;
+	m->firstMesh = first;
+	m->maxMeshes = header->numMeshes;
+	m->numMeshes = 0;
+	m->ok = 0;
+	m->stamp = sceneFrame-1;
+	return i;
+}
+
+// host: 1 the host writes it, 2 reads it
+static bool32
+sceneCreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, int32 host, VkBuffer *buf, VmaAllocation *alloc,
+	uint8 **data, VkDeviceAddress *addr)
+{
+	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	info.size = size;
+	info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VmaAllocationCreateInfo ainfo = {};
+	ainfo.usage = VMA_MEMORY_USAGE_AUTO;
+	if(host == 2)
+		ainfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+	else if(host)
+		ainfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+	else
+		ainfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	VmaAllocationInfo allocInfo;
+	if(vmaCreateBuffer(vkGlobals.allocator, &info, &ainfo, buf, alloc, &allocInfo) != VK_SUCCESS){
+		*buf = VK_NULL_HANDLE;
+		return 0;
+	}
+	if(data)
+		*data = (uint8*)allocInfo.pMappedData;
+	VkBufferDeviceAddressInfo dinfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+	dinfo.buffer = *buf;
+	*addr = vkGetBufferDeviceAddress(vkGlobals.device, &dinfo);
+	return 1;
+}
+
+static void
+sceneClose(void)
+{
+	VkDevice dev = vkGlobals.device;
+	if(scenePipeline)
+		vkDestroyPipeline(dev, scenePipeline, nil);
+	if(sceneLayout)
+		vkDestroyPipelineLayout(dev, sceneLayout, nil);
+	scenePipeline = VK_NULL_HANDLE;
+	sceneLayout = VK_NULL_HANDLE;
+	if(sceneDev)
+		vmaDestroyBuffer(vkGlobals.allocator, sceneDev, sceneDevAlloc);
+	sceneDev = VK_NULL_HANDLE;
+	if(sceneFeedbackBuf)
+		vmaDestroyBuffer(vkGlobals.allocator, sceneFeedbackBuf, sceneFeedbackAlloc);
+	sceneFeedbackBuf = VK_NULL_HANDLE;
+	sceneFeedbackData = nil;
+	sceneDone = 0;
+	memset(sceneFrameDispatch, 0, sizeof(sceneFrameDispatch));
+	for(int32 i = 0; i < VK_MAX_FRAMES; i++){
+		if(sceneRings[i].buf)
+			vmaDestroyBuffer(vkGlobals.allocator, sceneRings[i].buf, sceneRings[i].alloc);
+		sceneRings[i] = SceneRing{};
+	}
+	rwFree(sceneInsts);
+	rwFree(sceneInstModel);
+	rwFree(sceneInstState);
+	rwFree(sceneInstDirty);
+	rwFree(sceneInstFree);
+	rwFree(sceneDirtyInsts);
+	rwFree(sceneModels);
+	rwFree(sceneModelData);
+	rwFree(sceneMeshData);
+	rwFree(sceneModelFree);
+	rwFree(sceneDirtyModels);
+	rwFree(sceneMeshFree);
+	rwFree(sceneAppStage);
+	rwFree(sceneCopies);
+	sceneInsts = nil;
+	sceneInstModel = nil;
+	sceneInstState = nil;
+	sceneInstDirty = nil;
+	sceneInstFree = nil;
+	sceneDirtyInsts = nil;
+	sceneModels = nil;
+	sceneModelData = nil;
+	sceneMeshData = nil;
+	sceneModelFree = nil;
+	sceneDirtyModels = nil;
+	sceneMeshFree = nil;
+	sceneAppStage = nil;
+	sceneCopies = nil;
+	sceneNumInstFree = sceneNumInsts = sceneNumDirtyInsts = 0;
+	sceneNumModelFree = sceneNumModels = sceneNumDirtyModels = 0;
+	sceneNumMeshFree = 0;
+	sceneNumMeshes = 0;
+	sceneNumBuckets = 0;
+	sceneNumAppRanges = 0;
+	sceneNumUsed = 0;
+	sceneDispatched = 0;
+	sceneFailed = 0;
+}
+
+bool32
+sceneSupported(void)
+{
+	return batchSupported() && vkGlobals.drawIndirectCount;
+}
+
+bool32
+sceneInit(const uint32 *code, uint32 size)
+{
+	if(scenePipeline)
+		return 1;
+	if(sceneFailed || !sceneSupported())
+		return 0;
+	sceneFailed = 1;
+	VkDevice dev = vkGlobals.device;
+	VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ScenePush) };
+	VkPipelineLayoutCreateInfo linfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	linfo.pushConstantRangeCount = 1;
+	linfo.pPushConstantRanges = &push;
+	if(vkCreatePipelineLayout(dev, &linfo, nil, &sceneLayout) != VK_SUCCESS){
+		sceneLayout = VK_NULL_HANDLE;
+		return 0;
+	}
+	VkShaderModuleCreateInfo mci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+	mci.codeSize = size;
+	mci.pCode = code;
+	VkShaderModule module;
+	if(vkCreateShaderModule(dev, &mci, nil, &module) != VK_SUCCESS){
+		sceneClose();
+		return 0;
+	}
+	VkComputePipelineCreateInfo pci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+	pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pci.stage.module = module;
+	pci.stage.pName = "main";
+	pci.layout = sceneLayout;
+	VkResult res = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &pci, nil, &scenePipeline);
+	vkDestroyShaderModule(dev, module, nil);
+	if(res != VK_SUCCESS){
+		scenePipeline = VK_NULL_HANDLE;
+		sceneClose();
+		return 0;
+	}
+
+	VkDeviceSize pos = 0;
+	sceneInstOffset = pos;
+	pos += sceneAlign((VkDeviceSize)SCENE_INSTANCES*sizeof(SceneInstance), 256);
+	sceneModelOffset = pos;
+	pos += sceneAlign((VkDeviceSize)SCENE_MODELS*sizeof(SceneModel), 256);
+	sceneMeshOffset = pos;
+	pos += sceneAlign((VkDeviceSize)SCENE_MESHES*sizeof(SceneMesh), 256);
+	sceneAppOffset = pos;
+	pos += SCENE_APP_DATA;
+	sceneRecordOffset = pos;
+	pos += sceneAlign((VkDeviceSize)SCENE_DRAWS*sizeof(BatchDraw), 256);
+	sceneCmdOffset = pos;
+	pos += sceneAlign((VkDeviceSize)SCENE_DRAWS*sizeof(VkDrawIndexedIndirectCommand), 256);
+	sceneCountOffset = pos;
+	pos += SCENE_INDICES*sizeof(uint32);
+	if(!sceneCreateBuffer(pos, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+	                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, &sceneDev, &sceneDevAlloc, nil, &sceneDevAddr)){
+		sceneClose();
+		return 0;
+	}
+	for(int32 i = 0; i < vkGlobals.numFrames; i++){
+		SceneRing *r = &sceneRings[i];
+		if(!sceneCreateBuffer(SCENE_UPLOAD, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1,
+		                      &r->buf, &r->alloc, &r->data, &r->addr)){
+			sceneClose();
+			return 0;
+		}
+	}
+	uint8 *feedback;
+	if(!sceneCreateBuffer((VkDeviceSize)SCENE_INSTANCES*sizeof(uint32), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 2,
+	                      &sceneFeedbackBuf, &sceneFeedbackAlloc, &feedback, &sceneFeedbackAddr)){
+		sceneClose();
+		return 0;
+	}
+	sceneFeedbackData = (uint32*)feedback;
+	memset(sceneFeedbackData, 0, SCENE_INSTANCES*sizeof(uint32));
+	vmaFlushAllocation(vkGlobals.allocator, sceneFeedbackAlloc, 0, VK_WHOLE_SIZE);
+
+	uint32 dur = MEMDUR_EVENT | ID_DRIVER;
+	sceneInsts = rwNewT(SceneInstance, SCENE_INSTANCES, dur);
+	sceneInstModel = rwNewT(int32, SCENE_INSTANCES, dur);
+	sceneInstState = rwNewT(uint8, SCENE_INSTANCES, dur);
+	sceneInstDirty = rwNewT(uint8, SCENE_INSTANCES, dur);
+	sceneInstFree = rwNewT(int32, SCENE_INSTANCES, dur);
+	sceneDirtyInsts = rwNewT(int32, SCENE_INSTANCES, dur);
+	sceneModels = rwNewT(SceneModelInfo, SCENE_MODELS, dur);
+	sceneModelData = rwNewT(SceneModel, SCENE_MODELS, dur);
+	sceneMeshData = rwNewT(SceneMesh, SCENE_MESHES, dur);
+	sceneModelFree = rwNewT(int32, SCENE_MODELS, dur);
+	sceneDirtyModels = rwNewT(int32, SCENE_MODELS, dur);
+	sceneMeshFree = rwNewT(SceneRange, SCENE_MODELS, dur);
+	sceneAppStage = rwNewT(uint8, SCENE_APP_DATA, dur);
+	sceneMaxCopies = SCENE_INSTANCES + 2*SCENE_MODELS + SCENE_APP_RANGES;
+	sceneCopies = rwNewT(VkBufferCopy, sceneMaxCopies*VK_MAX_FRAMES, dur);
+	if(sceneInsts == nil || sceneInstModel == nil || sceneInstState == nil || sceneInstDirty == nil ||
+	   sceneInstFree == nil || sceneDirtyInsts == nil || sceneModels == nil || sceneModelData == nil ||
+	   sceneMeshData == nil || sceneModelFree == nil || sceneDirtyModels == nil || sceneMeshFree == nil ||
+	   sceneAppStage == nil || sceneCopies == nil){
+		sceneClose();
+		return 0;
+	}
+	memset(sceneInstState, INST_FREE, SCENE_INSTANCES);
+	memset(sceneInstDirty, 0, SCENE_INSTANCES);
+	memset(sceneModels, 0, SCENE_MODELS*sizeof(SceneModelInfo));
+	memset(sceneAppStage, 0, SCENE_APP_DATA);
+	sceneFailed = 0;
+	return 1;
+}
+
+int32
+sceneModel(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen)
+{
+	if(scenePipeline == VK_NULL_HANDLE)
+		return -1;
+	InstanceDataHeaderVk *h = getVkHeader(header);
+	BatchCache *c = h->batch;
+	// optimisation: once a dispatch
+	if(c && c->sceneModel >= 0 && sceneModels[c->sceneModel].stamp == sceneFrame)
+		return sceneModels[c->sceneModel].ok ? sceneHandle(c->sceneModel) : -1;
+	if(!cacheValid(c, header, gen)){
+		c = buildCache(atomic, header, cb, gen);
+		if(c == nil){
+			c = h->batch;
+			if(c && c->sceneModel >= 0){
+				sceneModels[c->sceneModel].ok = 0;
+				sceneModels[c->sceneModel].stamp = sceneFrame;
+			}
+			return -1;
+		}
+	}
+	if(c->none || c->skipped || c->numDraws == 0)
+		return -1;
+	if(c->sceneModel < 0){
+		int32 m = sceneAllocModel(header);
+		if(m < 0)
+			return -1;
+		c->sceneModel = m;
+		sceneUpdateModel(c, header);
+	}
+	SceneModelInfo *m = &sceneModels[c->sceneModel];
+	m->stamp = sceneFrame;
+	return m->ok ? sceneHandle(c->sceneModel) : -1;
+}
+
+int32
+sceneNewInstance(void)
+{
+	if(scenePipeline == VK_NULL_HANDLE)
+		return -1;
+	int32 i;
+	if(sceneNumInstFree > 0)
+		i = sceneInstFree[--sceneNumInstFree];
+	else if(sceneNumInsts < SCENE_INSTANCES)
+		i = sceneNumInsts++;
+	else
+		return -1;
+	sceneInstState[i] = INST_NEW;
+	sceneInstModel[i] = -1;
+	return i;
+}
+
+void
+sceneFreeInstance(int32 i)
+{
+	if(scenePipeline == VK_NULL_HANDLE || i < 0 || i >= sceneNumInsts || sceneInstState[i] == INST_FREE)
+		return;
+	sceneInstState[i] = INST_FREE;
+	sceneInstFree[sceneNumInstFree++] = i;
+}
+
+void
+sceneSetInstance(int32 i, int32 model, const Matrix *world, uint32 flags, uint32 lights, uint32 app,
+	const float32 *appData)
+{
+	if(scenePipeline == VK_NULL_HANDLE || i < 0 || i >= sceneNumInsts || sceneInstState[i] == INST_FREE)
+		return;
+	SceneInstance *s = &sceneInsts[i];
+	s->rows[0] = world->right.x;
+	s->rows[1] = world->up.x;
+	s->rows[2] = world->at.x;
+	s->rows[3] = world->pos.x;
+	s->rows[4] = world->right.y;
+	s->rows[5] = world->up.y;
+	s->rows[6] = world->at.y;
+	s->rows[7] = world->pos.y;
+	s->rows[8] = world->right.z;
+	s->rows[9] = world->up.z;
+	s->rows[10] = world->at.z;
+	s->rows[11] = world->pos.z;
+	s->model = (uint32)model & (SCENE_MODELS-1);
+	s->flags = flags;
+	s->lights = lights;
+	s->app = app;
+	if(appData)
+		memcpy(s->appData, appData, sizeof(s->appData));
+	else
+		memset(s->appData, 0, sizeof(s->appData));
+	sceneInstModel[i] = model;
+	if(!sceneInstDirty[i]){
+		sceneInstDirty[i] = 1;
+		sceneDirtyInsts[sceneNumDirtyInsts++] = i;
+	}
+}
+
+void
+sceneAppData(uint32 offset, const void *data, uint32 size)
+{
+	if(scenePipeline == VK_NULL_HANDLE || size == 0 || offset + size > SCENE_APP_DATA)
+		return;
+	memcpy(sceneAppStage + offset, data, size);
+	if(sceneNumAppRanges == SCENE_APP_RANGES){
+		// all of them as one
+		uint32 lo = sceneAppRanges[0].first, hi = lo + sceneAppRanges[0].count;
+		for(int32 i = 1; i < sceneNumAppRanges; i++){
+			uint32 first = sceneAppRanges[i].first;
+			uint32 last = first + sceneAppRanges[i].count;
+			if(first < lo)
+				lo = first;
+			if(last > hi)
+				hi = last;
+		}
+		sceneAppRanges[0].first = lo;
+		sceneAppRanges[0].count = hi - lo;
+		sceneNumAppRanges = 1;
+	}
+	sceneAppRanges[sceneNumAppRanges].first = offset;
+	sceneAppRanges[sceneNumAppRanges].count = size;
+	sceneNumAppRanges++;
+}
+
+bool32
+sceneBeginFrame(void)
+{
+	if(scenePipeline == VK_NULL_HANDLE)
+		return 0;
+	beginFrame();
+	if(!vkGlobals.frameStarted)
+		return 0;
+	return batchReady();
+}
+
+static void
+sceneBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+	VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
+{
+	VkMemoryBarrier2 mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+	mb.srcStageMask = srcStage;
+	mb.srcAccessMask = srcAccess;
+	mb.dstStageMask = dstStage;
+	mb.dstAccessMask = dstAccess;
+	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+	dep.memoryBarrierCount = 1;
+	dep.pMemoryBarriers = &mb;
+	vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+static void
+sceneDispatchCB(VkCommandBuffer cmd, const void *data)
+{
+	const SceneDispatch *d = (const SceneDispatch*)data;
+	// the frames before read the tables and wrote the records and draws
+	sceneBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+		VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	if(d->numCopies)
+		vkCmdCopyBuffer(cmd, d->ring, d->dev, d->numCopies, d->copies);
+	vkCmdFillBuffer(cmd, d->dev, d->countsOffset, d->countsSize, 0);
+	sceneBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, scenePipeline);
+	vkCmdPushConstants(cmd, sceneLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ScenePush), &d->push);
+	vkCmdDispatch(cmd, d->numGroups, 1, 1);
+	sceneBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+		VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_HOST_READ_BIT);
+}
+
+// size bytes of the ring, nil if it's full
+static uint8*
+sceneRingAlloc(SceneRing *r, VkDeviceSize *pos, VkDeviceSize end, VkDeviceSize size, VkDeviceSize *offset)
+{
+	VkDeviceSize p = sceneAlign(*pos, 16);
+	if(p + size > end)
+		return nil;
+	*offset = p;
+	*pos = p + size;
+	return r->data + p;
+}
+
+static void
+sceneAddCopy(uint32 *n, VkDeviceSize src, VkDeviceSize dst, VkDeviceSize size)
+{
+	// optimisation: what follows the last one in both is the same copy
+	if(*n > 0){
+		VkBufferCopy *last = &sceneFrameCopies[*n-1];
+		if(last->srcOffset + last->size == src && last->dstOffset + last->size == dst){
+			last->size += size;
+			return;
+		}
+	}
+	if(*n >= sceneMaxCopies)
+		return;
+	VkBufferCopy *c = &sceneFrameCopies[(*n)++];
+	c->srcOffset = src;
+	c->dstOffset = dst;
+	c->size = size;
+}
+
+// the last frame's draws are gone, a dispatch counts its own
+static void
+sceneResetDraws(void)
+{
+	sceneDispatched = 0;
+	for(int32 i = 0; i < sceneNumUsed; i++)
+		sceneCaps[sceneUsed[i]] = 0;
+	sceneNumUsed = 0;
+}
+
+// the frame's fence was waited on, its dispatch is done
+static void
+sceneFrameDone(void)
+{
+	uint32 f = sceneFrameDispatch[vkGlobals.frame];
+	if(f > sceneDone)
+		sceneDone = f;
+	sceneFrameDispatch[vkGlobals.frame] = 0;
+}
+
+static void
+sceneCopyCB(VkCommandBuffer cmd, const void *data)
+{
+	const SceneDispatch *d = (const SceneDispatch*)data;
+	sceneBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+	vkCmdCopyBuffer(cmd, d->ring, d->dev, d->numCopies, d->copies);
+	sceneBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+}
+
+bool32
+sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size)
+{
+	sceneResetDraws();
+	if(scenePipeline == VK_NULL_HANDLE)
+		return 0;
+	uint32 frame = sceneFrame++;
+	if(!sceneBeginFrame())
+		return 0;
+	ZoneScopedN("vk sceneDispatch");
+	// the camera's update isn't begun yet, a pass that is open ends for the copies and the dispatch
+	bool32 wasRendering = inRendering();
+	endRendering();
+
+	SceneRing *r = &sceneRings[vkGlobals.frame];
+	sceneFrameCopies = sceneCopies + vkGlobals.frame*sceneMaxCopies;
+	VkDeviceSize pos = 0;
+	VkDeviceSize off;
+	uint32 numCopies = 0;
+	if(n > SCENE_CANDIDATES)
+		n = SCENE_CANDIDATES;
+	// the candidates, bases and params get their room first
+	VkDeviceSize end = SCENE_UPLOAD - sceneAlign((VkDeviceSize)n*8, 16) - sceneAlign(SCENE_INDICES*8, 16) -
+		sceneAlign(size, 16) - 64;
+
+	// models
+	int32 kept = 0;
+	for(int32 i = 0; i < sceneNumDirtyModels; i++){
+		int32 mi = sceneDirtyModels[i];
+		SceneModelInfo *m = &sceneModels[mi];
+		if(m->header == nil){
+			m->dirty = 0;
+			continue;
+		}
+		VkDeviceSize meshSize = m->numMeshes*sizeof(SceneMesh);
+		uint8 *dm = sceneRingAlloc(r, &pos, end, sizeof(SceneModel), &off);
+		VkDeviceSize meshOff = 0;
+		uint8 *dmesh = dm && meshSize ? sceneRingAlloc(r, &pos, end, meshSize, &meshOff) : nil;
+		if(dm == nil || (meshSize && dmesh == nil)){
+			sceneDirtyModels[kept++] = mi;
+			continue;
+		}
+		memcpy(dm, &sceneModelData[mi], sizeof(SceneModel));
+		sceneAddCopy(&numCopies, off, sceneModelOffset + mi*sizeof(SceneModel), sizeof(SceneModel));
+		if(meshSize){
+			memcpy(dmesh, &sceneMeshData[m->firstMesh], meshSize);
+			sceneAddCopy(&numCopies, meshOff, sceneMeshOffset + m->firstMesh*sizeof(SceneMesh), meshSize);
+		}
+		m->dirty = 0;
+	}
+	sceneNumDirtyModels = kept;
+
+	// instances
+	kept = 0;
+	for(int32 i = 0; i < sceneNumDirtyInsts; i++){
+		int32 ii = sceneDirtyInsts[i];
+		if(sceneInstState[ii] == INST_FREE){
+			sceneInstDirty[ii] = 0;
+			continue;
+		}
+		uint8 *d = sceneRingAlloc(r, &pos, end, sizeof(SceneInstance), &off);
+		if(d == nil){
+			sceneDirtyInsts[kept++] = ii;
+			continue;
+		}
+		memcpy(d, &sceneInsts[ii], sizeof(SceneInstance));
+		sceneAddCopy(&numCopies, off, sceneInstOffset + (VkDeviceSize)ii*sizeof(SceneInstance), sizeof(SceneInstance));
+		sceneInstDirty[ii] = 0;
+		sceneInstState[ii] = INST_LIVE;
+	}
+	sceneNumDirtyInsts = kept;
+
+	// the app's data
+	kept = 0;
+	for(int32 i = 0; i < sceneNumAppRanges; i++){
+		SceneRange *a = &sceneAppRanges[i];
+		uint8 *d = sceneRingAlloc(r, &pos, end, a->count, &off);
+		if(d == nil){
+			sceneAppRanges[kept++] = *a;
+			continue;
+		}
+		memcpy(d, sceneAppStage + a->first, a->count);
+		sceneAddCopy(&numCopies, off, sceneAppOffset + a->first, a->count);
+	}
+	sceneNumAppRanges = kept;
+
+	// the candidates of checked models' uploaded instances, the room of their buckets
+	end = SCENE_UPLOAD;
+	VkDeviceSize candOff, basesOff, paramsOff;
+	uint32 *cand = (uint32*)sceneRingAlloc(r, &pos, end, (VkDeviceSize)(n > 0 ? n : 1)*8, &candOff);
+	uint32 *bases = (uint32*)sceneRingAlloc(r, &pos, end, SCENE_INDICES*8, &basesOff);
+	uint8 *dparams = sceneRingAlloc(r, &pos, end, size > 0 ? size : 16, &paramsOff);
+	if(cand == nil || bases == nil || dparams == nil){
+		if(wasRendering)
+			beginRendering();
+		return 0;
+	}
+	uint32 total = 0;
+	int32 m = 0;
+	for(int32 i = 0; i < n; i++){
+		uint32 ii = candidates[i*2];
+		if(ii >= (uint32)sceneNumInsts || sceneInstState[ii] != INST_LIVE)
+			continue;
+		int32 h = sceneInstModel[ii];
+		if(h < 0)
+			continue;
+		SceneModelInfo *mi = &sceneModels[h & (SCENE_MODELS-1)];
+		if(!mi->ok || mi->dirty || mi->stamp != frame || (mi->gen & SCENE_GEN_MASK) != (uint32)h>>SCENE_MODEL_BITS)
+			continue;
+		if(total + mi->numMeshes > SCENE_DRAWS)
+			break;
+		uint32 b = mi->bucket*SCENE_VARIANTS + (sceneInsts[ii].flags & (SCENE_VARIANTS-1));
+		if(sceneCaps[b] == 0)
+			sceneUsed[sceneNumUsed++] = b;
+		sceneCaps[b] += mi->numMeshes;
+		total += mi->numMeshes;
+		cand[m*2] = ii;
+		cand[m*2+1] = candidates[i*2+1];
+		m++;
+	}
+	// the buckets' rooms one after the other, none for the rest
+	memset(bases, 0, SCENE_INDICES*8);
+	uint32 base = 0;
+	for(int32 i = 0; i < sceneNumUsed; i++){
+		uint32 b = sceneUsed[i];
+		sceneBases[b] = base;
+		bases[b*2] = base;
+		bases[b*2+1] = sceneCaps[b];
+		base += sceneCaps[b];
+	}
+	if(size)
+		memcpy(dparams, params, size);
+	vmaFlushAllocation(vkGlobals.allocator, r->alloc, 0, pos);
+
+	if(m > 0){
+		SceneDispatch d;
+		d.ring = r->buf;
+		d.dev = sceneDev;
+		d.copies = sceneFrameCopies;
+		d.numCopies = numCopies;
+		d.countsOffset = sceneCountOffset;
+		d.countsSize = SCENE_INDICES*sizeof(uint32);
+		d.numGroups = (m + SCENE_GROUP_SIZE-1)/SCENE_GROUP_SIZE;
+		ScenePush *p = &d.push;
+		memset(p, 0, sizeof(*p));
+		p->candidates = r->addr + candOff;
+		p->instances = sceneDevAddr + sceneInstOffset;
+		p->models = sceneDevAddr + sceneModelOffset;
+		p->meshes = sceneDevAddr + sceneMeshOffset;
+		p->records = sceneDevAddr + sceneRecordOffset;
+		p->cmds = sceneDevAddr + sceneCmdOffset;
+		p->counts = sceneDevAddr + sceneCountOffset;
+		p->bases = r->addr + basesOff;
+		p->params = r->addr + paramsOff;
+		p->appData = sceneDevAddr + sceneAppOffset;
+		p->feedback = sceneFeedbackAddr;
+		p->numCandidates = m;
+		p->frame = frame+1;
+		streamCall(sceneDispatchCB, &d, sizeof(d));
+		sceneFrameDispatch[vkGlobals.frame] = frame+1;
+		sceneDispatched = 1;
+	}else if(numCopies){
+		// the tables still change
+		SceneDispatch d = {};
+		d.ring = r->buf;
+		d.dev = sceneDev;
+		d.copies = sceneFrameCopies;
+		d.numCopies = numCopies;
+		d.countsOffset = sceneCountOffset;
+		d.countsSize = SCENE_INDICES*sizeof(uint32);
+		d.numGroups = 0;
+		streamCall(sceneCopyCB, &d, sizeof(d));
+	}
+	if(!sceneDispatched)
+		sceneResetDraws();
+	if(wasRendering)
+		beginRendering();
+	return sceneDispatched;
+}
+
+const uint32*
+sceneFeedback(uint32 *done)
+{
+	*done = sceneDone;
+	if(sceneFeedbackData == nil)
+		return nil;
+	vmaInvalidateAllocation(vkGlobals.allocator, sceneFeedbackAlloc, 0, VK_WHOLE_SIZE);
+	return sceneFeedbackData;
+}
+
+static void
+drawIndirectCountCB(VkCommandBuffer cmd, const void *data)
+{
+	const SceneIndirect *d = (const SceneIndirect*)data;
+	vkCmdDrawIndexedIndirectCount(cmd, d->buf, d->cmdOffset, d->buf, d->countOffset, d->max,
+		sizeof(VkDrawIndexedIndirectCommand));
+}
+
+void
+sceneDraw(int32 group, Shader *shader)
+{
+	if(!sceneDispatched || shader == nil)
+		return;
+	bool32 any = 0;
+	for(int32 i = 0; i < sceneNumUsed; i++)
+		if((int32)(sceneUsed[i] & (SCENE_VARIANTS-1))>>SCENE_GROUP_SHIFT == group)
+			any = 1;
+	if(!any)
+		return;
+	ZoneScopedN("vk sceneDraw");
+	// opaque, the texture is the record's, as batchFlush
+	Raster *raster = dc->rwStateCache.texstage[0].raster;
+	bool32 vertexAlpha = dc->rwStateCache.vertexAlpha;
+	VkCullModeFlags cull = dc->curDynState.cullMode;
+	int32 cur = dc->curShader;
+	uint32 addr[4];
+	memcpy(addr, dc->uniformScene.batchAddr, sizeof(addr));
+	VkDeviceAddress records = sceneDevAddr + sceneRecordOffset;
+	dc->uniformScene.batchAddr[0] = (uint32)records;
+	dc->uniformScene.batchAddr[1] = (uint32)(records>>32);
+	dc->uniformScene.batchAddr[2] = batchAddr[2];
+	dc->uniformScene.batchAddr[3] = batchAddr[3];
+	dc->sceneDirty = 1;
+	setRasterStage(0, nil);
+	setVertexAlpha(0);
+	setCurrentShader(shader->id);
+	VkDescriptorSet set = rtTextureSet();
+	for(int32 i = 0; i < sceneNumUsed; i++){
+		uint32 b = sceneUsed[i];
+		if((int32)(b & (SCENE_VARIANTS-1))>>SCENE_GROUP_SHIFT != group)
+			continue;
+		SceneBucket *bk = &sceneBuckets[b/SCENE_VARIANTS];
+		dc->curDynState.cullMode = (b & SCENE_CULL_NONE) ? VK_CULL_MODE_NONE : cull;
+		setupVertexInputRaw(&bk->layout, bk->vbo, bk->ibo, bk->primType);
+		bindPipeline(shader->id);
+		flushUniforms();
+		// a new recording binds the buffers again
+		setupVertexInputRaw(&bk->layout, bk->vbo, bk->ibo, bk->primType);
+		if(dc->boundBatchSet != set){
+			dc->boundBatchSet = set;
+			streamBindSets(pipelineLayout, SET_RT_TEXTURES, 1, &set, 0, nil);
+		}
+		SceneIndirect ind;
+		ind.buf = sceneDev;
+		ind.cmdOffset = sceneCmdOffset + (VkDeviceSize)sceneBases[b]*sizeof(VkDrawIndexedIndirectCommand);
+		ind.countOffset = sceneCountOffset + (VkDeviceSize)b*sizeof(uint32);
+		ind.max = sceneCaps[b];
+		streamCall(drawIndirectCountCB, &ind, sizeof(ind));
+		dc->curFrameStats.numDraws++;
+	}
+	dc->curDynState.cullMode = cull;
+	setCurrentShader(cur);
+	setRasterStage(0, raster);
+	setVertexAlpha(vertexAlpha);
+	memcpy(dc->uniformScene.batchAddr, addr, sizeof(addr));
+	dc->sceneDirty = 1;
+}
+
 
 /*
  * lifetime
@@ -2945,6 +3944,8 @@ beginFrameState(void)
 	batchNumDraws = 0;
 	batchNumLights = 0;
 	batchNumCmds = 0;
+	sceneResetDraws();
+	sceneFrameDone();
 	sizeUniformRing();
 	ringPos = 0;
 	// the next texture pool is ready before the last one runs out
@@ -2978,6 +3979,7 @@ closeState(void)
 	rwFree(pendingRecs);
 	pendingRecs = nil;
 	numPendingRecs = 0;
+	sceneClose();
 	destroyBatchBuffer();
 	destroyPipelines();
 	vkDestroyPipelineCache(dev, pipelineCache, nil);

@@ -387,6 +387,8 @@ struct OcclusionDepth
 bool32 occlusionSupported(void);
 // the batched draws (batchBegin in rwvkpipe.h), with ray queries and multi draw indirect
 bool32 batchSupported(void);
+// the gpu culled draws (sceneInit in rwvkpipe.h), with the batched draws and draw indirect count
+bool32 sceneSupported(void);
 // once a frame after the opaque scene, ends the camera's pass
 void occlusionCapture(uint32 tag);
 // the latest one the gpu finished, valid until the next frame begins

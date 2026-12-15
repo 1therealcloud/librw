@@ -2700,6 +2700,7 @@ startVulkan(void)
 	VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
 	VkPhysicalDeviceRayQueryFeaturesKHR rqf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
 	vkGlobals.rayQuery = 0;
+	vkGlobals.drawIndirectCount = 0;
 	if(phys.is_extension_present(rtExts[0]) && phys.is_extension_present(rtExts[1]) &&
 	   phys.is_extension_present(rtExts[2])){
 		VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
@@ -2708,6 +2709,7 @@ startVulkan(void)
 		asf.pNext = &rqf;
 		vkGetPhysicalDeviceFeatures2(phys.physical_device, &f2);
 		// alpha tested casters sample their textures from one big array
+		vkGlobals.drawIndirectCount = f12.drawIndirectCount;
 		vkGlobals.rayQuery = f12.bufferDeviceAddress && asf.accelerationStructure && rqf.rayQuery &&
 			f12.runtimeDescriptorArray && f12.descriptorBindingPartiallyBound &&
 			f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingUpdateUnusedWhilePending &&
@@ -2722,6 +2724,7 @@ startVulkan(void)
 		f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
 		f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
 		f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+		f12.drawIndirectCount = vkGlobals.drawIndirectCount;
 		asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
 		asf.accelerationStructure = VK_TRUE;
 		rqf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
