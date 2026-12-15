@@ -587,6 +587,7 @@ recordImageBatch(VkCommandBuffer cmd, int32 start, int32 end, VkMemoryBarrier2 *
 static void
 flushUploads(VkCommandBuffer cmd)
 {
+	ZoneScopedN("vk flushUploads");
 	int32 i, start, end;
 
 	vmaFlushAllocation(vkGlobals.allocator, vkGlobals.stagingAlloc, 0, VK_WHOLE_SIZE);
@@ -748,6 +749,9 @@ presentImage(const VkPresentInfoKHR *pi)
 static void
 presentMain(void)
 {
+#ifdef TRACY_ENABLE
+	tracy::SetThreadName("vk present");
+#endif
 	std::unique_lock<std::mutex> l(presentLock);
 	for(;;){
 		presentCond.wait(l, []{ return presentBusy || presentQuit; });
@@ -774,7 +778,10 @@ presentMain(void)
 		submitId.presentID = job.presentId;
 		if(job.presentId)
 			si.pNext = &submitId;
-		VKCHECK(queueSubmit(&si, job.fence));
+		{
+			ZoneScopedN("vk submit");
+			VKCHECK(queueSubmit(&si, job.fence));
+		}
 		setLatencyMarker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, job.presentId);
 		l.lock();
 		presentSubmitted = 1;
@@ -795,6 +802,7 @@ presentMain(void)
 		VkResult res;
 		setLatencyMarker(VK_LATENCY_MARKER_PRESENT_START_NV, job.presentId);
 		{
+			ZoneScopedN("vk present");
 			std::lock_guard<std::mutex> q(queueLock);
 			res = presentImage(&pi);
 		}
@@ -807,6 +815,7 @@ presentMain(void)
 		uint32 index = 0;
 		VkResult acquireRes = VK_SUCCESS;
 		if(acquired){
+			ZoneScopedN("vk acquire next");
 			vkWaitForFences(vkGlobals.device, 1, &job.nextFence, VK_TRUE, UINT64_MAX);
 			acquireRes = acquireImage(job.nextSem, &index);
 		}
@@ -904,6 +913,7 @@ deviceWaitIdle(void)
 static uint32
 recordUploads(VkFrame *f, VkCommandBufferSubmitInfo *cbi)
 {
+	ZoneScopedN("vk recordUploads");
 	f->stagingEnd = stagingLimit();
 	if(!haveUploads())
 		return 0;
@@ -1318,6 +1328,7 @@ createMsaaImage(VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags asp
 static void
 updateMsaa(void)
 {
+	ZoneScopedN("vk updateMsaa");
 	uint32 n = vkGlobals.msaaBlocked ? 1 : vkGlobals.numSamples;
 	uint32 max = getMaxSamples();
 	if(n > max)
@@ -1374,6 +1385,7 @@ updateMsaa(void)
 static void
 getSurfaceSize(int *w, int *h)
 {
+	ZoneScopedN("vk getSurfaceSize");
 	VkSurfaceCapabilitiesKHR caps;
 	if(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGlobals.physDevice, vkGlobals.surface, &caps) == VK_SUCCESS &&
 	   caps.currentExtent.width != 0xFFFFFFFF){
@@ -1485,6 +1497,7 @@ beginFrame(void)
 {
 	if(vkGlobals.frameStarted)
 		return;
+	ZoneScopedN("vk beginFrame");
 
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];
 	// the present thread usually got the image already
@@ -1543,10 +1556,13 @@ beginFrame(void)
 		WaitTimer t;
 		vkWaitForFences(vkGlobals.device, 1, &f->fence, VK_TRUE, UINT64_MAX);
 	}
-	retireStaging(f->stagingEnd);
-	readFrameTime(f);
-	// all that was deferred while the frame was in flight, new ones wait
-	runDeferred(f, f->numDeferred);
+	{
+		ZoneScopedN("vk retire");
+		retireStaging(f->stagingEnd);
+		readFrameTime(f);
+		// all that was deferred while the frame was in flight, new ones wait
+		runDeferred(f, f->numDeferred);
+	}
 
 	if(!acquired)
 		waitPresent();
@@ -1567,8 +1583,11 @@ beginFrame(void)
 		return;
 	}
 
-	vkResetFences(vkGlobals.device, 1, &f->fence);
-	vkResetCommandPool(vkGlobals.device, f->pool, 0);
+	{
+		ZoneScopedN("vk reset cmd");
+		vkResetFences(vkGlobals.device, 1, &f->fence);
+		vkResetCommandPool(vkGlobals.device, f->pool, 0);
+	}
 	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer(f->cmd, &bi);
@@ -1582,7 +1601,10 @@ beginFrame(void)
 	// shows it. vma counts its own allocations in between
 	if(++vkGlobals.frameIndex % budgetFrames == 0)
 		vmaSetCurrentFrameIndex(vkGlobals.allocator, vkGlobals.frameIndex);
-	TracyVkCollect(tracyCtx, f->cmd);
+	{
+		ZoneScopedN("vk tracy collect");
+		TracyVkCollect(tracyCtx, f->cmd);
+	}
 
 	// contents of the last frame are not kept, as with a flip swap effect
 	*getSwapchainLayout() = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -2260,6 +2282,7 @@ takeLatencyPresentId(void)
 static void
 showRaster(Raster *raster, uint32 flags)
 {
+	ZoneScopedN("vk showRaster");
 	bool32 vsync = !!(flags & Raster::FLIPWAITVSYNCH);
 
 	beginFrame();
@@ -2310,8 +2333,11 @@ showRaster(Raster *raster, uint32 flags)
 	transitionImage(f->cmd, vkGlobals.images[vkGlobals.imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
 		vkGlobals.imageLayouts[vkGlobals.imageIndex], presentLayout);
 	vkGlobals.imageLayouts[vkGlobals.imageIndex] = presentLayout;
-	endFrameTime(f);
-	vkEndCommandBuffer(f->cmd);
+	{
+		ZoneScopedN("vk end cmd");
+		endFrameTime(f);
+		vkEndCommandBuffer(f->cmd);
+	}
 
 	// one job at a time, the last present is normally done by now
 	{

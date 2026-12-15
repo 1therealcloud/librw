@@ -22,6 +22,7 @@
 #include "vkskin.h"
 #include "vkmotion.h"
 #include "vkprofile.h"
+#include <tracy/Tracy.hpp>
 #endif
 
 #define PLUGIN_ID ID_DRIVER
@@ -175,6 +176,7 @@ registerMotionPlugin(void)
 void
 motionNewFrame(void)
 {
+	ZoneScopedN("vk motionNewFrame");
 	motionFrame++;
 }
 

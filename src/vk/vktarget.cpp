@@ -20,6 +20,7 @@
 #ifdef RW_VULKAN
 #include "vkmotion.h"
 #include "vkprofile.h"
+#include <tracy/Tracy.hpp>
 #endif
 
 #define PLUGIN_ID ID_DRIVER
@@ -830,6 +831,7 @@ restoreDepth(void)
 void
 beginUpdate(Camera *cam)
 {
+	ZoneScopedN("vk beginUpdate");
 	float view[16], proj[16];
 	beginFrame();
 	// View Matrix
@@ -909,6 +911,7 @@ endUpdate(Camera *cam)
 void
 clearCamera(Camera *cam, RGBA *col, uint32 mode)
 {
+	ZoneScopedN("vk clearCamera");
 	RGBAf colf;
 
 	beginFrame();
@@ -1256,6 +1259,7 @@ bool32 sceneEnded(void) { return scene.ended; }
 void
 sceneNewFrame(void)
 {
+	ZoneScopedN("vk sceneNewFrame");
 	scene.active = 0;
 	scene.ended = 0;
 }
@@ -1319,6 +1323,7 @@ endSceneWith(VkImage src, VkImageLayout *srcLayout, VkExtent2D srcExtent)
 void
 endScene(void)
 {
+	ZoneScopedN("vk endScene");
 	if(scene.active)
 		endSceneWith(scene.image, &scene.layout, scene.extent);
 }

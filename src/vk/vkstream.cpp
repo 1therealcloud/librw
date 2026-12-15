@@ -349,10 +349,13 @@ workerMain(void)
 		}
 		// the command buffer only changes while nothing is queued
 		VkCommandBuffer cmd = vkGlobals.cmd;
-		while(pos != end){
-			const Packet *p = (const Packet*)(ring + pos%STREAM_SIZE);
-			execute(cmd, p);
-			pos += p->size;
+		{
+			ZoneScopedN("vk record");
+			while(pos != end){
+				const Packet *p = (const Packet*)(ring + pos%STREAM_SIZE);
+				execute(cmd, p);
+				pos += p->size;
+			}
 		}
 		donePos.store(pos, std::memory_order_release);
 	}
