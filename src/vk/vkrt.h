@@ -39,6 +39,13 @@ void rtInitHeader(InstanceDataHeader *header);
 void rtReleaseHeader(InstanceDataHeader *header, bool32 moved);
 // its image is going away or replaced
 void rtReleaseRaster(Raster *raster);
+// the batched draws' (vkrender.cpp) textures and samplers, in the ray traced casters' texture set
+uint32 rtRasterSlot(Raster *raster);	// 0xFFFFFFFF if it can't be sampled yet
+bool32 rtSetSampler(uint32 slot, VkSampler sampler);
+VkDescriptorSet rtTextureSet(void);
+uint32 rtTextureEpoch(void);	// a new set and slots when it changes
+// changes with the epoch and when a slot is freed, a raster's slot may be another's after it
+uint32 rtTextureSerial(void);
 
 #endif
 

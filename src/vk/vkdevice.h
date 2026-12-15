@@ -111,6 +111,7 @@ struct VkGlobals
 	bool32 depthBounds;
 	// independentBlend, the motion vectors (vkmotion.h)
 	bool32 independentBlend;
+	bool32 multiDrawIndirect;	// and the first instance of indirect draws
 	// pipelineFragmentShadingRate, setCoarseShading
 	bool32 shadingRate;
 	// VK_KHR_dynamic_rendering_local_read, the gamma curve reads the frame where it's drawn

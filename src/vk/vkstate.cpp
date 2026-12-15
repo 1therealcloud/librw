@@ -31,6 +31,8 @@
 #include "vktarget.h"
 #include "vkrt.h"
 #include "vkmotion.h"
+#include "vkprofile.h"
+#include <tracy/Tracy.hpp>
 
 #define PLUGIN_ID 0
 
@@ -753,6 +755,7 @@ savePipelineCache(void)
 struct SamplerEntry {
 	uint32 key;
 	VkSampler sampler;
+	uint32 batchEpoch;	// the rt texture set's it was written to for the batched draws, 0 not yet
 };
 static SamplerEntry *samplers;
 static int32 numSamplers, maxSamplers;
@@ -765,8 +768,8 @@ static VkSamplerAddressMode addressConvMap[] = {
 	VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
 };
 
-VkSampler
-getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 mipmaps, int32 lodBias)
+static int32
+findSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 mipmaps, int32 lodBias)
 {
 	if(filter < Texture::NEAREST || filter > Texture::LINEARMIPLINEAR) filter = Texture::NEAREST;
 	if(addressU < Texture::WRAP || addressU > Texture::BORDER) addressU = Texture::WRAP;
@@ -781,7 +784,7 @@ getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 
 
 	for(int32 i = 0; i < numSamplers; i++)
 		if(samplers[i].key == key)
-			return samplers[i].sampler;
+			return i;
 
 	VkSamplerCreateInfo info = {};
 	info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -809,8 +812,16 @@ getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 
 	}
 	samplers[numSamplers].key = key;
 	samplers[numSamplers].sampler = sampler;
-	numSamplers++;
-	return sampler;
+	samplers[numSamplers].batchEpoch = 0;
+	return numSamplers++;
+}
+
+VkSampler
+getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 mipmaps, int32 lodBias)
+{
+	// it may grow the cache
+	int32 i = findSampler(filter, addressU, addressV, maxAniso, mipmaps, lodBias);
+	return samplers[i].sampler;
 }
 
 /*
@@ -1398,6 +1409,7 @@ checkCommandBuffer(void)
 	dc->texCheckDirty = 1;
 	dc->rtSetsDirty = 1;
 	dc->boundTexSet = VK_NULL_HANDLE;
+	dc->boundBatchSet = VK_NULL_HANDLE;
 	dc->pushDirty = 1;
 	dc->vertexInputDirty = 1;
 }
@@ -1668,6 +1680,7 @@ setLights(WorldLights *lightData)
 	dc->uniformObject.lightParams[n].x = 0.0f;
 	n++;
 full:
+	dc->numLights = n;
 	// mostly the same lights as last time, only look at the ones in use
 	if(!dc->objectDirty && lightsDiffer(n))
 		dc->objectDirty = 1;
@@ -2250,6 +2263,511 @@ flushUniforms(void)
 }
 
 /*
+ * batched draws: a pass's opaque meshes are records in a host buffer and indirect draws, by their vertex input and
+ * cull mode, drawn at batchFlush. a record is a mesh's world matrix, material, texture and sampler slots and light
+ * set, the shader finds it by its instance. with ray queries and multi draw indirect: their texture array and the
+ * device addresses
+ */
+
+// keep in sync with source/Pipes/MBR/vk/pipe_batch.vert
+struct BatchDraw
+{
+	RawMatrix world;
+	RGBAf matColor;
+	float32 surfProps[4];
+	uint32 lights, texture, samplers, envTexture;	// lights: the app's flags <<24, samplers: the env map's <<16
+	float32 envFactor[4];
+};
+// UniformObject's start
+struct BatchLights
+{
+	RGBAf ambLight;
+	V4d lightParams[MAX_LIGHTS];
+	V4d lightPosition[MAX_LIGHTS];
+	V4d lightDirection[MAX_LIGHTS];
+	RGBAf lightColor[MAX_LIGHTS];
+};
+enum {
+	// per frame in flight, past them the meshes aren't batched
+	BATCH_DRAWS = 16384,
+	BATCH_LIGHT_SETS = 1024,
+	BATCH_SAMPLERS = 64,	// keep in sync with vkrt.cpp
+	// a flush's vertex inputs and cull modes
+	BATCH_BUCKETS = 64,
+	// the texture slot of no texture, white in the shader
+	BATCH_NO_TEXTURE = 0xFFFFFFFF
+};
+struct BatchBucket
+{
+	InstanceDataHeader *header;	// the first one's, for the vertex input
+	VkBuffer vbo, ibo;
+	uint64 layoutHash;
+	uint32 primType;
+	VkCullModeFlags cullMode;
+	uint32 numDraws;
+	uint32 next;	// at the flush, where its next command goes
+};
+struct BatchCmd
+{
+	VkDrawIndexedIndirectCommand cmd;
+	uint32 bucket;
+};
+struct BatchIndirect
+{
+	VkBuffer buffer;
+	VkDeviceSize offset;
+	uint32 count;
+};
+
+static VkBuffer batchBuf;
+static VmaAllocation batchAlloc;
+static uint8 *batchData;
+static bool32 batchFailed;
+static uint32 batchAddr[4];
+static VkDeviceSize batchLightsOffset, batchCmdsOffset;
+// the frame's records, light sets and commands
+static uint32 batchNumDraws, batchNumLights, batchNumCmds;
+static BatchLights batchLastLights;
+static int32 batchLastNumLights;
+static int32 batchShader = -1;	// -1 not in a pass
+// the pass's buckets and commands, since the last flush
+static BatchBucket batchBuckets[BATCH_BUCKETS];
+static int32 batchNumBuckets;
+static int32 batchLastBucket;
+static BatchCmd batchCmds[BATCH_DRAWS];
+static uint32 batchNumPending;
+
+static bool32
+createBatchBuffer(void)
+{
+	VkDeviceSize drawsSize = (VkDeviceSize)VK_MAX_FRAMES*BATCH_DRAWS*sizeof(BatchDraw);
+	VkDeviceSize lightsSize = (VkDeviceSize)VK_MAX_FRAMES*BATCH_LIGHT_SETS*sizeof(BatchLights);
+	VkDeviceSize cmdsSize = (VkDeviceSize)VK_MAX_FRAMES*BATCH_DRAWS*sizeof(VkDrawIndexedIndirectCommand);
+	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	info.size = drawsSize + lightsSize + cmdsSize;
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+		VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VmaAllocationCreateInfo ainfo = {};
+	ainfo.usage = VMA_MEMORY_USAGE_AUTO;
+	ainfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+	VmaAllocationInfo allocInfo;
+	if(vmaCreateBuffer(vkGlobals.allocator, &info, &ainfo, &batchBuf, &batchAlloc, &allocInfo) != VK_SUCCESS){
+		batchBuf = VK_NULL_HANDLE;
+		return 0;
+	}
+	batchData = (uint8*)allocInfo.pMappedData;
+	batchLightsOffset = drawsSize;
+	batchCmdsOffset = drawsSize + lightsSize;
+	VkBufferDeviceAddressInfo dinfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+	dinfo.buffer = batchBuf;
+	VkDeviceAddress draws = vkGetBufferDeviceAddress(vkGlobals.device, &dinfo);
+	VkDeviceAddress lights = draws + batchLightsOffset;
+	batchAddr[0] = (uint32)draws;
+	batchAddr[1] = (uint32)(draws>>32);
+	batchAddr[2] = (uint32)lights;
+	batchAddr[3] = (uint32)(lights>>32);
+	return 1;
+}
+
+static void
+destroyBatchBuffer(void)
+{
+	if(batchBuf)
+		vmaDestroyBuffer(vkGlobals.allocator, batchBuf, batchAlloc);
+	batchBuf = VK_NULL_HANDLE;
+	batchData = nil;
+	batchFailed = 0;
+}
+
+bool32
+batchSupported(void)
+{
+	return vkGlobals.rayQuery && vkGlobals.multiDrawIndirect && rtTextureSet() != VK_NULL_HANDLE;
+}
+
+bool32
+batchBegin(Shader *shader)
+{
+	batchShader = -1;
+	if(shader == nil || !batchSupported())
+		return 0;
+	if(batchData == nil){
+		if(batchFailed)
+			return 0;
+		if(!createBatchBuffer()){
+			batchFailed = 1;
+			return 0;
+		}
+	}
+	batchShader = shader->id;
+	batchNumBuckets = 0;
+	batchLastBucket = -1;
+	batchNumPending = 0;
+	if(memcmp(dc->uniformScene.batchAddr, batchAddr, sizeof(batchAddr)) != 0){
+		memcpy(dc->uniformScene.batchAddr, batchAddr, sizeof(batchAddr));
+		dc->sceneDirty = 1;
+	}
+	return 1;
+}
+
+// what a header's mesh was batched from and its record's and draw's parts (InstanceDataHeaderVk::batch)
+struct BatchCacheMesh
+{
+	// the material's, checked each time
+	Texture *texture;
+	RGBA color;
+	SurfaceProperties surfProps;
+	int32 kind;	// BATCH_MESH_*
+	RGBAf matColor;
+	float32 recSurfProps[4];
+	uint32 slot, samplers, envSlot, flags;
+	float32 envFactor[4];
+	uint32 numIndex, firstIndex;
+	int32 vertexOffset;
+};
+struct BatchCache
+{
+	bool32 valid;
+	// what the meshes' records and draws were made with
+	VkBuffer vbo, ibo;
+	VkDeviceSize vboOffset, iboOffset;
+	uint32 texSerial;
+	int32 lodBias;
+	uint32 gen;
+	int32 numMeshes;
+	int32 numDraws;
+	bool32 none;	// a mesh it can't batch
+	bool32 skipped;	// blended ones left out
+	BatchCacheMesh meshes[1];
+};
+
+void
+batchFreeCache(InstanceDataHeader *header)
+{
+	rwFree(getVkHeader(header)->batch);
+	getVkHeader(header)->batch = nil;
+}
+
+static int32
+findBucket(InstanceDataHeader *header)
+{
+	InstanceDataHeaderVk *h = getVkHeader(header);
+	VkCullModeFlags cull = dc->curDynState.cullMode;
+	// mostly the last one's
+	if(batchLastBucket >= 0){
+		BatchBucket *b = &batchBuckets[batchLastBucket];
+		if(b->vbo == h->vbo.buffer && b->ibo == h->ibo.buffer && b->layoutHash == h->layout.hash &&
+		   b->primType == header->primType && b->cullMode == cull)
+			return batchLastBucket;
+	}
+	for(int32 i = 0; i < batchNumBuckets; i++){
+		BatchBucket *b = &batchBuckets[i];
+		if(b->vbo == h->vbo.buffer && b->ibo == h->ibo.buffer && b->layoutHash == h->layout.hash &&
+		   b->primType == header->primType && b->cullMode == cull)
+			return batchLastBucket = i;
+	}
+	if(batchNumBuckets >= BATCH_BUCKETS)
+		return -1;
+	BatchBucket *b = &batchBuckets[batchNumBuckets];
+	b->header = header;
+	b->vbo = h->vbo.buffer;
+	b->ibo = h->ibo.buffer;
+	b->layoutHash = h->layout.hash;
+	b->primType = header->primType;
+	b->cullMode = cull;
+	b->numDraws = 0;
+	return batchLastBucket = batchNumBuckets++;
+}
+
+// the texture's slot and sampler for the batched shader, false if it can't sample it now
+static bool32
+batchTexture(Texture *tex, uint32 *slot, uint32 *sampler)
+{
+	*slot = BATCH_NO_TEXTURE;
+	*sampler = 0;
+	Raster *r = tex ? tex->raster : nil;
+	if(r == nil)
+		return 1;
+	VkRaster *natras = GETVKRASTEREXT(r);
+	if(natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+		return 0;
+	*slot = rtRasterSlot(r);
+	if(*slot == BATCH_NO_TEXTURE)
+		return 0;
+	// optimisation: the sampler of its last texture's filter and addressing
+	int32 filter = tex->getFilter();
+	int32 addressU = tex->getAddressU();
+	int32 addressV = tex->getAddressV();
+	int32 maxAniso = tex->getMaxAnisotropy();
+	uint32 key = 0x80000000 | filter | addressU<<4 | addressV<<8 | (maxAniso & 0xFF)<<12 |
+		(uint32)(texLodBias & 0xFF)<<20;
+	if(natras->batchSamplerKey != key){
+		natras->batchSampler = findSampler(filter, addressU, addressV, maxAniso, natras->numMips > 1, texLodBias);
+		natras->batchSamplerKey = key;
+	}
+	int32 s = natras->batchSampler;
+	if(s >= BATCH_SAMPLERS)
+		return 0;
+	uint32 epoch = rtTextureEpoch();
+	if(samplers[s].batchEpoch != epoch){
+		if(!rtSetSampler(s, samplers[s].sampler))
+			return 0;
+		samplers[s].batchEpoch = epoch;
+	}
+	*sampler = s;
+	return 1;
+}
+
+// the meshes' records and draws from the materials and cb, nil if it can't now
+static BatchCache*
+buildCache(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen)
+{
+	ZoneScopedN("vk batch cache");
+	InstanceDataHeaderVk *h = getVkHeader(header);
+	// the layout is built by the first unbatched draw
+	if(h->layout.hash == 0)
+		return nil;
+	int32 n = header->numMeshes;
+	BatchCache *c = h->batch;
+	if(c == nil || c->numMeshes != n){
+		rwFree(c);
+		c = (BatchCache*)rwMalloc(sizeof(BatchCache) + (n > 1 ? n-1 : 0)*sizeof(BatchCacheMesh),
+			MEMDUR_EVENT | ID_DRIVER);
+		h->batch = c;
+		if(c == nil)
+			return nil;
+	}
+	c->valid = 0;
+	c->vbo = h->vbo.buffer;
+	c->ibo = h->ibo.buffer;
+	c->vboOffset = h->vbo.offset;
+	c->iboOffset = h->ibo.offset;
+	c->texSerial = rtTextureSerial();
+	c->lodBias = texLodBias;
+	c->gen = gen;
+	c->numMeshes = n;
+	c->numDraws = 0;
+	c->none = 0;
+	c->skipped = 0;
+	uint32 stride = h->layout.bindings[0].stride;
+	for(int32 i = 0; i < n; i++){
+		InstanceData *inst = &header->inst[i];
+		Material *m = inst->material;
+		BatchCacheMesh *cm = &c->meshes[i];
+		cm->texture = m->texture;
+		cm->color = m->color;
+		cm->surfProps = m->surfaceProps;
+		BatchMesh bm;
+		bm.color = m->color;
+		bm.texture = nil;
+		bm.envTexture = nil;
+		memset(bm.envFactor, 0, sizeof(bm.envFactor));
+		bm.flags = 0;
+		cm->kind = cb(atomic, header, inst, &bm);
+		if(cm->kind == BATCH_MESH_SKIP){
+			c->skipped = 1;
+			continue;
+		}
+		if(cm->kind != BATCH_MESH_DRAW){
+			c->none = 1;
+			continue;
+		}
+		uint32 sampler, envSampler = 0;
+		if(!batchTexture(bm.texture, &cm->slot, &sampler))
+			return nil;
+		cm->envSlot = BATCH_NO_TEXTURE;
+		if(bm.envTexture && !batchTexture(bm.envTexture, &cm->envSlot, &envSampler))
+			return nil;
+		cm->samplers = sampler | envSampler<<16;
+		cm->flags = bm.flags<<24;
+		memcpy(cm->envFactor, bm.envFactor, sizeof(cm->envFactor));
+		convColor(&cm->matColor, &bm.color);
+		cm->recSurfProps[0] = m->surfaceProps.ambient;
+		cm->recSurfProps[1] = m->surfaceProps.specular;
+		cm->recSurfProps[2] = m->surfaceProps.diffuse;
+		cm->recSurfProps[3] = 0.0f;
+		cm->numIndex = inst->numIndex;
+		cm->firstIndex = h->ibo.offset/2 + inst->offset/2;
+		cm->vertexOffset = stride ? h->vbo.offset/stride : 0;
+		c->numDraws++;
+	}
+	c->valid = 1;
+	return c;
+}
+
+// made from the same buffers, textures, materials and gen
+static bool32
+cacheValid(BatchCache *c, InstanceDataHeader *header, uint32 gen)
+{
+	InstanceDataHeaderVk *h = getVkHeader(header);
+	if(c == nil || !c->valid || c->gen != gen || c->texSerial != rtTextureSerial() || c->lodBias != texLodBias ||
+	   c->vbo != h->vbo.buffer || c->ibo != h->ibo.buffer || c->vboOffset != h->vbo.offset ||
+	   c->iboOffset != h->ibo.offset || c->numMeshes != (int32)header->numMeshes)
+		return 0;
+	for(int32 i = 0; i < c->numMeshes; i++){
+		Material *m = header->inst[i].material;
+		BatchCacheMesh *cm = &c->meshes[i];
+		if(m->texture != cm->texture || memcmp(&m->color, &cm->color, sizeof(RGBA)) != 0 ||
+		   memcmp(&m->surfaceProps, &cm->surfProps, sizeof(SurfaceProperties)) != 0)
+			return 0;
+	}
+	return 1;
+}
+
+bool32
+batchAtomic(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, bool32 *skipped)
+{
+	if(batchShader < 0)
+		return 0;
+	// the shader has no motion of its own for what moves
+	if(dc->curMotion && motionDrawWanted())
+		return 0;
+	BatchCache *c = getVkHeader(header)->batch;
+	if(!cacheValid(c, header, gen)){
+		c = buildCache(atomic, header, cb, gen);
+		if(c == nil)
+			return 0;
+	}
+	if(c->none)
+		return 0;
+	*skipped = c->skipped;
+	if(c->numDraws == 0)
+		return 1;
+	if(batchNumDraws + c->numDraws > BATCH_DRAWS)
+		return 0;
+
+	// optimisation: mostly the same lights as the last atomic's. only the ones setLights used
+	const BatchLights *cur = (const BatchLights*)&dc->uniformObject;
+	int32 n = dc->numLights;
+	if(batchNumLights == 0 || n != batchLastNumLights ||
+	   memcmp(&cur->ambLight, &batchLastLights.ambLight, sizeof(RGBAf)) != 0 ||
+	   memcmp(cur->lightParams, batchLastLights.lightParams, n*sizeof(V4d)) != 0 ||
+	   memcmp(cur->lightPosition, batchLastLights.lightPosition, n*sizeof(V4d)) != 0 ||
+	   memcmp(cur->lightDirection, batchLastLights.lightDirection, n*sizeof(V4d)) != 0 ||
+	   memcmp(cur->lightColor, batchLastLights.lightColor, n*sizeof(RGBAf)) != 0){
+		if(batchNumLights >= BATCH_LIGHT_SETS)
+			return 0;
+		batchLastLights = *cur;
+		batchLastNumLights = n;
+		uint8 *dst = batchData + batchLightsOffset +
+			((VkDeviceSize)vkGlobals.frame*BATCH_LIGHT_SETS + batchNumLights)*sizeof(BatchLights);
+		memcpy(dst, cur, sizeof(BatchLights));
+		batchNumLights++;
+	}
+	uint32 lights = vkGlobals.frame*BATCH_LIGHT_SETS + batchNumLights-1;
+	int32 bucket = findBucket(header);
+	if(bucket < 0)
+		return 0;
+
+	// the rasters aren't marked used: they're destroyed after the frames in flight anyway, and a static texture's
+	// upload mid frame is all that would go out before its draws
+	RawMatrix world;
+	convMatrix(&world, atomic->getFrame()->getLTM());
+	for(int32 i = 0; i < c->numMeshes; i++){
+		BatchCacheMesh *cm = &c->meshes[i];
+		if(cm->kind != BATCH_MESH_DRAW)
+			continue;
+		uint32 index = vkGlobals.frame*BATCH_DRAWS + batchNumDraws++;
+		BatchDraw *d = (BatchDraw*)(batchData + (VkDeviceSize)index*sizeof(BatchDraw));
+		d->world = world;
+		d->matColor = cm->matColor;
+		memcpy(d->surfProps, cm->recSurfProps, sizeof(d->surfProps));
+		d->lights = lights | cm->flags;
+		d->texture = cm->slot;
+		d->samplers = cm->samplers;
+		d->envTexture = cm->envSlot;
+		memcpy(d->envFactor, cm->envFactor, sizeof(d->envFactor));
+		BatchCmd *bc = &batchCmds[batchNumPending++];
+		bc->cmd.indexCount = cm->numIndex;
+		bc->cmd.instanceCount = 1;
+		bc->cmd.firstIndex = cm->firstIndex;
+		bc->cmd.vertexOffset = cm->vertexOffset;
+		bc->cmd.firstInstance = index;
+		bc->bucket = bucket;
+	}
+	batchBuckets[bucket].numDraws += c->numDraws;
+	dc->curFrameStats.numBatched += c->numDraws;
+	return 1;
+}
+
+static void
+drawIndirectCB(VkCommandBuffer cmd, const void *data)
+{
+	const BatchIndirect *d = (const BatchIndirect*)data;
+	vkCmdDrawIndexedIndirect(cmd, d->buffer, d->offset, d->count, sizeof(VkDrawIndexedIndirectCommand));
+}
+
+void
+batchFlush(void)
+{
+	if(batchShader < 0 || batchNumPending == 0)
+		return;
+	ZoneScopedN("vk batchFlush");
+
+	// the commands by bucket into the frame's
+	VkDrawIndexedIndirectCommand *cmds = (VkDrawIndexedIndirectCommand*)(batchData + batchCmdsOffset) +
+		(VkDeviceSize)vkGlobals.frame*BATCH_DRAWS;
+	uint32 first = batchNumCmds;
+	uint32 pos = first;
+	for(int32 i = 0; i < batchNumBuckets; i++){
+		batchBuckets[i].next = pos;
+		pos += batchBuckets[i].numDraws;
+	}
+	for(uint32 i = 0; i < batchNumPending; i++)
+		cmds[batchBuckets[batchCmds[i].bucket].next++] = batchCmds[i].cmd;
+	batchNumCmds = pos;
+
+	// opaque, the texture is the record's
+	Raster *raster = dc->rwStateCache.texstage[0].raster;
+	bool32 vertexAlpha = dc->rwStateCache.vertexAlpha;
+	VkCullModeFlags cull = dc->curDynState.cullMode;
+	int32 shader = dc->curShader;
+	setRasterStage(0, nil);
+	setVertexAlpha(0);
+	setCurrentShader(batchShader);
+	VkDescriptorSet set = rtTextureSet();
+	pos = first;
+	for(int32 i = 0; i < batchNumBuckets; i++){
+		BatchBucket *b = &batchBuckets[i];
+		if(b->numDraws == 0)
+			continue;
+		dc->curDynState.cullMode = b->cullMode;
+		setupVertexInput(b->header);
+		bindPipeline(batchShader);
+		flushUniforms();
+		// a new recording binds the buffers again
+		setupVertexInput(b->header);
+		if(dc->boundBatchSet != set){
+			dc->boundBatchSet = set;
+			streamBindSets(pipelineLayout, SET_RT_TEXTURES, 1, &set, 0, nil);
+		}
+		BatchIndirect ind;
+		ind.buffer = batchBuf;
+		ind.offset = batchCmdsOffset + ((VkDeviceSize)vkGlobals.frame*BATCH_DRAWS + pos)*sizeof(VkDrawIndexedIndirectCommand);
+		ind.count = b->numDraws;
+		streamCall(drawIndirectCB, &ind, sizeof(ind));
+		pos += b->numDraws;
+		dc->curFrameStats.numDraws += b->numDraws - 1;
+	}
+	dc->curDynState.cullMode = cull;
+	setCurrentShader(shader);
+	setRasterStage(0, raster);
+	setVertexAlpha(vertexAlpha);
+
+	batchNumBuckets = 0;
+	batchLastBucket = -1;
+	batchNumPending = 0;
+}
+
+void
+batchEnd(void)
+{
+	batchFlush();
+	batchShader = -1;
+}
+
+/*
  * lifetime
  */
 
@@ -2419,10 +2937,14 @@ invalidateCmdState(void)
 void
 beginFrameState(void)
 {
+	ZoneScopedN("vk beginFrameState");
 	lastFrameStats = dc->curFrameStats;
 	dc->curFrameStats = {};
 	recordSerial++;
 	ringHighWater = ringPos;
+	batchNumDraws = 0;
+	batchNumLights = 0;
+	batchNumCmds = 0;
 	sizeUniformRing();
 	ringPos = 0;
 	// the next texture pool is ready before the last one runs out
@@ -2456,6 +2978,7 @@ closeState(void)
 	rwFree(pendingRecs);
 	pendingRecs = nil;
 	numPendingRecs = 0;
+	destroyBatchBuffer();
 	destroyPipelines();
 	vkDestroyPipelineCache(dev, pipelineCache, nil);
 	pipelineCache = VK_NULL_HANDLE;

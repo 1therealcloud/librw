@@ -40,6 +40,7 @@ freeInstanceData(Geometry *geometry)
 	deleteBuffer(&getVkHeader(header)->vbo);
 	deleteBuffer(&getVkHeader(header)->pnIbo);
 	rwFree(getVkHeader(header)->pnOffsets);
+	batchFreeCache(header);
 	rwFree(header->indexBuffer);
 	rwFree(header->vertexBuffer);
 	rwFree(header->attribDesc);
@@ -98,6 +99,7 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	memset(&getVkHeader(header)->pnIbo, 0, sizeof(VkBuf));
 	getVkHeader(header)->pnOffsets = nil;
 	getVkHeader(header)->pnState = 0;
+	getVkHeader(header)->batch = nil;
 	rtInitHeader(header);
 
 	if(header->totalNumIndex){

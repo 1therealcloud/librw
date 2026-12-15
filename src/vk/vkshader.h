@@ -63,6 +63,8 @@ struct UniformScene
 	// the motion camera's unjittered view projection in this frame and the last (vkmotion.h)
 	float32 motionViewProj[16];
 	float32 motionPrevViewProj[16];
+	// the batched draws' records and light sets (drawInstBatched), device addresses
+	uint32 batchAddr[4];
 };
 
 // changes with every draw

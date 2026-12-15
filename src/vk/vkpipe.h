@@ -32,6 +32,8 @@ struct InstanceDataHeaderVk : InstanceDataHeader
 	VkBuf       pnIbo;
 	uint32     *pnOffsets;	// numMeshes+1, a mesh's patches in indices into pnIbo
 	int32       pnState;	// 0 not made yet, 1 made, -1 none
+	// the batched draws' meshes (vkstate.cpp), nil until it's batched
+	struct BatchCache *batch;
 };
 
 // a pn triangle's control points: the triangle, then for each edge i to i+1 the vertices of

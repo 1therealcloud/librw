@@ -87,6 +87,7 @@ struct FrameStats
 {
 	uint32 numDraws;
 	uint32 numPipelineBinds;
+	uint32 numBatched;	// batchMesh's
 	float32 gpuTime;	// ms of the frame's commands on the gpu, of the last one that finished. 0 without timestamps
 	float32 waitTime;	// ms the cpu waited for the gpu and the present
 	const char *presentMode;	// of the swapchain
@@ -384,6 +385,8 @@ struct OcclusionDepth
 	uint32 tag;
 };
 bool32 occlusionSupported(void);
+// the batched draws (batchBegin in rwvkpipe.h), with ray queries and multi draw indirect
+bool32 batchSupported(void);
 // once a frame after the opaque scene, ends the camera's pass
 void occlusionCapture(uint32 tag);
 // the latest one the gpu finished, valid until the next frame begins

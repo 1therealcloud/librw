@@ -84,6 +84,7 @@ struct DrawContext
 	UniformScene uniformScene;
 	UniformObject uniformObject;
 	UniformObject lastObject;	// as last written to the ring
+	int32 numLights;	// setLights' entries in uniformObject, the end's too
 	UniformPush uniformPush;
 	UniformUser uniformUser;
 	bool32 stateDirty = 1;
@@ -115,6 +116,7 @@ struct DrawContext
 	bool32 textureSetDirty;
 	bool32 texCheckDirty = 1;
 	bool32 rtSetsDirty;
+	VkDescriptorSet boundBatchSet;	// the textures' of the batched draws
 
 	FrameStats curFrameStats;
 

@@ -21,6 +21,8 @@ layout(std140, set = 0, binding = 1) uniform Scene
 	// the motion camera's unjittered view projection in this frame and the last, motion.glsl
 	mat4 u_motionViewProj;
 	mat4 u_motionPrevViewProj;
+	// the batched draws' records (xy) and light sets (zw), device addresses
+	uvec4 u_batchAddr;
 };
 
 #define MAX_LIGHTS 8

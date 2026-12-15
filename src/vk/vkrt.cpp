@@ -104,6 +104,8 @@ enum {
 	NO_TEXTURE = 0xFFFFFFFF,
 	// the stage's other resources: the passes' and the render state's sets
 	TEXTURE_HEADROOM = 16,
+	// the batched draws' samplers (vkstate.cpp), next to the textures
+	BATCH_SAMPLERS = 64,
 	// a vertex attribute a geometry doesn't have, for the shaders
 	NO_ATTRIB = 0xFFFFFFFF,
 	// RtHitGeometry's flags, keep in sync with rtgeometry.glsl
@@ -604,6 +606,7 @@ static uint32 nextSlot;
 static uint32 *freeSlots;
 static uint32 numFreeSlots;
 static uint32 rtEpoch;	// slots of rasters from before openRt are gone
+static uint32 rtSlotsFreed;	// for rtTextureSerial
 static VkPipelineLayout skinLayout;
 static VkPipeline skinPipeline;
 static VkPipelineLayout windLayout;
@@ -1431,12 +1434,12 @@ rtReleaseRaster(Raster *raster)
 	if(freeSlots && natras->rtEpoch == rtEpoch && vkGlobals.device)
 		deferDestroy(freeSlotCB, (void*)(uintptr)natras->rtSlot);
 	natras->rtSlot = 0;
+	rtSlotsFreed++;
 }
 
-static uint32
-textureSlot(Material *m)
+uint32
+rtRasterSlot(Raster *r)
 {
-	Raster *r = m->texture ? m->texture->raster : nil;
 	if(r == nil || (r->type != Raster::TEXTURE && r->type != Raster::NORMAL))
 		return NO_TEXTURE;
 	VkRaster *natras = GETVKRASTEREXT(r);
@@ -1468,6 +1471,34 @@ textureSlot(Material *m)
 	return slot;
 }
 
+static uint32
+textureSlot(Material *m)
+{
+	return rtRasterSlot(m->texture ? m->texture->raster : nil);
+}
+
+bool32
+rtSetSampler(uint32 slot, VkSampler sampler)
+{
+	if(textureSet == VK_NULL_HANDLE || slot >= BATCH_SAMPLERS)
+		return 0;
+	VkDescriptorImageInfo img = {};
+	img.sampler = sampler;
+	VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	w.dstSet = textureSet;
+	w.dstBinding = 1;
+	w.dstArrayElement = slot;
+	w.descriptorCount = 1;
+	w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+	w.pImageInfo = &img;
+	vkUpdateDescriptorSets(vkGlobals.device, 1, &w, 0, nil);
+	return 1;
+}
+
+VkDescriptorSet rtTextureSet(void) { return textureSet; }
+uint32 rtTextureEpoch(void) { return rtEpoch; }
+uint32 rtTextureSerial(void) { return rtEpoch + rtSlotsFreed; }
+
 // the mip about ALPHA_TEST_SIZE big, the sampler clamps it to the ones there are
 static float32
 alphaTestLod(Material *m)
@@ -1498,28 +1529,34 @@ createRtLayouts(void)
 	if(maxTextures > p12.maxPerStageDescriptorUpdateAfterBindSampledImages)
 		maxTextures = p12.maxPerStageDescriptorUpdateAfterBindSampledImages;
 	// the stage's other resources
-	if(maxTextures + TEXTURE_HEADROOM > p12.maxPerStageUpdateAfterBindResources)
-		maxTextures = p12.maxPerStageUpdateAfterBindResources > TEXTURE_HEADROOM ?
-			p12.maxPerStageUpdateAfterBindResources - TEXTURE_HEADROOM : 0;
+	if(maxTextures + TEXTURE_HEADROOM + BATCH_SAMPLERS > p12.maxPerStageUpdateAfterBindResources)
+		maxTextures = p12.maxPerStageUpdateAfterBindResources > TEXTURE_HEADROOM + BATCH_SAMPLERS ?
+			p12.maxPerStageUpdateAfterBindResources - TEXTURE_HEADROOM - BATCH_SAMPLERS : 0;
 	if(maxTextures == 0)
 		return 0;
 
-	VkDescriptorSetLayoutBinding bind = {};
-	bind.binding = 0;
-	bind.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-	bind.descriptorCount = maxTextures;
-	bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	VkDescriptorSetLayoutBinding tbinds[2] = {};
+	tbinds[0].binding = 0;
+	tbinds[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	tbinds[0].descriptorCount = maxTextures;
+	tbinds[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	tbinds[1].binding = 1;
+	tbinds[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+	tbinds[1].descriptorCount = BATCH_SAMPLERS;
+	tbinds[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	// slots are written while frames in flight use others
-	VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+	VkDescriptorBindingFlags flags[2];
+	flags[0] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
 		VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+	flags[1] = flags[0];
 	VkDescriptorSetLayoutBindingFlagsCreateInfo finfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO };
-	finfo.bindingCount = 1;
-	finfo.pBindingFlags = &flags;
+	finfo.bindingCount = 2;
+	finfo.pBindingFlags = flags;
 	VkDescriptorSetLayoutCreateInfo sinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	sinfo.pNext = &finfo;
 	sinfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-	sinfo.bindingCount = 1;
-	sinfo.pBindings = &bind;
+	sinfo.bindingCount = 2;
+	sinfo.pBindings = tbinds;
 	if(vkCreateDescriptorSetLayout(vkGlobals.device, &sinfo, nil, &textureSetLayout) != VK_SUCCESS){
 		textureSetLayout = VK_NULL_HANDLE;
 		return 0;
@@ -1600,12 +1637,15 @@ createTextureSet(void)
 {
 	if(textureSetLayout == VK_NULL_HANDLE)
 		return 0;
-	VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, maxTextures };
+	VkDescriptorPoolSize sizes[2] = {
+		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, maxTextures },
+		{ VK_DESCRIPTOR_TYPE_SAMPLER, BATCH_SAMPLERS }
+	};
 	VkDescriptorPoolCreateInfo pinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	pinfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
 	pinfo.maxSets = 1;
-	pinfo.poolSizeCount = 1;
-	pinfo.pPoolSizes = &size;
+	pinfo.poolSizeCount = 2;
+	pinfo.pPoolSizes = sizes;
 	if(vkCreateDescriptorPool(vkGlobals.device, &pinfo, nil, &texturePool) != VK_SUCCESS){
 		texturePool = VK_NULL_HANDLE;
 		return 0;
@@ -2324,6 +2364,7 @@ openRt(void)
 void
 rtNewFrame(void)
 {
+	ZoneScopedN("vk rtNewFrame");
 	if(!passesOpen)
 		return;
 	frameSerial++;

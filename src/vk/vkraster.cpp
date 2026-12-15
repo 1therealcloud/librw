@@ -1154,6 +1154,7 @@ copyNativeRaster(void *dst, void *, int32 offset, int32)
 	d->fboMate = nil;
 	d->texSet = VK_NULL_HANDLE;
 	d->rtSlot = 0;
+	d->batchSamplerKey = 0;
 	return dst;
 }
 

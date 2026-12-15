@@ -171,6 +171,29 @@ void drawInst(InstanceDataHeader *header, InstanceData *inst);
 // its patches are made and its u_tessParams set. a shader of createTess then draws it with drawInstTess
 bool32 setupTessellation(Atomic *atomic, InstanceDataHeader *header);
 void drawInstTess(InstanceDataHeader *header, InstanceData *inst);
+// the batched draws (batchSupported in rwvk.h): a pass's opaque meshes as records, drawn by shader, a pipe_batch
+// shader, at batchFlush or batchEnd. the state it draws them with is the pass's when batchFlush is called but the
+// cull mode, which is each mesh's, and blending, which is off. false if it can't, they're drawn as usual then
+bool32 batchBegin(Shader *shader);
+// the app's choice for a mesh: drawn as it sets mesh, left out, or the atomic isn't batched
+enum { BATCH_MESH_DRAW, BATCH_MESH_SKIP, BATCH_MESH_NONE };
+struct BatchMesh
+{
+	RGBA color;
+	Texture *texture;
+	// added over it: the env map at the camera space normal (the shader's u_pipeCamNormal) times envFactor's rgb,
+	// or the lit colour if envFactor[3] is 1
+	Texture *envTexture;
+	float32 envFactor[4];
+	uint32 flags;	// the app's, 8 bits, the shader's slots.x>>24
+};
+typedef int32 (*BatchMeshCB)(Atomic *atomic, InstanceDataHeader *header, InstanceData *inst, BatchMesh *mesh);
+// an atomic's meshes with its world matrix and the lights of the last lightingCB. the header keeps what cb chose and
+// librw made of it until its buffers, the textures' slots, gen (the app's) or a material's texture, colour or
+// surface properties change. false if it isn't batched, skipped whether meshes were left out
+bool32 batchAtomic(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, bool32 *skipped);
+void batchFlush(void);
+void batchEnd(void);
 
 int32 lightingCB(Atomic *atomic);
 int32 lightingCB(void);
