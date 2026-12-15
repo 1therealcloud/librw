@@ -29,6 +29,9 @@ void streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset)
 void streamVertexInput(uint32 numBindings, const VkVertexInputBindingDescription2EXT *bindings,
 	uint32 numAttribs, const VkVertexInputAttributeDescription2EXT *attribs);
 void streamBarrier(const VkImageMemoryBarrier2 *barrier);
+// fn records into the command buffer on the worker, with a copy of data aligned to 8
+typedef void (*StreamCallback)(VkCommandBuffer cmd, const void *data);
+void streamCall(StreamCallback fn, const void *data, uint32 size);
 // at most two colour attachments, the stencil's is the depth's or none
 void streamBeginRendering(const VkRenderingInfo *info);
 void streamEndRendering(void);

@@ -441,7 +441,7 @@ setFarDepth(bool32 on)
 }
 
 bool32
-beginDepthReadPass(DepthReadPass *pass)
+queueDepthReadPass(DepthReadPass *pass)
 {
 	beginFrame();
 	if(!vkGlobals.frameStarted || target.fb == nil || target.zb == nil)
@@ -455,12 +455,11 @@ beginDepthReadPass(DepthReadPass *pass)
 		return 0;
 
 	endRendering();
-	VkCommandBuffer cmd = recordCmd();
 	if(target.samples > 1)
-		transitionImage(cmd, vkGlobals.msaaDepth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+		queueTransitionImage(vkGlobals.msaaDepth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
 			VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
 	else
-		transitionRaster(cmd, target.zb, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+		queueTransitionRaster(target.zb, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
 
 	pass->depthView = depthView;
 	pass->colorFormat = target.colorFormat;
@@ -468,6 +467,15 @@ beginDepthReadPass(DepthReadPass *pass)
 	pass->samples = target.samples;
 	pass->rect = target.rect;
 	pass->bottomUp = target.bottomUp;
+	return 1;
+}
+
+bool32
+beginDepthReadPass(DepthReadPass *pass)
+{
+	if(!queueDepthReadPass(pass))
+		return 0;
+	recordCmd();
 	return 1;
 }
 
@@ -505,12 +513,11 @@ beginDepthReadColor(bool32 depthTest)
 void
 endDepthReadPass(bool32 colorBegun)
 {
-	VkCommandBuffer cmd = recordCmd();
 	if(colorBegun)
-		vkCmdEndRendering(cmd);
+		vkCmdEndRendering(recordCmd());
 	// beginRendering takes the z raster back
 	if(target.samples > 1)
-		transitionImage(cmd, vkGlobals.msaaDepth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+		queueTransitionImage(vkGlobals.msaaDepth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
 			VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 	beginRendering();
 }

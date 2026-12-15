@@ -69,6 +69,9 @@ variants = [
 	("scenedist_msaa_frag", "scenedist.frag", ["-DMSAA"]),
 	("scenelevels_comp", "scenelevels.comp", []),
 	("scenelevels_msaa_comp", "scenelevels.comp", ["-DMSAA"]),
+	# occlusion culling
+	("occldepth_comp", "occldepth.comp", []),
+	("occldepth_msaa_comp", "occldepth.comp", ["-DMSAA"]),
 	# the cloud layer
 	("clouds_frag", "clouds.frag", []),
 	("clouds_msaa_frag", "clouds.frag", ["-DMSAA"]),

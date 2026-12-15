@@ -48,6 +48,8 @@ namespace vk {
 #include "shaders/spv/scenedist_msaa_frag.spv.inc"
 #include "shaders/spv/scenelevels_comp.spv.inc"
 #include "shaders/spv/scenelevels_msaa_comp.spv.inc"
+#include "shaders/spv/occldepth_comp.spv.inc"
+#include "shaders/spv/occldepth_msaa_comp.spv.inc"
 #include "shaders/spv/rtshadow_lights_frag.spv.inc"
 #include "shaders/spv/rtshadow_lights_msaa_frag.spv.inc"
 #include "shaders/spv/rtshadow_frag.spv.inc"
@@ -514,6 +516,8 @@ static Raster *distRaster;
 static uint32 distSerial;
 static Camera *distCam;
 static void closeSceneLevels(void);
+static void closeOcclusion(void);
+static void occlusionNewFrame(void);
 // the passes over the camera's depth, the ray traced ones too with ray queries
 static bool32 passesOpen;
 static RtShadowPipe shadowPipes[MAX_SHADOW_PIPES];
@@ -1629,6 +1633,7 @@ closeRt(void)
 {
 	VkDevice dev = vkGlobals.device;
 	closeSceneLevels();
+	closeOcclusion();
 	if(sceneRaster)
 		sceneRaster->destroy();
 	sceneRaster = nil;
@@ -2323,6 +2328,7 @@ rtNewFrame(void)
 		return;
 	frameSerial++;
 	cloudLayerSet = 0;
+	occlusionNewFrame();
 	// the frame slot's last passes are done
 	RtFrame *f = &rtFrames[vkGlobals.frame];
 	vkResetDescriptorPool(vkGlobals.device, f->shadowPool, 0);
@@ -4524,6 +4530,267 @@ sceneDistance(void)
 	distSerial = frameSerial;
 	distCam = cam;
 	return distRaster;
+}
+
+/*
+ * occlusion depth
+ */
+
+static const int32 OCCL_FLOATS = OCCLUSION_W*OCCLUSION_H + (OCCLUSION_W/2)*(OCCLUSION_H/2) + (OCCLUSION_W/4)*(OCCLUSION_H/4) +
+	(OCCLUSION_W/8)*(OCCLUSION_H/8) + (OCCLUSION_W/16)*(OCCLUSION_H/16);
+// keep in sync with occldepth.comp
+enum { OCCL_GROUP_SIZE = 16 };
+struct OcclPush
+{
+	float32 invViewProj[16];
+	float32 pixelToNdc[4];
+	int32 rect[4];
+};
+// one a frame in flight, the one being read, a spare
+enum { OCCL_BUFFERS = VK_MAX_FRAMES + 2 };
+struct OcclBuffer
+{
+	VkBuffer buf;
+	VmaAllocation alloc;
+	OcclusionDepth depth;
+};
+static OcclBuffer occlBuffers[OCCL_BUFFERS];
+// the buffer each frame slot's capture went to plus 1
+static int32 occlPending[VK_MAX_FRAMES];
+static int32 occlLatest = -1;
+static bool32 occlCaptured;
+static VkDescriptorSetLayout occlSetLayout;
+static VkPipelineLayout occlLayouts[2];
+static VkPipeline occlPipelines[2];
+static VkDescriptorPool occlPools[VK_MAX_FRAMES];
+static bool32 occlFailed;
+
+static void
+closeOcclusion(void)
+{
+	VkDevice dev = vkGlobals.device;
+	for(int32 i = 0; i < OCCL_BUFFERS; i++)
+		if(occlBuffers[i].buf)
+			vmaDestroyBuffer(vkGlobals.allocator, occlBuffers[i].buf, occlBuffers[i].alloc);
+	memset(occlBuffers, 0, sizeof(occlBuffers));
+	memset(occlPending, 0, sizeof(occlPending));
+	occlLatest = -1;
+	occlCaptured = 0;
+	for(int32 i = 0; i < VK_MAX_FRAMES; i++){
+		if(occlPools[i])
+			vkDestroyDescriptorPool(dev, occlPools[i], nil);
+		occlPools[i] = VK_NULL_HANDLE;
+	}
+	for(int32 i = 0; i < 2; i++){
+		if(occlPipelines[i])
+			vkDestroyPipeline(dev, occlPipelines[i], nil);
+		if(occlLayouts[i])
+			vkDestroyPipelineLayout(dev, occlLayouts[i], nil);
+		occlPipelines[i] = VK_NULL_HANDLE;
+		occlLayouts[i] = VK_NULL_HANDLE;
+	}
+	if(occlSetLayout)
+		vkDestroyDescriptorSetLayout(dev, occlSetLayout, nil);
+	occlSetLayout = VK_NULL_HANDLE;
+	occlFailed = 0;
+}
+
+static bool32
+startOcclusion(void)
+{
+	VkDevice dev = vkGlobals.device;
+	VkDescriptorSetLayoutBinding binds[2] = {};
+	VkDescriptorType types[2] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER };
+	for(int32 i = 0; i < 2; i++){
+		binds[i].binding = i;
+		binds[i].descriptorType = types[i];
+		binds[i].descriptorCount = 1;
+		binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo sinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	sinfo.bindingCount = 2;
+	sinfo.pBindings = binds;
+	if(vkCreateDescriptorSetLayout(dev, &sinfo, nil, &occlSetLayout) != VK_SUCCESS){
+		occlSetLayout = VK_NULL_HANDLE;
+		return 0;
+	}
+	if(!createComputePipeline(occldepth_comp_spv, sizeof(occldepth_comp_spv), sizeof(OcclPush),
+	                          occlSetLayout, &occlLayouts[0], &occlPipelines[0]) ||
+	   !createComputePipeline(occldepth_msaa_comp_spv, sizeof(occldepth_msaa_comp_spv), sizeof(OcclPush),
+	                          occlSetLayout, &occlLayouts[1], &occlPipelines[1]))
+		return 0;
+	VkDescriptorPoolSize sizes[2];
+	for(int32 i = 0; i < 2; i++){
+		sizes[i].type = types[i];
+		sizes[i].descriptorCount = 1;
+	}
+	VkDescriptorPoolCreateInfo pinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+	pinfo.maxSets = 1;
+	pinfo.poolSizeCount = 2;
+	pinfo.pPoolSizes = sizes;
+	for(int32 i = 0; i < vkGlobals.numFrames; i++)
+		if(vkCreateDescriptorPool(dev, &pinfo, nil, &occlPools[i]) != VK_SUCCESS){
+			occlPools[i] = VK_NULL_HANDLE;
+			return 0;
+		}
+	VkBufferCreateInfo binfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	binfo.size = OCCL_FLOATS*sizeof(float32);
+	binfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	binfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VmaAllocationCreateInfo ainfo = {};
+	ainfo.usage = VMA_MEMORY_USAGE_AUTO;
+	ainfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+	for(int32 i = 0; i < OCCL_BUFFERS; i++){
+		OcclBuffer *b = &occlBuffers[i];
+		VmaAllocationInfo info;
+		if(vmaCreateBuffer(vkGlobals.allocator, &binfo, &ainfo, &b->buf, &b->alloc, &info) != VK_SUCCESS){
+			b->buf = VK_NULL_HANDLE;
+			b->alloc = nil;
+			return 0;
+		}
+		const float32 *data = (const float32*)info.pMappedData;
+		for(int32 l = 0; l < OCCLUSION_LEVELS; l++){
+			b->depth.levels[l] = data;
+			data += (OCCLUSION_W >> l)*(OCCLUSION_H >> l);
+		}
+	}
+	return 1;
+}
+
+static void
+occlusionNewFrame(void)
+{
+	occlCaptured = 0;
+	int32 done = occlPending[vkGlobals.frame];
+	if(done){
+		occlPending[vkGlobals.frame] = 0;
+		occlLatest = done-1;
+		vmaInvalidateAllocation(vkGlobals.allocator, occlBuffers[occlLatest].alloc, 0, VK_WHOLE_SIZE);
+	}
+	if(occlPools[vkGlobals.frame])
+		vkResetDescriptorPool(vkGlobals.device, occlPools[vkGlobals.frame], 0);
+}
+
+struct OcclRecord
+{
+	VkPipeline pipeline;
+	VkPipelineLayout layout;
+	VkDescriptorSet set;
+	OcclPush push;
+};
+
+static void
+recordOcclusion(VkCommandBuffer cmd, const void *data)
+{
+	const OcclRecord *r = (const OcclRecord*)data;
+	TracyVkZone(tracyCtx, cmd, "occlusion depth");
+	memoryBarrier(cmd, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipeline);
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r->layout, 0, 1, &r->set, 0, nil);
+	vkCmdPushConstants(cmd, r->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(r->push), &r->push);
+	vkCmdDispatch(cmd, OCCLUSION_W/OCCL_GROUP_SIZE, OCCLUSION_H/OCCL_GROUP_SIZE, 1);
+	memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+}
+
+void
+occlusionCapture(uint32 tag)
+{
+	if(!passesOpen || occlCaptured)
+		return;
+	if(occlSetLayout == VK_NULL_HANDLE){
+		if(occlFailed)
+			return;
+		if(!startOcclusion()){
+			RWERROR((ERR_GENERAL, "occlusion depth setup failed"));
+			closeOcclusion();
+			occlFailed = 1;
+			return;
+		}
+	}
+	ZoneScopedN("occlusionCapture");
+	Camera *cam = (Camera*)engine->currentCamera;
+	RtShadowPush push;
+	if(cam == nil || !setShadowPush(&push, cam))
+		return;
+	int32 target = -1;
+	for(int32 i = 0; i < OCCL_BUFFERS && target < 0; i++){
+		bool32 used = i == occlLatest;
+		for(int32 j = 0; j < VK_MAX_FRAMES; j++)
+			if(occlPending[j] == i+1)
+				used = 1;
+		if(!used)
+			target = i;
+	}
+	if(target < 0)
+		return;
+	VkDescriptorSetAllocateInfo ainfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	ainfo.descriptorPool = occlPools[vkGlobals.frame];
+	ainfo.descriptorSetCount = 1;
+	ainfo.pSetLayouts = &occlSetLayout;
+	VkDescriptorSet set;
+	if(vkAllocateDescriptorSets(vkGlobals.device, &ainfo, &set) != VK_SUCCESS)
+		return;
+	DepthReadPass pass;
+	if(!queueDepthReadPass(&pass))
+		return;
+	setPassPush(&push, &pass);
+	OcclBuffer *b = &occlBuffers[target];
+
+	VkDescriptorImageInfo depth;
+	depth.sampler = shadowSampler;
+	depth.imageView = pass.depthView;
+	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	VkDescriptorBufferInfo levels = { b->buf, 0, VK_WHOLE_SIZE };
+	VkWriteDescriptorSet w[2] = {};
+	for(int32 i = 0; i < 2; i++){
+		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		w[i].dstSet = set;
+		w[i].dstBinding = i;
+		w[i].descriptorCount = 1;
+	}
+	w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	w[0].pImageInfo = &depth;
+	w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	w[1].pBufferInfo = &levels;
+	vkUpdateDescriptorSets(vkGlobals.device, 2, w, 0, nil);
+	OcclRecord rec;
+	int32 msaa = pass.samples > 1;
+	rec.pipeline = occlPipelines[msaa];
+	rec.layout = occlLayouts[msaa];
+	rec.set = set;
+	memcpy(rec.push.invViewProj, push.invViewProj, sizeof(rec.push.invViewProj));
+	memcpy(rec.push.pixelToNdc, push.pixelToNdc, sizeof(rec.push.pixelToNdc));
+	memcpy(rec.push.rect, push.rect, sizeof(rec.push.rect));
+	// optimisation: on the stream's worker, the main thread doesn't wait for the draws before it
+	streamCall(recordOcclusion, &rec, sizeof(rec));
+
+	dirtyCmdState();
+	endDepthReadPass(0);
+
+	for(int32 i = 0; i < 16; i++)
+		b->depth.viewProj[i] = (float32)shadowViewProj[i];
+	b->depth.camPos.x = push.camPos[0];
+	b->depth.camPos.y = push.camPos[1];
+	b->depth.camPos.z = push.camPos[2];
+	memcpy(b->depth.pixelToNdc, push.pixelToNdc, sizeof(b->depth.pixelToNdc));
+	memcpy(b->depth.rect, push.rect, sizeof(b->depth.rect));
+	b->depth.tag = tag;
+	occlPending[vkGlobals.frame] = target+1;
+	occlCaptured = 1;
+}
+
+bool32
+occlusionSupported(void)
+{
+	return passesOpen;
+}
+
+const OcclusionDepth*
+occlusionDepth(void)
+{
+	return occlLatest >= 0 ? &occlBuffers[occlLatest].depth : nil;
 }
 
 /*

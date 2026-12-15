@@ -57,7 +57,8 @@ enum {
 	OP_VIEWPORT,
 	OP_CLEAR,
 	OP_ZONE_BEGIN,
-	OP_ZONE_END
+	OP_ZONE_END,
+	OP_CALL
 };
 
 struct Packet
@@ -142,6 +143,12 @@ struct ClearPacket : Packet
 	uint32 count;
 	VkClearAttachment attachments[2];
 	VkClearRect rect;
+};
+
+struct CallPacket : Packet
+{
+	StreamCallback fn;
+	// the data follows
 };
 
 // a tracy gpu zone
@@ -274,6 +281,9 @@ execute(VkCommandBuffer cmd, const Packet *p)
 		vkCmdClearAttachments(cmd, s->count, s->attachments, 1, &s->rect);
 		break;
 	}
+	case OP_CALL:
+		((const CallPacket*)p)->fn(cmd, (const CallPacket*)p+1);
+		break;
 	case OP_DYNAMIC: {
 		const DynamicPacket *s = (const DynamicPacket*)p;
 		const StreamDynState *c = &s->state;
@@ -596,6 +606,19 @@ streamVertexInput(uint32 numBindings, const VkVertexInputBindingDescription2EXT 
 	memcpy(d, bindings, bsize);
 	memcpy(d + bsize, attribs, asize);
 	// the descriptions' pNext stay nil
+	commit(p);
+}
+
+void
+streamCall(StreamCallback fn, const void *data, uint32 size)
+{
+	if(!streaming){
+		fn(vkGlobals.cmd, data);
+		return;
+	}
+	CallPacket *p = (CallPacket*)allocPacket(OP_CALL, ALIGN8(sizeof(CallPacket) + size));
+	p->fn = fn;
+	memcpy(p+1, data, size);
 	commit(p);
 }
 

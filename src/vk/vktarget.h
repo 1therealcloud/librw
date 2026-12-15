@@ -29,6 +29,8 @@ struct DepthReadPass
 	bool32 bottomUp;	// row 0 is gl's bottom one
 };
 bool32 beginDepthReadPass(DepthReadPass *pass);
+// the same but only queued, for what records on the stream's worker
+bool32 queueDepthReadPass(DepthReadPass *pass);
 void beginDepthReadColor(bool32 depthTest);
 void endDepthReadPass(bool32 colorBegun);
 // in a depth read pass before beginDepthReadColor: the camera's resolved colour in its viewport scaled into all of

@@ -1,0 +1,90 @@
+#version 450
+
+// occlusionCapture's: the farthest view depth under each texel, and the levels above
+
+// keep in sync with vkrt.cpp and rwvk.h
+layout(local_size_x = 16, local_size_y = 16) in;
+const int OCCL_W = 256;
+const int OCCL_H = 144;
+const int OCCL_LEVELS = 5;
+const float SKY = 10000.0;
+
+#ifdef MSAA
+layout(set = 0, binding = 0) uniform sampler2DMS u_depth;
+#else
+layout(set = 0, binding = 0) uniform sampler2D u_depth;
+#endif
+layout(set = 0, binding = 1, std430) writeonly buffer Levels {
+	float u_levels[];
+};
+
+layout(push_constant) uniform Push {
+	mat4 u_invViewProj;	// as rtcommon.glsl's
+	vec4 u_pixelToNdc;
+	ivec4 u_rect;
+};
+
+shared float s_tile[16*16];
+
+int
+LevelStart(int level)
+{
+	int start = 0;
+	for(int i = 0; i < level; i++)
+		start += (OCCL_W >> i)*(OCCL_H >> i);
+	return start;
+}
+
+// the first pixel with floor(p*texels/size) >= t
+int
+TexelStart(int t, int size, int texels)
+{
+	return (t*size + texels - 1)/texels;
+}
+
+void
+main()
+{
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 lo = ivec2(TexelStart(t.x, u_rect.z, OCCL_W), TexelStart(t.y, u_rect.w, OCCL_H));
+	ivec2 hi = ivec2(TexelStart(t.x + 1, u_rect.z, OCCL_W), TexelStart(t.y + 1, u_rect.w, OCCL_H));
+	hi = max(hi, lo + 1);
+	hi = min(hi, u_rect.zw);
+	lo = min(lo, hi - 1);
+	float far = 0.0;
+	for(int y = lo.y; y < hi.y; y++)
+		for(int x = lo.x; x < hi.x; x++){
+			ivec2 px = u_rect.xy + ivec2(x, y);
+#ifdef MSAA
+			for(int s = 0; s < textureSamples(u_depth); s++)
+				far = max(far, texelFetch(u_depth, px, s).r);
+#else
+			far = max(far, texelFetch(u_depth, px, 0).r);
+#endif
+		}
+	// clip w doesn't depend on x and y
+	vec2 pndc = (vec2(u_rect.xy) + vec2(lo + hi)*0.5)*u_pixelToNdc.xy + u_pixelToNdc.zw;
+	float w = (u_invViewProj * vec4(pndc, far*2.0 - 1.0, 1.0)).w;
+	float dist = far >= 1.0 ? SKY : 1.0/w;
+
+	u_levels[t.y*OCCL_W + t.x] = dist;
+	ivec2 l = ivec2(gl_LocalInvocationID.xy);
+	s_tile[l.y*16 + l.x] = dist;
+	for(int level = 1; level < OCCL_LEVELS; level++){
+		barrier();
+		int step = 1 << level;
+		bool mine = (l.x & (step - 1)) == 0 && (l.y & (step - 1)) == 0;
+		float d = 0.0;
+		if(mine){
+			int h = step >> 1;
+			d = max(max(s_tile[l.y*16 + l.x], s_tile[l.y*16 + l.x + h]),
+			        max(s_tile[(l.y + h)*16 + l.x], s_tile[(l.y + h)*16 + l.x + h]));
+		}
+		barrier();
+		if(mine){
+			s_tile[l.y*16 + l.x] = d;
+			ivec2 p = t >> level;
+			u_levels[LevelStart(level) + p.y*(OCCL_W >> level) + p.x] = d;
+		}
+	}
+}
