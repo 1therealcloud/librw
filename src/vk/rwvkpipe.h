@@ -264,6 +264,9 @@ bool32 sceneInit(const uint32 *code, uint32 size);
 // the header's meshes as a model, its handle, -1 if they can't be: as batchAtomic's, but all meshes drawn. once a
 // frame for each the frame's candidates have, before the dispatch, the dispatch leaves out what wasn't checked
 int32 sceneModel(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen);
+// a handle sceneModel gave before, checked for this dispatch without its atomic: what changed in the atomic's
+// materials since isn't seen until sceneModel checks it again. -1 if the model's gone
+int32 sceneKeepModel(int32 model);
 // an instance's slot, -1 if they're used up. a freed one isn't drawn from the next dispatch
 int32 sceneNewInstance(void);
 void sceneFreeInstance(int32 instance);

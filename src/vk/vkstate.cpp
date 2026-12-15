@@ -3313,6 +3313,18 @@ sceneModel(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 ge
 }
 
 int32
+sceneKeepModel(int32 model)
+{
+	if(scenePipeline == VK_NULL_HANDLE || model < 0)
+		return -1;
+	SceneModelInfo *m = &sceneModels[model & (SCENE_MODELS-1)];
+	if(m->header == nil || !m->ok || (m->gen & SCENE_GEN_MASK) != (uint32)model>>SCENE_MODEL_BITS)
+		return -1;
+	m->stamp = sceneFrame;
+	return model;
+}
+
+int32
 sceneNewInstance(void)
 {
 	if(scenePipeline == VK_NULL_HANDLE)
