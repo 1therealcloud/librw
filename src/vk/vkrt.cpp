@@ -4683,7 +4683,6 @@ static void
 recordOcclusion(VkCommandBuffer cmd, const void *data)
 {
 	const OcclRecord *r = (const OcclRecord*)data;
-	TracyVkZone(tracyCtx, cmd, "occlusion depth");
 	memoryBarrier(cmd, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
 		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipeline);
@@ -4764,7 +4763,15 @@ occlusionCapture(uint32 tag)
 	memcpy(rec.push.pixelToNdc, push.pixelToNdc, sizeof(rec.push.pixelToNdc));
 	memcpy(rec.push.rect, push.rect, sizeof(rec.push.rect));
 	// optimisation: on the stream's worker, the main thread doesn't wait for the draws before it
+#ifdef TRACY_ENABLE
+	// a tracy zone recorded on the worker itself hung the game
+	static const char zoneName[] = "occlusion depth";
+	streamZoneBegin(zoneName, sizeof(zoneName)-1);
+#endif
 	streamCall(recordOcclusion, &rec, sizeof(rec));
+#ifdef TRACY_ENABLE
+	streamZoneEnd();
+#endif
 
 	dirtyCmdState();
 	endDepthReadPass(0);
