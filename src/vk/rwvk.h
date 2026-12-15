@@ -57,11 +57,14 @@ struct OverlayInfo
 	int32 colorFormat;	// VkFormat of the swapchain's images, a new swapchain can change it
 	uint32 numImages;	// of the swapchain
 	uint32 numFrames;	// in flight: what a frame's commands use is free again that many frames later
+	uint32 width, height;	// of the swapchain's images
 };
 void getOverlayInfo(OverlayInfo *info);
 // called by the show of each frame that's presented, inside dynamic rendering of the swapchain image
 // (its colour only, loaded, no depth) with the frame's command buffer. nil for none
 void setOverlayCallback(void (*cb)(VkCommandBuffer cmd));
+// called before that, outside of rendering, for what the overlay draws into its own images
+void setOverlayPrepareCallback(void (*cb)(VkCommandBuffer cmd));
 // the queue to the caller alone, for an overlay's own submits: the device's submits and presents
 // wait until unlockQueue
 void lockQueue(void);

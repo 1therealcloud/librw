@@ -2027,6 +2027,7 @@ applyGamma(VkCommandBuffer cmd)
  */
 
 static void (*overlayCallback)(VkCommandBuffer cmd);
+static void (*overlayPrepareCallback)(VkCommandBuffer cmd);
 
 void
 getOverlayInfo(OverlayInfo *info)
@@ -2040,12 +2041,20 @@ getOverlayInfo(OverlayInfo *info)
 	info->colorFormat = vkGlobals.colorFormat;
 	info->numImages = vkGlobals.numImages;
 	info->numFrames = vkGlobals.numFrames;
+	info->width = vkGlobals.extent.width;
+	info->height = vkGlobals.extent.height;
 }
 
 void
 setOverlayCallback(void (*cb)(VkCommandBuffer cmd))
 {
 	overlayCallback = cb;
+}
+
+void
+setOverlayPrepareCallback(void (*cb)(VkCommandBuffer cmd))
+{
+	overlayPrepareCallback = cb;
 }
 
 void
@@ -2105,6 +2114,8 @@ drawOverlay(VkCommandBuffer cmd)
 	if(overlayCallback == nil)
 		return;
 	ZoneScopedN("vk overlay");
+	if(overlayPrepareCallback)
+		overlayPrepareCallback(cmd);
 	VkImageLayout *layout = &vkGlobals.imageLayouts[vkGlobals.imageIndex];
 	// nothing was drawn this frame, there's nothing to keep
 	VkAttachmentLoadOp load = *layout == VK_IMAGE_LAYOUT_UNDEFINED ?
