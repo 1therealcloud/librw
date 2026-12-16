@@ -181,6 +181,7 @@ closeIm2D(void)
 }
 
 static Im2DVertex tmpprimbuf[3];
+int32 im2dDrawCount;
 
 void
 im2DRenderLine(void *vertices, int32 numVertices, int32 vert1, int32 vert2)
@@ -235,6 +236,7 @@ im2DRenderPrimitive(PrimitiveType primType, void *vertices, int32 numVertices)
 		numVertices*sizeof(Im2DVertex), sizeof(Im2DVertex), &vbase);
 
 	im2DSetup(primType);
+	im2dDrawCount++;
 
 	VkDeviceSize off = 0;
 	streamBindVertexBuffers(0, 1, &vb, &off);
@@ -252,6 +254,7 @@ im2DRenderIndexedPrimitive(PrimitiveType primType,
 		numVertices*sizeof(Im2DVertex), sizeof(Im2DVertex), &vbase);
 
 	im2DSetup(primType);
+	im2dDrawCount++;
 
 	// indices are relative to the first vertex
 	VkDeviceSize off = 0;
