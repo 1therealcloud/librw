@@ -115,6 +115,18 @@ static int32 *texSetBuckets;
 static uint32 numTexSetBuckets;	// power of two
 // bumped when all sets go away, invalidates the sets cached in rasters
 static uint32 texSetEpoch = 1;
+// optimisation: the last sets of more than one texture by their rasters and sampling, without the hashing
+// getTextureSet does. dropTexSets and the epoch invalidate them
+struct TexComboEntry
+{
+	Raster *rasters[NUM_TEXTURE_BINDINGS];
+	uint32 sampling[NUM_TEXTURE_BINDINGS];
+	int32 lodBias;
+	uint32 epoch;
+	VkDescriptorSet set;
+};
+#define TEX_COMBO_SIZE 256
+static TexComboEntry texCombos[TEX_COMBO_SIZE];
 // how many entries reference rasters with this hash, to skip the scan on eviction
 #define RASTER_COUNT_SIZE 4096
 static uint16 rasterCounts[RASTER_COUNT_SIZE];
@@ -1961,6 +1973,12 @@ dropTexSets(Raster *raster)
 	GETVKRASTEREXT(raster)->texSet = VK_NULL_HANDLE;
 	if(rasterCounts[rasterSlot(raster)] == 0)
 		return;
+	for(int32 c = 0; c < TEX_COMBO_SIZE; c++)
+		for(int32 i = 0; i < NUM_TEXTURE_BINDINGS; i++)
+			if(texCombos[c].rasters[i] == raster){
+				texCombos[c].set = VK_NULL_HANDLE;
+				break;
+			}
 	for(uint32 b = 0; b < numTexSetBuckets; b++){
 		int32 *link = &texSetBuckets[b];
 		while(*link >= 0){
@@ -2140,6 +2158,25 @@ flushTextures(void)
 		return;
 	}
 
+	TexComboEntry *combo = nil;
+	uint32 sampling[NUM_TEXTURE_BINDINGS];
+	if(!single){
+		uint32 h = 0;
+		for(int i = 0; i < NUM_TEXTURE_BINDINGS; i++){
+			RwRasterStateCache *s = &dc->rwStateCache.texstage[i];
+			sampling[i] = (uint32)s->filter | (uint32)s->addressingU<<8 | (uint32)s->addressingV<<16 | (uint32)s->maxAniso<<24;
+			h = h*31 + (uint32)((uintptr)s->raster >> 4) + sampling[i];
+		}
+		combo = &texCombos[(h * 2654435761u) >> 24];
+		bool hit = combo->set != VK_NULL_HANDLE && combo->epoch == texSetEpoch && combo->lodBias == texLodBias;
+		for(int i = 0; hit && i < NUM_TEXTURE_BINDINGS; i++)
+			hit = combo->rasters[i] == dc->rwStateCache.texstage[i].raster && combo->sampling[i] == sampling[i];
+		if(hit){
+			bindTextureSet(combo->set);
+			return;
+		}
+	}
+
 	Raster *rasters[NUM_TEXTURE_BINDINGS];
 	VkImageView views[NUM_TEXTURE_BINDINGS];
 	VkSampler samplers[NUM_TEXTURE_BINDINGS];
@@ -2158,6 +2195,13 @@ flushTextures(void)
 		}
 	}
 	VkDescriptorSet set = getTextureSet(rasters, views, samplers);
+	if(combo){
+		memcpy(combo->rasters, rasters, sizeof(combo->rasters));
+		memcpy(combo->sampling, sampling, sizeof(combo->sampling));
+		combo->lodBias = texLodBias;
+		combo->epoch = texSetEpoch;
+		combo->set = set;
+	}
 	if(single){
 		natras->texSet = set;
 		natras->texSetEpoch = texSetEpoch;
