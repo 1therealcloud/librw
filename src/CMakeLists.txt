@@ -135,7 +135,8 @@ if(LIBRW_PLATFORM_VULKAN)
             vk/vkupscale.cpp
     )
 
-    # amd fsr through its signed dlls, loaded at runtime. there are none for linux
+    # amd fsr through its signed dlls, loaded at runtime. there are none for linux. the sdk isn't a submodule,
+    # it builds when FidelityFX-SDK is put in vk/ by hand
     option(LIBRW_AMD_FSR "amd fsr upscaling and frame generation" OFF)
     set(LIBRW_FFX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vk/FidelityFX-SDK/Kits/FidelityFX")
     if(LIBRW_AMD_FSR AND WIN32 AND EXISTS "${LIBRW_FFX_DIR}/api/include/ffx_api.h")
