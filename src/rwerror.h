@@ -11,6 +11,9 @@ Error *getError(Error *e);
 
 #define _ERRORCODE(code, ...) code
 char *dbgsprint(uint32 code, ...);
+// the text of the last RWERROR, kept for the application to show
+void setErrorText(const char *text);
+const char *getErrorText(void);
 
 /* ecode is supposed to be in format "(errorcode, printf-arguments..)" */
 #define RWERROR(ecode) do{          \
@@ -18,7 +21,9 @@ char *dbgsprint(uint32 code, ...);
 	_e.plugin = PLUGIN_ID;      \
 	_e.code = _ERRORCODE ecode; \
 	fprintf(stderr, "%s:%d: ", __FILE__, __LINE__); \
-	fprintf(stderr, "%s\n", rw::dbgsprint ecode);       \
+	const char *_s = rw::dbgsprint ecode; \
+	fprintf(stderr, "%s\n", _s);    \
+	rw::setErrorText(_s);           \
 	rw::setError(&_e);              \
 }while(0)
 

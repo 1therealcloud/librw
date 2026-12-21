@@ -7,6 +7,7 @@
 namespace rw {
 
 static Error error;
+static char errorText[512];
 
 void
 setError(Error *e)
@@ -21,6 +22,18 @@ getError(Error *e)
 	error.plugin = 0;
 	error.code = 0;
 	return e;
+}
+
+void
+setErrorText(const char *text)
+{
+	snprintf(errorText, sizeof(errorText), "%s", text);
+}
+
+const char*
+getErrorText(void)
+{
+	return errorText;
 }
 
 #define ECODE(c, s) s
