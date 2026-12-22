@@ -2594,8 +2594,12 @@ startVulkan(void)
 #endif
 	uint32 numExt;
 	const char *const *exts = SDL_Vulkan_GetInstanceExtensions(&numExt);
-	for(uint32 i = 0; i < numExt; i++)
+	for(uint32 i = 0; i < numExt; i++){
+		// the loader's, moltenvk alone doesn't have it; vk-bootstrap enables it where it's there
+		if(strcmp(exts[i], "VK_KHR_portability_enumeration") == 0)
+			continue;
 		ib.enable_extension(exts[i]);
+	}
 #ifdef _WIN32
 	// VK_EXT_full_screen_exclusive needs it
 	auto sysInfo = vkb::SystemInfo::get_system_info(vkGetInstanceProcAddr);
