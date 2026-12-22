@@ -7,8 +7,12 @@ typedef struct VkPhysicalDevice_T *VkPhysicalDevice;
 typedef struct VkDevice_T *VkDevice;
 typedef struct VkQueue_T *VkQueue;
 typedef struct VkCommandBuffer_T *VkCommandBuffer;
-// non-dispatchable, as vulkan_core.h declares it in 64 bit builds
+// non-dispatchable, a number in 32 bit builds as vulkan_core.h has it
+#if defined(_WIN64) || defined(__LP64__)
 typedef struct VkImage_T *VkImage;
+#else
+typedef uint64_t VkImage;
+#endif
 #endif
 
 namespace rw {
