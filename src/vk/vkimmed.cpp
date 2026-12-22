@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <vector>
 
 #include "../rwbase.h"
 #include "../rwerror.h"
@@ -156,6 +157,28 @@ static VkPrimitiveTopology primTypeMap[] = {
 	VK_PRIMITIVE_TOPOLOGY_POINT_LIST
 };
 
+// metal has no fans, moltenvk makes them of triangles only where the pipeline's own topology is one, ours is dynamic
+#if defined(__APPLE__)
+#define FANS_AS_LISTS
+#endif
+
+#ifdef FANS_AS_LISTS
+static std::vector<uint16> fanIndices;
+
+// a fan of numIndices (of indices, nil for plain vertices) as a triangle list, the provoking vertices stay
+static int32
+fanToList(const uint16 *indices, int32 numIndices)
+{
+	fanIndices.clear();
+	for(int32 i = 1; i+1 < numIndices; i++){
+		fanIndices.push_back(indices ? indices[i] : i);
+		fanIndices.push_back(indices ? indices[i+1] : i+1);
+		fanIndices.push_back(indices ? indices[0] : 0);
+	}
+	return (int32)fanIndices.size();
+}
+#endif
+
 static VkVertexInputBindingDescription im2dBinding = {
 	0, sizeof(Im2DVertex), VK_VERTEX_INPUT_RATE_VERTEX
 };
@@ -231,6 +254,14 @@ im2DSetup(PrimitiveType primType)
 void
 im2DRenderPrimitive(PrimitiveType primType, void *vertices, int32 numVertices)
 {
+#ifdef FANS_AS_LISTS
+	if(primType == PRIMTYPETRIFAN){
+		int32 numIndices = fanToList(nil, numVertices);
+		if(numIndices)
+			im2DRenderIndexedPrimitive(PRIMTYPETRILIST, vertices, numVertices, fanIndices.data(), numIndices);
+		return;
+	}
+#endif
 	uint32 vbase;
 	VkBuffer vb = imRingUpload(&im2DVertexRing, vertices,
 		numVertices*sizeof(Im2DVertex), sizeof(Im2DVertex), &vbase);
@@ -248,6 +279,15 @@ im2DRenderIndexedPrimitive(PrimitiveType primType,
 	void *vertices, int32 numVertices,
 	void *indices, int32 numIndices)
 {
+#ifdef FANS_AS_LISTS
+	if(primType == PRIMTYPETRIFAN){
+		numIndices = fanToList((uint16*)indices, numIndices);
+		if(numIndices == 0)
+			return;
+		indices = fanIndices.data();
+		primType = PRIMTYPETRILIST;
+	}
+#endif
 	uint32 ibase, vbase;
 	VkBuffer ib = imRingUpload(&im2DIndexRing, indices, numIndices*2, 4, &ibase);
 	VkBuffer vb = imRingUpload(&im2DVertexRing, vertices,
@@ -343,6 +383,14 @@ im3DSetup(PrimitiveType primType)
 void
 im3DRenderPrimitive(PrimitiveType primType)
 {
+#ifdef FANS_AS_LISTS
+	if(primType == PRIMTYPETRIFAN){
+		int32 numIndices = fanToList(nil, num3DVertices);
+		if(numIndices)
+			im3DRenderIndexedPrimitive(PRIMTYPETRILIST, fanIndices.data(), numIndices);
+		return;
+	}
+#endif
 	im3DSetup(primType);
 	streamDraw(num3DVertices, 0);
 }
@@ -350,6 +398,15 @@ im3DRenderPrimitive(PrimitiveType primType)
 void
 im3DRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices)
 {
+#ifdef FANS_AS_LISTS
+	if(primType == PRIMTYPETRIFAN){
+		numIndices = fanToList((uint16*)indices, numIndices);
+		if(numIndices == 0)
+			return;
+		indices = fanIndices.data();
+		primType = PRIMTYPETRILIST;
+	}
+#endif
 	uint32 ibase;
 	VkBuffer ib = imRingUpload(&im3DIndexRing, indices, numIndices*2, 4, &ibase);
 
