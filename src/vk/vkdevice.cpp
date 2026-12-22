@@ -2569,8 +2569,18 @@ findQueueFamily(VkPhysicalDevice phys, const std::vector<VkQueueFamilyProperties
 static int
 startVulkan(void)
 {
+#ifdef __APPLE__
+	// moltenvk may be there twice (the sdk's and the app's own), and the surface has to come from ours: sdl's
+	PFN_vkGetInstanceProcAddr getProc = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+	if(getProc == nil){
+		RWERROR((ERR_GENERAL, SDL_GetError()));
+		return 0;
+	}
+	volkInitializeCustom(getProc);
+#else
 	if(!VKCHECK(volkInitialize()))
 		return 0;
+#endif
 
 	// instance
 	vkb::InstanceBuilder ib(vkGetInstanceProcAddr);
