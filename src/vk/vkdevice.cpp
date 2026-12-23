@@ -2544,7 +2544,8 @@ makeVideoModeList(SDL_DisplayID displayIndex, SDL_DisplayID *displays)
 	modes = SDL_GetFullscreenDisplayModes(displays[displayIndex], &num);
 
 	rwFree(vkGlobals.modes);
-	vkGlobals.modes = rwNewT(DisplayMode, num+(currentMode != nil ? 1 : 0), ID_DRIVER | MEMDUR_EVENT);
+	// +1 more: the desktop's mode again as a fullscreen one when sdl lists none
+	vkGlobals.modes = rwNewT(DisplayMode, num+(currentMode != nil ? 2 : 0), ID_DRIVER | MEMDUR_EVENT);
 	vkGlobals.numModes = 0;
 
 	if(currentMode){
@@ -2555,6 +2556,10 @@ makeVideoModeList(SDL_DisplayID displayIndex, SDL_DisplayID *displays)
 
 	for(i = 0; i < num; i++)
 		addVideoMode(modes[i]);
+	// sdl can list no fullscreen modes (wine's display driver still starting, the modes being refreshed):
+	// the desktop's mode is one, without it the game has no fullscreen mode at all and doesn't start
+	if(vkGlobals.numModes <= 1 && currentMode)
+		addVideoMode(currentMode);
 
 	for(i = 0; i < vkGlobals.numModes; i++){
 		depth = SDL_BITSPERPIXEL(vkGlobals.modes[i].mode.format);
