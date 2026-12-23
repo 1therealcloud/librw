@@ -81,9 +81,6 @@ variants = [
 	("cloudsresolve_msaa_frag", "cloudsresolve.frag", ["-DMSAA"]),
 	("cloudsblend_frag", "cloudsblend.frag", []),
 	("cloudshadow_frag", "cloudshadow.frag", []),
-	# the motion vectors and their debug view
-	("motionresolve_frag", "motionresolve.frag", []),
-	("motionresolve_debug_frag", "motionresolve.frag", ["-DDEBUG"]),
 ]
 
 here = os.path.dirname(os.path.abspath(__file__))

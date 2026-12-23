@@ -106,14 +106,10 @@ if(LIBRW_PLATFORM_VULKAN)
             vk/vk.cpp
             vk/vkdevice.cpp
             vk/vkdevice.h
-            vk/vkffx.h
-            vk/vkframegen.cpp
             vk/vkimmed.cpp
             vk/vkimmed.h
             vk/vkmatfx.cpp
             vk/vkmatfx.h
-            vk/vkmotion.cpp
-            vk/vkmotion.h
             vk/vkpipe.cpp
             vk/vkpipe.h
             vk/vkraster.cpp
@@ -132,21 +128,7 @@ if(LIBRW_PLATFORM_VULKAN)
             vk/vkstream.h
             vk/vktarget.cpp
             vk/vktarget.h
-            vk/vkupscale.cpp
     )
-
-    # amd fsr through its signed dlls, loaded at runtime. there are none for linux. the sdk isn't a submodule,
-    # it builds when FidelityFX-SDK is put in vk/ by hand
-    option(LIBRW_AMD_FSR "amd fsr upscaling and frame generation" OFF)
-    set(LIBRW_FFX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vk/FidelityFX-SDK/Kits/FidelityFX")
-    if(LIBRW_AMD_FSR AND WIN32 AND EXISTS "${LIBRW_FFX_DIR}/api/include/ffx_api.h")
-        target_compile_definitions(librw PUBLIC USE_AMD_FSR)
-        # for the exe's build to copy next to it
-        set_target_properties(librw
-            PROPERTIES
-                LIBRW_RUNTIME_FILES "${LIBRW_FFX_DIR}/signedbin/amd_fidelityfx_loader_vk.dll;${LIBRW_FFX_DIR}/signedbin/amd_fidelityfx_upscaler_vk.dll;${LIBRW_FFX_DIR}/signedbin/amd_fidelityfx_framegeneration_vk.dll"
-        )
-    endif()
 
     # volk, vk-bootstrap and vma need a newer c++ than librw
     add_library(librw_vkdeps STATIC

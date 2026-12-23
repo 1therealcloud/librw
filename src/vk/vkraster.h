@@ -46,7 +46,6 @@ struct VkRaster
 	int32 texSetAddressU;
 	int32 texSetAddressV;
 	int32 texSetMaxAniso;
-	int32 texSetLodBias;
 	// the batched draws' sampler for the key it was found for, 0 none yet (vkstate.cpp)
 	uint32 batchSamplerKey;
 	int32 batchSampler;

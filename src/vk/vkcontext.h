@@ -68,8 +68,6 @@ struct PipelineKey {
 	VkFormat depthFormat;
 	uint32 topologyClass;
 	uint32 samples;
-	uint32 motion;	// MotionMode
-	uint32 pad;
 };
 
 struct DrawContext
@@ -98,7 +96,6 @@ struct DrawContext
 	VkDynState curDynState, oldDynState;
 	VkFormat curColorFormat, curDepthFormat;
 	uint32 curSamples;
-	bool32 curMotion;	// the target has the motion attachment
 
 	// current vertex layout
 	VkVertexInputBindingDescription curBindings[MAX_VTX_BINDINGS];

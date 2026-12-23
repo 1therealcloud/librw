@@ -1,8 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "header.frag"
-#define MOTION_FRAG
-#include "motion.glsl"
 
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec2 v_tex0;
@@ -15,5 +13,4 @@ main(void)
 	color.rgb = mix(u_fogColor.rgb, color.rgb, v_fog);
 	DoAlphaTest(color.a);
 	fragColor = color;
-	DoMotion();
 }

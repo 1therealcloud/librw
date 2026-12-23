@@ -1,8 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "header.vert"
-#define MOTION_VERT
-#include "motion.glsl"
 
 layout(location = ATTRIB_POS)	in vec4 in_pos;
 
@@ -15,7 +13,6 @@ main(void)
 {
 	gl_Position = in_pos;
 	gl_Position.xy = gl_Position.xy * u_xform.xy + u_xform.zw;
-	DoNoMotion();
 	v_fog = DoFog(gl_Position.w);
 	gl_Position.xyz *= gl_Position.w;
 	v_color = in_color;

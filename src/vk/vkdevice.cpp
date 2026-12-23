@@ -26,7 +26,6 @@
 #include "vkimmed.h"
 #include "vkpipe.h"
 #include "vkrt.h"
-#include "vkmotion.h"
 #include "vkprofile.h"
 #include "vkstream.h"
 #include <tracy/Tracy.hpp>
@@ -700,50 +699,17 @@ queueSubmit(const VkSubmitInfo2 *si, VkFence fence)
 	return vkQueueSubmit2(vkGlobals.queue, 1, si, fence);
 }
 
-// reflex needs a swapchain made for it, ffx's frame generation one isn't
-static bool32
-latencyOn(void)
-{
-#ifdef USE_AMD_FSR
-	if(frameGenActive())
-		return 0;
-#endif
-	return vkGlobals.lowLatency && vkGlobals.swapchain != VK_NULL_HANDLE;
-}
-
 // reflex's markers go with the present id of their frame. the spec asks no external sync of them,
 // the present thread sets its own
 static void
 setLatencyMarker(VkLatencyMarkerNV marker, uint64 presentId)
 {
-	if(presentId == 0 || !latencyOn())
+	if(!vkGlobals.lowLatency || presentId == 0 || vkGlobals.swapchain == VK_NULL_HANDLE)
 		return;
 	VkSetLatencyMarkerInfoNV mi = { VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV };
 	mi.presentID = presentId;
 	mi.marker = marker;
 	vkSetLatencyMarkerNV(vkGlobals.device, vkGlobals.swapchain, &mi);
-}
-
-static VkResult
-acquireImage(VkSemaphore sem, uint32 *index)
-{
-#ifdef USE_AMD_FSR
-	if(frameGenActive())
-		return frameGenAcquire(sem, index);
-#endif
-	return vkAcquireNextImageKHR(vkGlobals.device, vkGlobals.swapchain, UINT64_MAX, sem, VK_NULL_HANDLE, index);
-}
-
-// with the queue locked
-static VkResult
-presentImage(const VkPresentInfoKHR *pi)
-{
-#ifdef USE_AMD_FSR
-	// ffx presents from its own queue and threads, this queue gets the generation
-	if(frameGenActive())
-		return frameGenPresent(vkGlobals.queue, pi);
-#endif
-	return vkQueuePresentKHR(vkGlobals.queue, pi);
 }
 
 static void
@@ -804,7 +770,7 @@ presentMain(void)
 		{
 			ZoneScopedN("vk present");
 			std::lock_guard<std::mutex> q(queueLock);
-			res = presentImage(&pi);
+			res = vkQueuePresentKHR(vkGlobals.queue, &pi);
 		}
 		setLatencyMarker(VK_LATENCY_MARKER_PRESENT_END_NV, job.presentId);
 		bool32 stale = res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR;
@@ -817,7 +783,8 @@ presentMain(void)
 		if(acquired){
 			ZoneScopedN("vk acquire next");
 			vkWaitForFences(vkGlobals.device, 1, &job.nextFence, VK_TRUE, UINT64_MAX);
-			acquireRes = acquireImage(job.nextSem, &index);
+			acquireRes = vkAcquireNextImageKHR(vkGlobals.device, vkGlobals.swapchain, UINT64_MAX,
+				job.nextSem, VK_NULL_HANDLE, &index);
 		}
 
 		l.lock();
@@ -893,19 +860,10 @@ stopPresentThread(void)
 }
 
 void
-waitPresentDone(void)
-{
-	waitPresent();
-}
-
-void
 deviceWaitIdle(void)
 {
 	waitPresent();
 	std::lock_guard<std::mutex> q(queueLock);
-#ifdef USE_AMD_FSR
-	frameGenWaitPresents();
-#endif
 	vkDeviceWaitIdle(vkGlobals.device);
 }
 
@@ -995,72 +953,6 @@ destroySwapchainResources(void)
 static void destroyGammaTarget(void);
 static void applyLatencySleepMode(void);
 
-#ifdef USE_AMD_FSR
-// ffx makes a swapchain as sc in its place, with frame generation. sc is gone either way
-static bool32
-createFrameGenSwapchain(const vkb::Swapchain &sc)
-{
-	VkSurfaceCapabilitiesKHR caps;
-	if(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGlobals.physDevice, vkGlobals.surface, &caps) != VK_SUCCESS)
-		caps.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-	// as vk-bootstrap made it
-	VkSwapchainCreateInfoKHR ci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
-	ci.surface = vkGlobals.surface;
-	ci.minImageCount = sc.requested_min_image_count;
-	ci.imageFormat = sc.image_format;
-	ci.imageColorSpace = sc.color_space;
-	ci.imageExtent = sc.extent;
-	ci.imageArrayLayers = 1;
-	ci.imageUsage = sc.image_usage_flags;
-	ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	ci.preTransform = caps.currentTransform;
-	ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-	ci.presentMode = sc.present_mode;
-	ci.clipped = VK_TRUE;
-#ifdef _WIN32
-	VkSurfaceFullScreenExclusiveInfoEXT fse = { VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT };
-	fse.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
-	if(fullScreenExclusiveControl)
-		ci.pNext = &fse;
-#endif
-	// the surface takes one swapchain, ffx makes its own
-	vkDestroySwapchainKHR(vkGlobals.device, sc.swapchain, nil);
-	VkSwapchainKHR swapchain;
-	{
-		std::lock_guard<std::mutex> q(queueLock);
-		swapchain = frameGenCreateSwapchain(&ci);
-	}
-	if(swapchain == VK_NULL_HANDLE)
-		return 0;
-
-	uint32 n = 0;
-	frameGenGetImages(&n, nil);
-	vkGlobals.swapchain = swapchain;
-	vkGlobals.colorFormat = sc.image_format;
-	vkGlobals.extent = sc.extent;
-	vkGlobals.numImages = n;
-	vkGlobals.images = rwNewT(VkImage, n, MEMDUR_EVENT | ID_DRIVER);
-	vkGlobals.imageViews = rwNewT(VkImageView, n, MEMDUR_EVENT | ID_DRIVER);
-	vkGlobals.renderSems = rwNewT(VkSemaphore, n, MEMDUR_EVENT | ID_DRIVER);
-	vkGlobals.imageLayouts = rwNewT(VkImageLayout, n, MEMDUR_EVENT | ID_DRIVER);
-	frameGenGetImages(&n, vkGlobals.images);
-	VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	vci.format = sc.image_format;
-	vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	vci.subresourceRange.levelCount = 1;
-	vci.subresourceRange.layerCount = 1;
-	VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-	for(uint32 i = 0; i < n; i++){
-		vci.image = vkGlobals.images[i];
-		vkCreateImageView(vkGlobals.device, &vci, nil, &vkGlobals.imageViews[i]);
-		vkGlobals.imageLayouts[i] = VK_IMAGE_LAYOUT_UNDEFINED;
-		vkCreateSemaphore(vkGlobals.device, &sci, nil, &vkGlobals.renderSems[i]);
-	}
-	return 1;
-}
-#endif
-
 // without vsync as gl's swap interval 0, mailbox is capped at the refresh rate in fullscreen on some drivers.
 // immediate isn't there with some laptops' own present
 static VkPresentModeKHR
@@ -1106,34 +998,16 @@ createSwapchain(void)
 	int w, h;
 	SDL_GetWindowSizeInPixels(vkGlobals.window, &w, &h);
 
-	bool32 frameGen = 0;
-#ifdef USE_AMD_FSR
-	// ffx's goes first, its new one is made from scratch
-	if(frameGenActive()){
-		destroySwapchainResources();
-		destroyGammaTarget();
-		{
-			std::lock_guard<std::mutex> q(queueLock);
-			frameGenDestroySwapchain();
-		}
-		vkGlobals.swapchain = VK_NULL_HANDLE;
-	}
-	frameGen = frameGenWanted();
-#endif
-
 	vkb::SwapchainBuilder builder(vkGlobals.physDevice, vkGlobals.device, vkGlobals.surface,
 		vkGlobals.queueFamily, vkGlobals.queueFamily);
 	VkPresentModeKHR presentMode = choosePresentMode();
 	VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
 		VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-	// the gamma curve's input, not on ffx's swapchain
+	// the gamma curve's input
 	VkSurfaceCapabilitiesKHR caps;
 	bool32 localRead = vkGlobals.localRead &&
 		vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGlobals.physDevice, vkGlobals.surface, &caps) == VK_SUCCESS &&
 		(caps.supportedUsageFlags & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
-#ifdef USE_AMD_FSR
-	localRead = localRead && !frameGen;
-#endif
 	if(localRead)
 		usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 	const VkSurfaceFormatKHR rgba = { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
@@ -1153,10 +1027,10 @@ createSwapchain(void)
 	if(fullScreenExclusiveControl)
 		builder.add_pNext(&fse);
 #endif
-	// reflex works only on swapchains made for it, ffx's can't be
+	// reflex works only on swapchains made for it
 	VkSwapchainLatencyCreateInfoNV lci = { VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV };
 	lci.latencyModeEnable = VK_TRUE;
-	if(vkGlobals.lowLatency && !frameGen)
+	if(vkGlobals.lowLatency)
 		builder.add_pNext(&lci);
 	builder.set_desired_present_mode(presentMode);
 	builder.add_fallback_present_mode(VK_PRESENT_MODE_FIFO_KHR);
@@ -1172,13 +1046,6 @@ createSwapchain(void)
 	if(vkGlobals.swapchain)
 		vkDestroySwapchainKHR(vkGlobals.device, vkGlobals.swapchain, nil);
 	vkGlobals.swapchainLocalRead = localRead;
-#ifdef USE_AMD_FSR
-	if(frameGen){
-		vkGlobals.swapchain = VK_NULL_HANDLE;
-		// without it as before, frameGenWanted is false now
-		return createFrameGenSwapchain(sc) || createSwapchain();
-	}
-#endif
 
 	vkGlobals.swapchain = sc.swapchain;
 	vkGlobals.presentMode = sc.present_mode;
@@ -1329,7 +1196,7 @@ static void
 updateMsaa(void)
 {
 	ZoneScopedN("vk updateMsaa");
-	uint32 n = vkGlobals.msaaBlocked ? 1 : vkGlobals.numSamples;
+	uint32 n = vkGlobals.numSamples;
 	uint32 max = getMaxSamples();
 	if(n > max)
 		n = max;
@@ -1519,11 +1386,6 @@ beginFrame(void)
 	}
 	if(presentRes != VK_SUCCESS)
 		checkResult(presentRes, "vkQueuePresentKHR");
-#ifdef USE_AMD_FSR
-	// frame generation turned on or off: its swapchain is made or goes
-	if(frameGenWanted() != frameGenActive())
-		stale = 1;
-#endif
 
 	int w, h;
 	getSurfaceSize(&w, &h);
@@ -1569,7 +1431,8 @@ beginFrame(void)
 	if(!acquired)
 		waitPresent();
 	while(!acquired && !vkGlobals.minimized){
-		VkResult res = acquireImage(f->acquireSem, &vkGlobals.imageIndex);
+		VkResult res = vkAcquireNextImageKHR(vkGlobals.device, vkGlobals.swapchain, UINT64_MAX,
+			f->acquireSem, VK_NULL_HANDLE, &vkGlobals.imageIndex);
 		if(res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR)
 			break;
 		if(res == VK_ERROR_OUT_OF_DATE_KHR){
@@ -1614,14 +1477,6 @@ beginFrame(void)
 	vkGlobals.acquireWaited = vkGlobals.minimized;
 	beginFrameState();
 	rtNewFrame();
-	motionNewFrame();
-	sceneNewFrame();
-}
-
-void
-blockMultisampling(bool32 block)
-{
-	vkGlobals.msaaBlocked = block;
 }
 
 VkImage
@@ -1957,9 +1812,12 @@ createGammaTarget(void)
 	return 1;
 }
 
-void
-applyGammaTo(VkCommandBuffer cmd, VkImage image, VkImageView view, VkImageLayout *layout)
+// without the local read: the swapchain image is drawn over with the curve of its copy
+static void
+applyGammaCopy(VkCommandBuffer cmd)
 {
+	VkImage image = vkGlobals.images[vkGlobals.imageIndex];
+	VkImageLayout *layout = &vkGlobals.imageLayouts[vkGlobals.imageIndex];
 	// optimisation: the curve is the identity
 	if(gammaExponent == 1.0f || *layout == VK_IMAGE_LAYOUT_UNDEFINED)
 		return;
@@ -1985,7 +1843,7 @@ applyGammaTo(VkCommandBuffer cmd, VkImage image, VkImageView view, VkImageLayout
 	*layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
 	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-	color.imageView = view;
+	color.imageView = vkGlobals.imageViews[vkGlobals.imageIndex];
 	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -2006,14 +1864,14 @@ applyGammaTo(VkCommandBuffer cmd, VkImage image, VkImageView view, VkImageLayout
 	vkCmdEndRendering(cmd);
 }
 
-// the last thing in the frame, the swapchain image is drawn over with the curve of its copy
+// the last thing in the frame, the curve over the swapchain image
 static void
 applyGamma(VkCommandBuffer cmd)
 {
 	uint32 i = vkGlobals.imageIndex;
 	VkImageLayout *layout = &vkGlobals.imageLayouts[i];
 	if(!vkGlobals.swapchainLocalRead){
-		applyGammaTo(cmd, vkGlobals.images[i], vkGlobals.imageViews[i], layout);
+		applyGammaCopy(cmd);
 		return;
 	}
 	if(gammaExponent == 1.0f || *layout == VK_IMAGE_LAYOUT_UNDEFINED)
@@ -2203,7 +2061,7 @@ destroyLatencySem(void)
 static void
 applyLatencySleepMode(void)
 {
-	if(!latencyOn())
+	if(!vkGlobals.lowLatency || vkGlobals.swapchain == VK_NULL_HANDLE)
 		return;
 	VkLatencySleepModeInfoNV mi = { VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV };
 	mi.lowLatencyMode = latencyMode != REFLEX_OFF;
@@ -2235,7 +2093,8 @@ setReflexMode(int32 mode, uint32 intervalUs)
 bool32
 reflexSleep(void)
 {
-	if(!latencyOn() || latencyMode == REFLEX_OFF || latencySem == VK_NULL_HANDLE || vkGlobals.minimized)
+	if(!vkGlobals.lowLatency || latencyMode == REFLEX_OFF || latencySem == VK_NULL_HANDLE ||
+	   vkGlobals.swapchain == VK_NULL_HANDLE || vkGlobals.minimized)
 		return 0;
 	ZoneScopedN("vk reflex sleep");
 	VkLatencySleepInfoNV si = { VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV };
@@ -2273,7 +2132,7 @@ reflexMarker(int32 marker)
 static uint64
 takeLatencyPresentId(void)
 {
-	if(!latencyOn())
+	if(!vkGlobals.lowLatency)
 		return 0;
 	if(latencyFrameId <= latencyPresentId)
 		latencyFrameId = latencyPresentId+1;
@@ -2295,8 +2154,6 @@ showRaster(Raster *raster, uint32 flags)
 #ifdef TRACY_ENABLE
 	streamCloseZones();
 #endif
-	// a scene that wasn't upscaled is shown as it is
-	endScene();
 	endRendering();
 	if(!vkGlobals.minimized){
 		applyGamma(recordCmd());
@@ -2326,15 +2183,9 @@ showRaster(Raster *raster, uint32 flags)
 			SDL_Delay(16);
 		return;
 	}
-	VkImageLayout presentLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-#ifdef USE_AMD_FSR
-	// ffx's swapchain reads its images in compute
-	if(frameGenActive())
-		presentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-#endif
 	transitionImage(f->cmd, vkGlobals.images[vkGlobals.imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
-		vkGlobals.imageLayouts[vkGlobals.imageIndex], presentLayout);
-	vkGlobals.imageLayouts[vkGlobals.imageIndex] = presentLayout;
+		vkGlobals.imageLayouts[vkGlobals.imageIndex], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+	vkGlobals.imageLayouts[vkGlobals.imageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	{
 		ZoneScopedN("vk end cmd");
 		endFrameTime(f);
@@ -2364,12 +2215,6 @@ showRaster(Raster *raster, uint32 flags)
 	j->nextFence = vkGlobals.frames[next].fence;
 	j->nextSem = vkGlobals.frames[next].acquireSem;
 	j->presentId = takeLatencyPresentId();
-#ifdef USE_AMD_FSR
-	if(frameGenActive()){
-		std::lock_guard<std::mutex> q(queueLock);
-		frameGenConfigure();
-	}
-#endif
 	{
 		std::lock_guard<std::mutex> l(presentLock);
 		presentBusy = 1;
@@ -2544,28 +2389,6 @@ findDepthFormat(void)
 	return VK_FORMAT_UNDEFINED;
 }
 
-#ifdef USE_AMD_FSR
-static const uint32 NO_QUEUE_FAMILY = ~0u;
-
-// the first family with all of want, none of avoid and a queue that isn't used
-static uint32
-findQueueFamily(VkPhysicalDevice phys, const std::vector<VkQueueFamilyProperties> &families,
-	const std::vector<uint32> &used, VkQueueFlags want, VkQueueFlags avoid, bool32 present)
-{
-	for(uint32 i = 0; i < (uint32)families.size(); i++){
-		VkQueueFlags flags = families[i].queueFlags;
-		if((flags & want) != want || (flags & avoid) != 0 || used[i] >= families[i].queueCount)
-			continue;
-		VkBool32 canPresent = VK_FALSE;
-		if(present && (vkGetPhysicalDeviceSurfaceSupportKHR(phys, i, vkGlobals.surface, &canPresent) != VK_SUCCESS ||
-		               !canPresent))
-			continue;
-		return i;
-	}
-	return NO_QUEUE_FAMILY;
-}
-#endif
-
 static int
 startVulkan(void)
 {
@@ -2665,13 +2488,6 @@ startVulkan(void)
 		bf.depthBounds = VK_TRUE;
 		vkGlobals.depthBounds = phys.enable_features_if_present(bf);
 	}
-	// the motion attachment isn't blended with the colour
-	vkGlobals.independentBlend = 0;
-	if(avail.independentBlend){
-		VkPhysicalDeviceFeatures ibf = {};
-		ibf.independentBlend = VK_TRUE;
-		vkGlobals.independentBlend = phys.enable_features_if_present(ibf);
-	}
 	// the batched draws where we have it
 	vkGlobals.multiDrawIndirect = 0;
 	if(avail.multiDrawIndirect && avail.drawIndirectFirstInstance){
@@ -2689,18 +2505,6 @@ startVulkan(void)
 	lr.dynamicRenderingLocalRead = VK_TRUE;
 	vkGlobals.localRead = phys.enable_extension_if_present(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) &&
 		phys.enable_extension_features_if_present(lr);
-#ifdef USE_AMD_FSR
-	// fsr picks its fp16 and wave size shaders by what's enabled
-	VkPhysicalDeviceVulkan11Features fsr11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
-	fsr11.storageBuffer16BitAccess = VK_TRUE;
-	phys.enable_extension_features_if_present(fsr11);
-	VkPhysicalDeviceVulkan12Features fsr12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-	fsr12.shaderFloat16 = VK_TRUE;
-	phys.enable_extension_features_if_present(fsr12);
-	VkPhysicalDeviceVulkan13Features fsr13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
-	fsr13.subgroupSizeControl = VK_TRUE;
-	phys.enable_extension_features_if_present(fsr13);
-#endif
 	// vertex layouts out of the pipeline key where we have it
 	VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT };
 	vi.vertexInputDynamicState = VK_TRUE;
@@ -2781,47 +2585,6 @@ startVulkan(void)
 	}
 
 	vkb::DeviceBuilder db(phys);
-#ifdef USE_AMD_FSR
-	// ffx's frame generation swapchain waits on timeline semaphores
-	VkPhysicalDeviceVulkan12Features fgTimeline = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-	fgTimeline.timelineSemaphore = VK_TRUE;
-	vkGlobals.timelineSemaphore = phys.enable_extension_features_if_present(fgTimeline);
-	// and has a present and an image acquire queue of its own: one more of a family than vk-bootstrap's one each
-	std::vector<VkQueueFamilyProperties> families = phys.get_queue_families();
-	std::vector<uint32> used(families.size(), 0);
-	uint32 graphicsFamily = findQueueFamily(phys.physical_device, families, used, VK_QUEUE_GRAPHICS_BIT, 0, 0);
-	if(graphicsFamily != NO_QUEUE_FAMILY)
-		used[graphicsFamily]++;
-	// composition runs on the present queue with graphics and compute, else on ours
-	uint32 presentFamily = findQueueFamily(phys.physical_device, families, used,
-		VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, 0, 1);
-	if(presentFamily == NO_QUEUE_FAMILY)
-		presentFamily = findQueueFamily(phys.physical_device, families, used, VK_QUEUE_TRANSFER_BIT, 0, 1);
-	uint32 presentIndex = 0;
-	if(presentFamily != NO_QUEUE_FAMILY)
-		presentIndex = used[presentFamily]++;
-	// the acquire needs nothing, the least able family
-	static const VkQueueFlags acquireAvoid[] = {
-		VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
-		VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
-		VK_QUEUE_GRAPHICS_BIT,
-		0
-	};
-	uint32 acquireFamily = NO_QUEUE_FAMILY;
-	for(int32 i = 0; i < (int32)nelem(acquireAvoid) && acquireFamily == NO_QUEUE_FAMILY; i++)
-		acquireFamily = findQueueFamily(phys.physical_device, families, used, 0, acquireAvoid[i], 0);
-	uint32 acquireIndex = 0;
-	if(acquireFamily != NO_QUEUE_FAMILY)
-		acquireIndex = used[acquireFamily]++;
-	bool32 fgQueues = graphicsFamily != NO_QUEUE_FAMILY && presentFamily != NO_QUEUE_FAMILY &&
-		acquireFamily != NO_QUEUE_FAMILY;
-	std::vector<vkb::CustomQueueDescription> queues;
-	if(fgQueues){
-		for(uint32 i = 0; i < (uint32)families.size(); i++)
-			queues.emplace_back(i, std::vector<float>(used[i] > 1 ? used[i] : 1, 1.0f));
-		db.custom_queue_setup(queues);
-	}
-#endif
 	auto devRet = db.build();
 	if(!devRet){
 		RWERROR((ERR_GENERAL, devRet.error().message().c_str()));
@@ -2833,16 +2596,6 @@ startVulkan(void)
 	volkLoadDevice(vkGlobals.device);
 	vkGlobals.queue = dev.get_queue(vkb::QueueType::graphics).value();
 	vkGlobals.queueFamily = dev.get_queue_index(vkb::QueueType::graphics).value();
-#ifdef USE_AMD_FSR
-	vkGlobals.fgPresentQueue = VK_NULL_HANDLE;
-	vkGlobals.fgAcquireQueue = VK_NULL_HANDLE;
-	if(fgQueues && graphicsFamily == vkGlobals.queueFamily){
-		vkGetDeviceQueue(vkGlobals.device, presentFamily, presentIndex, &vkGlobals.fgPresentQueue);
-		vkGlobals.fgPresentFamily = presentFamily;
-		vkGetDeviceQueue(vkGlobals.device, acquireFamily, acquireIndex, &vkGlobals.fgAcquireQueue);
-		vkGlobals.fgAcquireFamily = acquireFamily;
-	}
-#endif
 	vkGetPhysicalDeviceProperties(vkGlobals.physDevice, &vkGlobals.props);
 	vkCaps.maxAnisotropy = vkGlobals.props.limits.maxSamplerAnisotropy;
 
@@ -2970,13 +2723,6 @@ stopVulkan(void)
 	vkDestroyFence(vkGlobals.device, vkGlobals.oneTimeFence, nil);
 	destroyLatencySem();
 	vkDestroyCommandPool(vkGlobals.device, vkGlobals.uploadPool, nil);
-#ifdef USE_AMD_FSR
-	if(frameGenActive()){
-		std::lock_guard<std::mutex> q(queueLock);
-		frameGenDestroySwapchain();
-		vkGlobals.swapchain = VK_NULL_HANDLE;
-	}
-#endif
 	vkDestroySwapchainKHR(vkGlobals.device, vkGlobals.swapchain, nil);
 	vkGlobals.swapchain = VK_NULL_HANDLE;
 	// vma asserts on leaks, leave them to the validation layer
@@ -3018,15 +2764,9 @@ termVulkan(void)
 	deviceWaitIdle();
 	for(int i = 0; i < vkGlobals.numFrames; i++)
 		runDeferred(&vkGlobals.frames[i], allDeferred);
-#ifdef USE_AMD_FSR
-	upscaleShutdown();
-	frameGenShutdown();
-#endif
-	closeScene();
 	closeIm3D();
 	closeIm2D();
 	closeGamma();
-	closeMotion();
 	closeState();
 	closeRt();
 	closeTarget();
