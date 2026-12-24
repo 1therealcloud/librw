@@ -94,6 +94,8 @@ struct FrameStats
 void getFrameStats(FrameStats *stats);
 // Set before device creation. The surface must support the requested format.
 void preferRgba8Swapchain(bool32 enabled);
+// the folder of the pipeline cache files, utf-8. Set before device creation, the working folder without it
+void setCacheDir(const char *path);
 const char *getSwapchainFormatName(void);
 
 // a tracy zone over its scope, on the cpu and in the frame's commands, for the game's passes. nothing without

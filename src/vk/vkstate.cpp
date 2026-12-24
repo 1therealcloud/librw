@@ -60,6 +60,7 @@ VkPipelineLayout pipelineLayout;
 uint32 recordSerial = 1;
 static VkDescriptorSetLayout uniformSetLayout, textureSetLayout;
 static VkPipelineCache pipelineCache;
+static char cacheDir[1024];
 
 // members of the User block, ids NUM_UNIFORMS+i
 struct UserUniform
@@ -473,18 +474,66 @@ destroyPipelines(void)
  * pipelines the cache has are made right away, the rest compile on all cores
  */
 
+void
+setCacheDir(const char *path)
+{
+	if(strlen(path) < sizeof(cacheDir))
+		strcpy(cacheDir, path);
+}
+
+// a cache file's path, utf-8
+struct CachePath
+{
+	char path[sizeof(cacheDir) + 32];
+
+	CachePath(const char *name)
+	{
+		snprintf(path, sizeof(path), "%s%s%s", cacheDir, cacheDir[0] ? "/" : "", name);
+	}
+};
+
+static FILE*
+openCacheFile(const char *name, const char *mode)
+{
+	CachePath file(name);
+#ifdef _WIN32
+	// fopen takes the ansi codepage
+	wchar_t wpath[MAX_PATH], wmode[8];
+	if(MultiByteToWideChar(CP_UTF8, 0, file.path, -1, wpath, MAX_PATH) == 0 ||
+	   MultiByteToWideChar(CP_UTF8, 0, mode, -1, wmode, nelem(wmode)) == 0)
+		return nil;
+	return _wfopen(wpath, wmode);
+#else
+	return fopen(file.path, mode);
+#endif
+}
+
+static void
+removeCacheFile(const char *name)
+{
+	CachePath file(name);
+#ifdef _WIN32
+	wchar_t wpath[MAX_PATH];
+	if(MultiByteToWideChar(CP_UTF8, 0, file.path, -1, wpath, MAX_PATH) != 0)
+		_wremove(wpath);
+#else
+	remove(file.path);
+#endif
+}
+
 // rename that replaces an existing file, windows' rename doesn't
 static bool32
-replaceFile(const char *from, const char *to)
+replaceCacheFile(const char *fromName, const char *toName)
 {
+	CachePath from(fromName), to(toName);
 #ifdef _WIN32
 	wchar_t wfrom[MAX_PATH], wto[MAX_PATH];
-	if(MultiByteToWideChar(CP_UTF8, 0, from, -1, wfrom, MAX_PATH) == 0 ||
-	   MultiByteToWideChar(CP_UTF8, 0, to, -1, wto, MAX_PATH) == 0)
+	if(MultiByteToWideChar(CP_UTF8, 0, from.path, -1, wfrom, MAX_PATH) == 0 ||
+	   MultiByteToWideChar(CP_UTF8, 0, to.path, -1, wto, MAX_PATH) == 0)
 		return 0;
 	return MoveFileExW(wfrom, wto, MOVEFILE_REPLACE_EXISTING) != 0;
 #else
-	return rename(from, to) == 0;
+	return rename(from.path, to.path) == 0;
 #endif
 }
 
@@ -596,7 +645,7 @@ openPipelineKeys(void)
 
 	PipelineRecord *recs = nil;
 	int32 numRecs = 0;
-	FILE *f = fopen(PIPELINE_KEYS_FILE, "rb");
+	FILE *f = openCacheFile(PIPELINE_KEYS_FILE, "rb");
 	if(f){
 		PipelineKeysHeader head;
 		if(fread(&head, sizeof(head), 1, f) == 1 && memcmp(&head, &want, sizeof(head)) == 0){
@@ -612,7 +661,7 @@ openPipelineKeys(void)
 		fclose(f);
 	}
 	// rewritten with what was made: drops other devices' records, duplicates and torn writes
-	keysFile = fopen(PIPELINE_KEYS_TMP, "wb");
+	keysFile = openCacheFile(PIPELINE_KEYS_TMP, "wb");
 	if(keysFile)
 		fwrite(&want, sizeof(want), 1, keysFile);
 	// built-in shaders are made now, the application's when it creates them
@@ -639,10 +688,10 @@ openPipelineKeys(void)
 	// a crash before this leaves the old file intact, new pipelines are appended after
 	bool32 ok = fclose(keysFile) == 0;
 	keysFile = nil;
-	if(ok && replaceFile(PIPELINE_KEYS_TMP, PIPELINE_KEYS_FILE))
-		keysFile = fopen(PIPELINE_KEYS_FILE, "ab");
+	if(ok && replaceCacheFile(PIPELINE_KEYS_TMP, PIPELINE_KEYS_FILE))
+		keysFile = openCacheFile(PIPELINE_KEYS_FILE, "ab");
 	else
-		remove(PIPELINE_KEYS_TMP);
+		removeCacheFile(PIPELINE_KEYS_TMP);
 }
 
 void
@@ -676,7 +725,7 @@ loadPipelineCache(void)
 {
 	void *data = nil;
 	size_t size = 0;
-	FILE *f = fopen(PIPELINE_CACHE_FILE, "rb");
+	FILE *f = openCacheFile(PIPELINE_CACHE_FILE, "rb");
 	if(f){
 		fseek(f, 0, SEEK_END);
 		long len = ftell(f);
@@ -716,13 +765,13 @@ savePipelineCache(void)
 	void *data = rwMalloc(size, MEMDUR_FUNCTION | ID_DRIVER);
 	if(vkGetPipelineCacheData(vkGlobals.device, pipelineCache, &size, data) == VK_SUCCESS){
 		// a crash while writing leaves the old file intact
-		FILE *f = fopen(PIPELINE_CACHE_TMP, "wb");
+		FILE *f = openCacheFile(PIPELINE_CACHE_TMP, "wb");
 		if(f){
 			bool32 ok = fwrite(data, 1, size, f) == size;
 			ok = fclose(f) == 0 && ok;
-			ok = ok && replaceFile(PIPELINE_CACHE_TMP, PIPELINE_CACHE_FILE);
+			ok = ok && replaceCacheFile(PIPELINE_CACHE_TMP, PIPELINE_CACHE_FILE);
 			if(!ok)
-				remove(PIPELINE_CACHE_TMP);
+				removeCacheFile(PIPELINE_CACHE_TMP);
 		}
 	}
 	rwFree(data);
