@@ -314,21 +314,20 @@ getLevelSize(Raster *raster, int32 level)
 
 	int w = raster->originalWidth;
 	int h = raster->originalHeight;
-	int s = raster->originalStride;
-	int minDim = natras->isCompressed ? 4 : 1;
 
 	for(i = 0; i < level; i++){
-		if(w > minDim){
+		if(w > 1)
 			w /= 2;
-			s /= 2;
-		}
-		if(h > minDim)
+		if(h > 1)
 			h /= 2;
 	}
-	// halving the stride is wrong for odd widths
-	if(!natras->isCompressed && level > 0)
-		s = w*natras->bpp;
 
+	// whole 4x4 blocks, the size needn't be a multiple of 4
+	if(natras->isCompressed)
+		return (w+3)/4 * ((h+3)/4) * (natras->dxt == 1 ? 8 : 16);
+
+	// halving the stride is wrong for odd widths
+	int s = level > 0 ? w*natras->bpp : raster->originalStride;
 	return s*h;
 }
 
