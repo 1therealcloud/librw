@@ -101,7 +101,9 @@ struct VkGlobals
 
 	VkPhysicalDeviceProperties props;
 	bool32 vertexInputDynamic;	// VK_EXT_vertex_input_dynamic_state
-	// VK_KHR_acceleration_structure, VK_KHR_ray_query and buffer device addresses, see vkrt.h
+	// one array of all textures and buffer device addresses, for the batched draws and the ray queries
+	bool32 bindless;
+	// VK_KHR_acceleration_structure and VK_KHR_ray_query, with bindless, see vkrt.h
 	bool32 rayQuery;
 	bool32 memoryBudget;	// VK_EXT_memory_budget
 	uint32 frameIndex;	// vma's, for its budget

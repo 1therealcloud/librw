@@ -2514,23 +2514,22 @@ startVulkan(void)
 	VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
 	VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
 	VkPhysicalDeviceRayQueryFeaturesKHR rqf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
-	vkGlobals.rayQuery = 0;
-	vkGlobals.drawIndirectCount = 0;
-	if(phys.is_extension_present(rtExts[0]) && phys.is_extension_present(rtExts[1]) &&
-	   phys.is_extension_present(rtExts[2])){
-		VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-		f2.pNext = &f12;
+	bool32 haveRtExts = phys.is_extension_present(rtExts[0]) && phys.is_extension_present(rtExts[1]) &&
+		phys.is_extension_present(rtExts[2]);
+	VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+	features.pNext = &f12;
+	if(haveRtExts){
 		f12.pNext = &asf;
 		asf.pNext = &rqf;
-		vkGetPhysicalDeviceFeatures2(phys.physical_device, &f2);
-		// alpha tested casters sample their textures from one big array
-		vkGlobals.drawIndirectCount = f12.drawIndirectCount;
-		vkGlobals.rayQuery = f12.bufferDeviceAddress && asf.accelerationStructure && rqf.rayQuery &&
-			f12.runtimeDescriptorArray && f12.descriptorBindingPartiallyBound &&
-			f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingUpdateUnusedWhilePending &&
-			f12.shaderSampledImageArrayNonUniformIndexing;
 	}
-	if(vkGlobals.rayQuery){
+	vkGetPhysicalDeviceFeatures2(phys.physical_device, &features);
+	vkGlobals.drawIndirectCount = f12.drawIndirectCount;
+	vkGlobals.bindless = f12.bufferDeviceAddress && f12.runtimeDescriptorArray &&
+		f12.descriptorBindingPartiallyBound && f12.descriptorBindingSampledImageUpdateAfterBind &&
+		f12.descriptorBindingUpdateUnusedWhilePending && f12.shaderSampledImageArrayNonUniformIndexing;
+	// alpha tested casters sample their textures from the array
+	vkGlobals.rayQuery = vkGlobals.bindless && haveRtExts && asf.accelerationStructure && rqf.rayQuery;
+	if(vkGlobals.bindless){
 		// only what is used
 		f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
 		f12.bufferDeviceAddress = VK_TRUE;
@@ -2540,12 +2539,16 @@ startVulkan(void)
 		f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
 		f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
 		f12.drawIndirectCount = vkGlobals.drawIndirectCount;
+		vkGlobals.bindless = phys.enable_extension_features_if_present(f12);
+	}
+	if(!vkGlobals.bindless)
+		vkGlobals.drawIndirectCount = vkGlobals.rayQuery = 0;
+	if(vkGlobals.rayQuery){
 		asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
 		asf.accelerationStructure = VK_TRUE;
 		rqf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
 		rqf.rayQuery = VK_TRUE;
 		vkGlobals.rayQuery = phys.enable_extensions_if_present(nelem(rtExts), rtExts) &&
-			phys.enable_extension_features_if_present(f12) &&
 			phys.enable_extension_features_if_present(asf) &&
 			phys.enable_extension_features_if_present(rqf);
 	}
@@ -2606,7 +2609,7 @@ startVulkan(void)
 	aci.pVulkanFunctions = &vf;
 	// fewer, bigger blocks, so streaming rarely allocates device memory
 	aci.preferredLargeHeapBlockSize = 64*1024*1024;
-	if(vkGlobals.rayQuery)
+	if(vkGlobals.bindless)
 		aci.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 	if(vkGlobals.memoryBudget)
 		aci.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;

@@ -2327,7 +2327,7 @@ flushUniforms(void)
 /*
  * batched draws: a pass's opaque meshes are records in a host buffer and indirect draws, by their vertex input and
  * cull mode, drawn at batchFlush. a record is a mesh's world matrix, material, texture and sampler slots and light
- * set, the shader finds it by its instance. with ray queries and multi draw indirect: their texture array and the
+ * set, the shader finds it by its instance. with multi draw indirect, the textures' array and
  * device addresses
  */
 
@@ -2445,14 +2445,15 @@ destroyBatchBuffer(void)
 bool32
 batchSupported(void)
 {
-	return vkGlobals.rayQuery && vkGlobals.multiDrawIndirect && rtTextureSet() != VK_NULL_HANDLE;
+	return vkGlobals.bindless && vkGlobals.multiDrawIndirect;
 }
 
 // the buffer's made
 static bool32
 batchReady(void)
 {
-	if(!batchSupported())
+	// the set may come later
+	if(!batchSupported() || rtTextureSet() == VK_NULL_HANDLE)
 		return 0;
 	if(batchData == nil){
 		if(batchFailed)
@@ -3865,7 +3866,7 @@ createLayouts(void)
 	linfo.pBindings = tbinds;
 	vkCreateDescriptorSetLayout(vkGlobals.device, &linfo, nil, &textureSetLayout);
 
-	// with ray queries the reflections' sets too
+	// the reflections' set, empty without ray queries, and the textures' array
 	VkDescriptorSetLayout setLayouts[4] = { uniformSetLayout, textureSetLayout };
 	VkPipelineLayoutCreateInfo pinfo = {};
 	pinfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;

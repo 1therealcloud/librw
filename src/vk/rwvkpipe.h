@@ -203,11 +203,11 @@ int32 batchLightSet(bool32 lit);
 // records (the batch shader's) and indirect draws, drawn by group with the batch shader. the tables change by copies
 // at the dispatch, in the queue's order, so the frames in flight keep what they read
 enum {
-	SCENE_INSTANCES = 131072,
+	SCENE_INSTANCES = 32768,
 	SCENE_MODELS = 16384,
 	SCENE_MESHES = 65536,
-	SCENE_DRAWS = 262144,	// a frame's records and draws, the candidates' meshes past it aren't drawn
-	SCENE_CANDIDATES = 65536,	// a dispatch's
+	SCENE_DRAWS = 131072,	// a frame's records and draws, the candidates' meshes past it aren't drawn
+	SCENE_CANDIDATES = 32768,	// a dispatch's
 	SCENE_BUCKETS = 256,	// vertex inputs, a model of another one isn't made
 	SCENE_APP_DATA = 1<<20,	// bytes
 	// an instance's flags: its group's draws are sceneDraw's, the rest are the app's

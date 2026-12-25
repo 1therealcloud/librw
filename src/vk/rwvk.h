@@ -297,7 +297,7 @@ struct OcclusionDepth
 	uint32 tag;
 };
 bool32 occlusionSupported(void);
-// the batched draws (batchBegin in rwvkpipe.h), with ray queries and multi draw indirect
+// the batched draws (batchBegin in rwvkpipe.h), with descriptor indexing, buffer addresses and multi draw indirect
 bool32 batchSupported(void);
 // the gpu culled draws (sceneInit in rwvkpipe.h), with the batched draws and draw indirect count
 bool32 sceneSupported(void);

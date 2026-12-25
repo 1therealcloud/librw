@@ -23,7 +23,7 @@ struct RtBlas;
 
 void registerRtPlugin(void);
 // the reflections' and the textures' set layouts for the render state's pipeline layout, before openRt. writes them
-// to layouts and returns 2, 0 without ray queries. turns the ray queries off if it fails
+// to layouts and returns 2, 0 without the textures' array (bindless). turns it and the ray queries off if it fails
 int32 rtMainSetLayouts(VkDescriptorSetLayout *layouts);
 void rtDestroyLayouts(void);	// after closing the render state
 // binds this frame's reflections' sets with the render state's layout, if it has them

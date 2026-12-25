@@ -1557,9 +1557,30 @@ createRtLayouts(void)
 	sinfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
 	sinfo.bindingCount = 2;
 	sinfo.pBindings = tbinds;
+	// past maxPerSetDescriptors the driver says which ones it can
+	VkDescriptorSetLayoutSupport support = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT };
+	for(;;){
+		vkGetDescriptorSetLayoutSupport(vkGlobals.device, &sinfo, &support);
+		if(support.supported)
+			break;
+		maxTextures /= 2;
+		if(maxTextures == 0)
+			return 0;
+		tbinds[0].descriptorCount = maxTextures;
+	}
 	if(vkCreateDescriptorSetLayout(vkGlobals.device, &sinfo, nil, &textureSetLayout) != VK_SUCCESS){
 		textureSetLayout = VK_NULL_HANDLE;
 		return 0;
+	}
+
+	VkDescriptorSetLayoutCreateInfo rinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	// without ray queries an empty set, the textures' keeps its number
+	if(!vkGlobals.rayQuery){
+		if(vkCreateDescriptorSetLayout(vkGlobals.device, &rinfo, nil, &reflectSetLayout) != VK_SUCCESS){
+			reflectSetLayout = VK_NULL_HANDLE;
+			return 0;
+		}
+		return 1;
 	}
 
 	// the hit textures are sampled with their mips
@@ -1589,7 +1610,6 @@ createRtLayouts(void)
 		binds[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	}
 	binds[REFLECT_BINDING_SAMPLER].pImmutableSamplers = &reflectSampler;
-	VkDescriptorSetLayoutCreateInfo rinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	rinfo.bindingCount = NUM_REFLECT_BINDINGS;
 	rinfo.pBindings = binds;
 	if(vkCreateDescriptorSetLayout(vkGlobals.device, &rinfo, nil, &reflectSetLayout) != VK_SUCCESS){
@@ -1618,12 +1638,14 @@ rtDestroyLayouts(void)
 int32
 rtMainSetLayouts(VkDescriptorSetLayout *layouts)
 {
-	if(!vkGlobals.rayQuery)
+	if(!vkGlobals.bindless)
 		return 0;
 	if(reflectSetLayout == VK_NULL_HANDLE && !createRtLayouts()){
 		rtDestroyLayouts();
-		RWERROR((ERR_GENERAL, "ray tracing setup failed, no ray traced shadows"));
+		if(vkGlobals.rayQuery)
+			RWERROR((ERR_GENERAL, "ray tracing setup failed, no ray traced shadows"));
 		vkGlobals.rayQuery = 0;
+		vkGlobals.bindless = 0;
 		return 0;
 	}
 	layouts[0] = reflectSetLayout;
@@ -1976,8 +1998,12 @@ createShadowLayout(void)
 		shadowSetLayout = VK_NULL_HANDLE;
 		return 0;
 	}
-	if(rays && !createTextureSet())
-		return 0;
+	if(vkGlobals.bindless && !createTextureSet()){
+		if(rays)
+			return 0;
+		// no batched draws, the passes don't need it
+		vkGlobals.bindless = 0;
+	}
 
 	VkDescriptorSetLayout sets[2] = { shadowSetLayout, textureSetLayout };
 	VkPushConstantRange push = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(RtShadowPush) };
@@ -2354,6 +2380,7 @@ openRt(void)
 		}
 		closeRt();
 	}
+	vkGlobals.bindless = 0;
 	RWERROR((ERR_GENERAL, "no passes over the depth, no ambient occlusion"));
 }
 
