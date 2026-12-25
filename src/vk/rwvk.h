@@ -317,6 +317,9 @@ Raster *sceneCopyLevels(void);
 // current camera as it is now, for soft particles: made by the frame's first call, after the opaque scene, the later
 // ones of the frame return it. nil if it can't
 Raster *sceneDistance(void);
+// for a part that's drawn after sceneDistance: the raster it will return, nil if it can't tell. the main thread's, before
+// the part is opened
+Raster *preparePartDistance(void);
 
 // the camera's depth for occlusion culling: each texel the farthest view depth (gl's clip w) of the
 // pixels under it, 10000 for the sky, each level above the farthest of the 2x2 under it, down to 1x1.
@@ -388,8 +391,8 @@ struct Im3DVertex
 	float getU(void) { return this->u; }
 	float getV(void) { return this->v; }
 };
-extern RGBA im3dMaterialColor;
-extern SurfaceProperties im3dSurfaceProps;
+extern thread_local RGBA im3dMaterialColor;
+extern thread_local SurfaceProperties im3dSurfaceProps;
 
 struct Im2DVertex
 {

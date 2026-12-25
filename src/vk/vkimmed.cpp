@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <atomic>
+#include <mutex>
 #include <vector>
 
 #include "../rwbase.h"
@@ -24,8 +26,8 @@
 namespace rw {
 namespace vk {
 
-Shader *im2dOverrideShader;
-Shader *im3dOverrideShader;
+thread_local Shader *im2dOverrideShader;
+thread_local Shader *im3dOverrideShader;
 
 // immediate geometry is appended to per frame host visible ring buffers
 // a full ring is replaced by a bigger one, the old one dies with the frame
@@ -49,6 +51,8 @@ struct ImRing
 };
 static ImRing im2DVertexRing, im2DIndexRing;
 static ImRing im3DVertexRing, im3DIndexRing;
+// the parts' and the main thread's are in the same rings
+static std::mutex ringLock;
 
 // the layouts never change, hashed once instead of at every draw
 static VertexLayout im2dLayout, im3dLayout;
@@ -124,6 +128,10 @@ static VkBuffer
 imRingUpload(ImRing *ring, void *data, uint32 len, uint32 align, uint32 *offset)
 {
 	int f = vkGlobals.frame;
+	VkBuffer buffer;
+	uint8 *dst;
+	{
+	std::lock_guard<std::mutex> l(ringLock);
 	if(ring->frame != f){
 		ring->frame = f;
 		ring->offset = 0;
@@ -141,10 +149,14 @@ imRingUpload(ImRing *ring, void *data, uint32 len, uint32 align, uint32 *offset)
 		off = 0;
 	}
 	ring->offset = off + len;
-	if(len)
-		memcpy(b->data + off, data, len);
+	buffer = b->buffer;
+	dst = b->data + off;
 	*offset = off;
-	return b->buffer;
+	}
+	// a buffer that's replaced meanwhile lives as long as the frame
+	if(len)
+		memcpy(dst, data, len);
+	return buffer;
 }
 
 static VkPrimitiveTopology primTypeMap[] = {
@@ -163,7 +175,7 @@ static VkPrimitiveTopology primTypeMap[] = {
 #endif
 
 #ifdef FANS_AS_LISTS
-static std::vector<uint16> fanIndices;
+static thread_local std::vector<uint16> fanIndices;
 
 // a fan of numIndices (of indices, nil for plain vertices) as a triangle list, the provoking vertices stay
 static int32
@@ -203,8 +215,8 @@ closeIm2D(void)
 	imRingClose(&im2DVertexRing);
 }
 
-static Im2DVertex tmpprimbuf[3];
-int32 im2dDrawCount;
+static thread_local Im2DVertex tmpprimbuf[3];
+std::atomic<int32> im2dDrawCount;
 
 void
 im2DRenderLine(void *vertices, int32 numVertices, int32 vert1, int32 vert2)
@@ -230,7 +242,7 @@ im2DSetXform(void)
 {
 	float32 xform[4];
 	Camera *cam;
-	cam = (Camera*)engine->currentCamera;
+	cam = currentCamera();
 	// gl clip space as gl3, the shader converts to vulkan's
 	xform[0] = 2.0f/cam->frameBuffer->width;
 	xform[1] = -2.0f/cam->frameBuffer->height;
@@ -267,7 +279,7 @@ im2DRenderPrimitive(PrimitiveType primType, void *vertices, int32 numVertices)
 		numVertices*sizeof(Im2DVertex), sizeof(Im2DVertex), &vbase);
 
 	im2DSetup(primType);
-	im2dDrawCount++;
+	im2dDrawCount.fetch_add(1, std::memory_order_relaxed);
 
 	VkDeviceSize off = 0;
 	streamBindVertexBuffers(0, 1, &vb, &off);
@@ -294,7 +306,7 @@ im2DRenderIndexedPrimitive(PrimitiveType primType,
 		numVertices*sizeof(Im2DVertex), sizeof(Im2DVertex), &vbase);
 
 	im2DSetup(primType);
-	im2dDrawCount++;
+	im2dDrawCount.fetch_add(1, std::memory_order_relaxed);
 
 	// indices are relative to the first vertex
 	VkDeviceSize off = 0;
@@ -314,11 +326,12 @@ static VkVertexInputAttributeDescription im3dAttribs[4] = {
 	{ ATTRIB_COLOR,      0, VK_FORMAT_R8G8B8A8_UNORM,   offsetof(Im3DVertex, r) },
 	{ ATTRIB_TEXCOORDS0, 0, VK_FORMAT_R32G32_SFLOAT,    offsetof(Im3DVertex, u) },
 };
-static int32 num3DVertices;
-static uint32 im3DFlags;	// flags of the last im3DTransform
-static int32 im3DShader;
-static VkBuffer im3DVb;
-static uint32 im3DVbase;
+// the last im3DTransform's
+static thread_local int32 num3DVertices;
+static thread_local uint32 im3DFlags;
+static thread_local int32 im3DShader;
+static thread_local VkBuffer im3DVb;
+static thread_local uint32 im3DVbase;
 
 void
 openIm3D(void)
@@ -336,14 +349,14 @@ closeIm3D(void)
 }
 
 // settable by user - TOOD: make this less shit
-RGBA im3dMaterialColor = { 255, 255, 255, 255 };
-SurfaceProperties im3dSurfaceProps = { 1.0f, 1.0f, 1.0f };
+thread_local RGBA im3dMaterialColor = { 255, 255, 255, 255 };
+thread_local SurfaceProperties im3dSurfaceProps = { 1.0f, 1.0f, 1.0f };
 
 void
 im3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
 {
 	if(world == nil){
-		static Matrix ident;
+		static thread_local Matrix ident;
 		ident.setIdentity();
 		world = &ident;
 	}

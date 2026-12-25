@@ -518,6 +518,7 @@ static bool32 levelsFailed;	// not tried again until the passes open again
 static Raster *distRaster;
 static uint32 distSerial;
 static Camera *distCam;
+static int32 distFbWidth, distFbHeight;
 static void closeSceneLevels(void);
 static void closeOcclusion(void);
 static void occlusionNewFrame(void);
@@ -4612,6 +4613,20 @@ sceneDistance(void)
 		return nil;
 	distSerial = frameSerial;
 	distCam = cam;
+	distFbWidth = cam->frameBuffer->width;
+	distFbHeight = cam->frameBuffer->height;
+	return distRaster;
+}
+
+Raster*
+preparePartDistance(void)
+{
+	// it's the last one's while the camera draws as big, a new one would be another image
+	Camera *cam = (Camera*)engine->currentCamera;
+	if(distRaster == nil || cam == nil || distCam != cam ||
+	   distFbWidth != cam->frameBuffer->width || distFbHeight != cam->frameBuffer->height)
+		return nil;
+	preparePartRaster(distRaster);
 	return distRaster;
 }
 

@@ -1369,7 +1369,7 @@ beginFrame(void)
 	if(vkGlobals.frameStarted)
 		return;
 	ZoneScopedN("vk beginFrame");
-	TracyPlot("im2d draws", (int64_t)im2dDrawCount);
+	TracyPlot("im2d draws", (int64_t)im2dDrawCount.load());
 	im2dDrawCount = 0;
 
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];

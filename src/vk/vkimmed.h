@@ -2,7 +2,7 @@ namespace rw {
 namespace vk {
 
 // im2d draws this frame, a tracy plot
-extern int32 im2dDrawCount;
+extern std::atomic<int32> im2dDrawCount;
 
 void openIm2D(void);
 void closeIm2D(void);
