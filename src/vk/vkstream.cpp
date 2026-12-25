@@ -27,6 +27,10 @@
 #include "vkdevice.h"
 #include "vkshader.h"
 #include "vkstream.h"
+#include "vkraster.h"
+#include "vkstate.h"
+#include "vkcontext.h"
+#include "vktarget.h"
 #include "vkprofile.h"
 #include <tracy/Tracy.hpp>
 
@@ -58,7 +62,9 @@ enum {
 	OP_CLEAR,
 	OP_ZONE_BEGIN,
 	OP_ZONE_END,
-	OP_CALL
+	OP_CALL,
+	OP_PART,
+	OP_NEXT_CMD
 };
 
 struct Packet
@@ -158,6 +164,24 @@ struct ZonePacket : Packet
 	size_t len;
 };
 
+// commands another thread queues, the worker records them where the main thread has put the part
+struct StreamPart
+{
+	uint8 *data;
+	uint32 size, maxSize;
+	std::atomic<bool> done;	// all queued, the worker may take it
+};
+
+struct PartPacket : Packet
+{
+	StreamPart *part;
+};
+
+struct NextCmdPacket : Packet
+{
+	VkCommandBuffer cmd;
+};
+
 static uint8 *ring;
 // positions only grow, the ring wraps them
 static uint64 writePos;	// main thread's
@@ -170,6 +194,26 @@ static std::condition_variable sleepCond;
 static std::thread worker;
 static bool quit;
 static bool streaming;
+static uint64 partPos;	// main thread's, after the last part put
+
+/*
+ * the frame's command buffers. mostly one, the worker's. when the main thread has to record itself and a part before
+ * isn't queued yet it doesn't wait: it takes a buffer of its own and the worker goes on in another one after it,
+ * they're submitted in this order. each thread records from its own pool
+ */
+
+struct FrameCmds
+{
+	VkCommandPool pool, directPool;
+	VkCommandBuffer cmds[MAX_CMD_SPLITS], directCmds[MAX_CMD_SPLITS];
+	bool used;	// to be reset
+};
+static FrameCmds frameCmds[VK_MAX_FRAMES];
+static VkCommandBuffer firstCmd;	// the frame's own
+static VkCommandBuffer workerCmd;	// the worker's current one, the main thread's when nothing is queued
+static uint32 numSplits;
+static uint64 directPos;	// where vkGlobals.cmd is the main thread's own while nothing is queued after, 0 for nowhere
+static bool directOpen;
 
 #ifdef TRACY_ENABLE
 // the open gpu zones, the worker's while streaming
@@ -323,6 +367,32 @@ execute(VkCommandBuffer cmd, const Packet *p)
 }
 
 static void
+beginCmd(VkCommandBuffer cmd)
+{
+	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(cmd, &bi);
+}
+
+static void
+executePart(VkCommandBuffer cmd, StreamPart *part)
+{
+	for(int spin = 0; spin < STREAM_SPIN && !part->done.load(std::memory_order_acquire); spin++)
+		cpuRelax();
+	if(!part->done.load(std::memory_order_acquire)){
+		std::unique_lock<std::mutex> l(sleepLock);
+		sleeping.store(true);
+		sleepCond.wait(l, [&]{ return part->done.load(); });
+		sleeping.store(false);
+	}
+	for(uint32 pos = 0; pos < part->size;){
+		const Packet *p = (const Packet*)(part->data + pos);
+		execute(cmd, p);
+		pos += p->size;
+	}
+}
+
+static void
 workerMain(void)
 {
 #ifdef TRACY_ENABLE
@@ -347,16 +417,23 @@ workerMain(void)
 				continue;
 			}
 		}
-		// the command buffer only changes while nothing is queued
-		VkCommandBuffer cmd = vkGlobals.cmd;
+		VkCommandBuffer cmd = workerCmd;
 		{
 			ZoneScopedN("vk record");
 			while(pos != end){
 				const Packet *p = (const Packet*)(ring + pos%STREAM_SIZE);
-				execute(cmd, p);
+				if(p->op == OP_PART)
+					executePart(cmd, ((const PartPacket*)p)->part);
+				else if(p->op == OP_NEXT_CMD){
+					vkEndCommandBuffer(cmd);
+					cmd = ((const NextCmdPacket*)p)->cmd;
+					beginCmd(cmd);
+				}else
+					execute(cmd, p);
 				pos += p->size;
 			}
 		}
+		workerCmd = cmd;
 		donePos.store(pos, std::memory_order_release);
 	}
 }
@@ -376,6 +453,17 @@ publish(void)
 static void*
 allocPacket(uint32 op, uint32 size)
 {
+	if(StreamPart *part = dc->stream){
+		if(part->size + size > part->maxSize){
+			while(part->size + size > part->maxSize)
+				part->maxSize = part->maxSize ? part->maxSize*2 : 64*1024;
+			part->data = (uint8*)realloc(part->data, part->maxSize);
+		}
+		Packet *p = (Packet*)(part->data + part->size);
+		p->op = op;
+		p->size = size;
+		return p;
+	}
 	uint32 off = (uint32)(writePos % STREAM_SIZE);
 	uint32 skip = off + size > STREAM_SIZE ? STREAM_SIZE - off : 0;
 	if(writePos + skip + size - donePos.load(std::memory_order_acquire) > STREAM_SIZE){
@@ -400,6 +488,10 @@ allocPacket(uint32 op, uint32 size)
 static void
 commit(const void *p)
 {
+	if(dc->stream){
+		dc->stream->size += ((const Packet*)p)->size;
+		return;
+	}
 	writePos += ((const Packet*)p)->size;
 	if(writePos - publishedPos >= STREAM_PUBLISH)
 		publish();
@@ -414,6 +506,7 @@ openStream(void)
 		return;
 	ring = (uint8*)malloc(STREAM_SIZE);
 	writePos = publishedPos = 0;
+	partPos = directPos = 0;
 	handedPos.store(0);
 	donePos.store(0);
 	sleeping.store(false);
@@ -439,17 +532,174 @@ closeStream(void)
 	streaming = false;
 }
 
+static void
+closeDirectCmd(void)
+{
+	if(directOpen)
+		vkEndCommandBuffer(vkGlobals.cmd);
+	directOpen = false;
+}
+
+// waits for everything queued, the worker's command buffer is the main thread's until more is
+static void
+waitStream(void)
+{
+	if(donePos.load(std::memory_order_acquire) == writePos)
+		return;
+	ZoneScopedN("vk stream wait");
+	if(publishedPos != writePos)
+		publish();
+	while(donePos.load(std::memory_order_acquire) != writePos)
+		cpuRelax();
+}
+
+// a command buffer of the main thread's own after what's queued, nil when there's none left
+static VkCommandBuffer
+splitCmd(void)
+{
+#ifdef TRACY_ENABLE
+	// its open zones end in the command buffer they began in
+	return VK_NULL_HANDLE;
+#else
+	if(numSplits >= MAX_CMD_SPLITS)
+		return VK_NULL_HANDLE;
+	FrameCmds *f = &frameCmds[vkGlobals.frame];
+	if(f->pool == VK_NULL_HANDLE){
+		// all at once, the pool is the worker's after the first
+		VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+		pci.queueFamilyIndex = vkGlobals.queueFamily;
+		pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+		vkCreateCommandPool(vkGlobals.device, &pci, nil, &f->pool);
+		vkCreateCommandPool(vkGlobals.device, &pci, nil, &f->directPool);
+		VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+		ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		ai.commandBufferCount = MAX_CMD_SPLITS;
+		ai.commandPool = f->pool;
+		vkAllocateCommandBuffers(vkGlobals.device, &ai, f->cmds);
+		ai.commandPool = f->directPool;
+		vkAllocateCommandBuffers(vkGlobals.device, &ai, f->directCmds);
+	}
+	f->used = true;
+	closeDirectCmd();
+	NextCmdPacket *p = (NextCmdPacket*)allocPacket(OP_NEXT_CMD, ALIGN8(sizeof(NextCmdPacket)));
+	p->cmd = f->cmds[numSplits];
+	commit(p);
+	publish();
+	VkCommandBuffer cmd = f->directCmds[numSplits++];
+	beginCmd(cmd);
+	directOpen = true;
+	directPos = writePos;
+	return cmd;
+#endif
+}
+
 VkCommandBuffer
 recordCmd(void)
 {
-	if(streaming && donePos.load(std::memory_order_acquire) != writePos){
-		ZoneScopedN("vk stream wait");
-		if(publishedPos != writePos)
-			publish();
-		while(donePos.load(std::memory_order_acquire) != writePos)
-			cpuRelax();
+	assert(dc->stream == nil);
+	if(!streaming || (directPos && directPos == writePos))
+		return vkGlobals.cmd;
+	if(donePos.load(std::memory_order_acquire) < partPos && !inRendering())
+		if(VkCommandBuffer cmd = splitCmd()){
+			vkGlobals.cmd = cmd;
+			return cmd;
+		}
+	waitStream();
+	closeDirectCmd();
+	return vkGlobals.cmd = workerCmd;
+}
+
+void
+streamBeginCmd(VkCommandBuffer cmd)
+{
+	FrameCmds *f = &frameCmds[vkGlobals.frame];
+	if(f->used){
+		f->used = false;
+		vkResetCommandPool(vkGlobals.device, f->pool, 0);
+		vkResetCommandPool(vkGlobals.device, f->directPool, 0);
 	}
-	return vkGlobals.cmd;
+	beginCmd(cmd);
+	numSplits = 0;
+	directPos = 0;
+	vkGlobals.cmd = firstCmd = workerCmd = cmd;
+}
+
+VkCommandBuffer
+streamFinishCmd(void)
+{
+	if(streaming)
+		waitStream();
+	closeDirectCmd();
+	directPos = 0;
+	return vkGlobals.cmd = workerCmd;
+}
+
+uint32
+streamGetCmds(VkCommandBufferSubmitInfo *cbi)
+{
+	FrameCmds *f = &frameCmds[vkGlobals.frame];
+	uint32 n = 0;
+	for(uint32 i = 0; i < 1 + 2*numSplits; i++){
+		cbi[n] = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
+		cbi[n++].commandBuffer = i == 0 ? firstCmd : i & 1 ? f->directCmds[i/2] : f->cmds[i/2-1];
+	}
+	return n;
+}
+
+void
+streamDestroyCmds(void)
+{
+	for(int i = 0; i < VK_MAX_FRAMES; i++){
+		vkDestroyCommandPool(vkGlobals.device, frameCmds[i].pool, nil);
+		vkDestroyCommandPool(vkGlobals.device, frameCmds[i].directPool, nil);
+		frameCmds[i] = {};
+	}
+	numSplits = 0;
+}
+
+/*
+ * parts
+ */
+
+StreamPart*
+streamCreatePart(void)
+{
+	StreamPart *part = new StreamPart;
+	part->data = nil;
+	part->size = part->maxSize = 0;
+	part->done.store(false);
+	return part;
+}
+
+void
+streamDestroyPart(StreamPart *part)
+{
+	free(part->data);
+	delete part;
+}
+
+bool32
+streamPutPart(StreamPart *part)
+{
+	if(!streaming)
+		return 0;
+	part->size = 0;
+	part->done.store(false);
+	PartPacket *p = (PartPacket*)allocPacket(OP_PART, ALIGN8(sizeof(PartPacket)));
+	p->part = part;
+	commit(p);
+	partPos = writePos;
+	return 1;
+}
+
+void
+streamPartDone(StreamPart *part)
+{
+	part->done.store(true, std::memory_order_seq_cst);
+	if(sleeping.load(std::memory_order_seq_cst)){
+		std::lock_guard<std::mutex> l(sleepLock);
+		sleepCond.notify_one();
+	}
 }
 
 #ifdef TRACY_ENABLE

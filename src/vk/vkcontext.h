@@ -70,8 +70,18 @@ struct PipelineKey {
 	uint32 samples;
 };
 
+struct StreamPart;
+struct UniformRings;
+struct TexComboEntry;
+
 struct DrawContext
 {
+	// a part's, nil for the main thread's
+	StreamPart *stream;
+	VkCommandBuffer partCmd;	// stands for the one it's recorded into, that isn't known yet
+	UniformRings *uniforms;
+	TexComboEntry *texCombos;
+
 	// vkstate.cpp
 	RwStateCache rwStateCache;
 	int32 alphaFunc;

@@ -92,6 +92,19 @@ struct FrameStats
 	uint32 numImages;
 };
 void getFrameStats(FrameStats *stats);
+
+// a part of the frame's draws that another thread builds while the main one goes on after it. the main thread puts it
+// where its draws belong, with the render states set there. it's in the camera's rendering then: no camera update,
+// render target or im2d and im3d in it, only what render cbs do. its textures are given to preparePartRaster and its
+// geometry is instanced before, and nothing of it is destroyed or changed until endPart
+struct DrawPart;
+// nil when there can't be one, the draws are done at once then. each has to be built, showing the frame waits for it
+DrawPart *queuePart(void);
+void preparePartRaster(Raster *raster);
+// around its draws on the thread that builds it, SetRenderState and the rest are the part's own there
+void beginPart(DrawPart *part);
+void endPart(DrawPart *part);
+
 // Set before device creation. The surface must support the requested format.
 void preferRgba8Swapchain(bool32 enabled);
 // the folder of the pipeline cache files, utf-8. Set before device creation, the working folder without it

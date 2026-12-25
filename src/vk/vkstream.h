@@ -8,7 +8,26 @@ namespace vk {
 void openStream(void);
 void closeStream(void);
 // the frame's command buffer once everything queued is in it
+// or, before a part that isn't, one of its own that's submitted after it. valid until something is queued
 VkCommandBuffer recordCmd(void);
+
+// how often a frame can go on in another command buffer, it waits after that
+#define MAX_CMD_SPLITS 8
+#define MAX_FRAME_CMDS (1 + 2*MAX_CMD_SPLITS)
+// starts the frame's recording, or restarts it after a submit that was waited for
+void streamBeginCmd(VkCommandBuffer cmd);
+// waits for everything, returns the frame's last command buffer. the ones before it are ended, it isn't
+VkCommandBuffer streamFinishCmd(void);
+// the frame's command buffers for the submit, returns how many
+uint32 streamGetCmds(VkCommandBufferSubmitInfo *cbi);
+void streamDestroyCmds(void);
+
+// a place in the queue for commands that another thread queues meanwhile, with the part as its DrawContext's stream
+struct StreamPart;
+StreamPart *streamCreatePart(void);
+void streamDestroyPart(StreamPart *part);
+bool32 streamPutPart(StreamPart *part);	// by the main thread. false when nothing is queued but recorded at once
+void streamPartDone(StreamPart *part);	// by the other one, it's all queued
 
 #ifdef TRACY_ENABLE
 // tracy gpu zones in the queue's order, the worker opens and closes them. only around queued commands, the name has

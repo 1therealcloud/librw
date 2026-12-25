@@ -30,6 +30,7 @@
 #include "vktarget.h"
 #include "vkrt.h"
 #include "vkprofile.h"
+#include <mutex>
 #include <tracy/Tracy.hpp>
 
 #define PLUGIN_ID 0
@@ -49,6 +50,7 @@ static const float32 ALPHA_HALF_STEP = 0.5f/255.0f;
 #define PIPELINE_KEYS_VERSION 5
 #define PIPELINE_SAVE_FRAMES 600	// save a changed cache at most this often
 #define UNIFORM_RING_SIZE (16*1024*1024)	// initial size per frame, grows
+#define PART_UNIFORM_RING_SIZE (512*1024)
 #define SETS_PER_POOL 4096
 #define PIPELINE_MAP_SIZE 8192	// 4096 pipelines before it grows
 
@@ -89,10 +91,13 @@ struct UniformRing {
 	VkDescriptorPool pool;	// holds just the set
 	VkDescriptorSet set;
 };
-static UniformRing rings[VK_MAX_FRAMES];
+// a context's, the parts have their own
+struct UniformRings {
+	UniformRing rings[VK_MAX_FRAMES];
+	uint32 pos;
+};
+static UniformRings mainUniforms;
 static uint32 ringAlign;
-static uint32 ringPos;
-static uint32 ringHighWater;	// of the last frame
 
 /*
  * texture descriptor sets, cached per (view, sampler) of both stages
@@ -124,7 +129,7 @@ struct TexComboEntry
 	VkDescriptorSet set;
 };
 #define TEX_COMBO_SIZE 256
-static TexComboEntry texCombos[TEX_COMBO_SIZE];
+static TexComboEntry mainTexCombos[TEX_COMBO_SIZE];
 // how many entries reference rasters with this hash, to skip the scan on eviction
 #define RASTER_COUNT_SIZE 4096
 static uint16 rasterCounts[RASTER_COUNT_SIZE];
@@ -134,6 +139,24 @@ static int32 texPoolUsed;	// sets allocated from the last pool
 static VkDescriptorPool spareTexPool;	// made in beginFrameState before the last one runs out
 static VkDescriptorSet *freeSets;	// dropped sets that are safe to rewrite
 static int32 numFreeSets, maxFreeSets;
+
+// for the texture sets, the samplers and the pipelines, the parts' threads look them up too
+static std::mutex cacheLock;
+
+/*
+ * parts of the frame's draws that other threads build
+ */
+
+struct DrawPart
+{
+	DrawContext context;
+	DrawContext *prev;	// of the thread that builds it
+	UniformRings uniforms;
+	TexComboEntry texCombos[TEX_COMBO_SIZE];
+};
+#define MAX_DRAW_PARTS 32
+static DrawPart *parts[MAX_DRAW_PARTS];
+static int32 numParts;	// queued this frame
 
 // what reads the uniforms and push constants, the pn triangles' stages with tessellation
 static VkShaderStageFlags
@@ -425,6 +448,7 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 static VkPipeline
 getPipeline(const PipelineKey *key)
 {
+	std::lock_guard<std::mutex> l(cacheLock);
 	if((numPipelines+1)*2 > pipelineMapSize)
 		growPipelineMap();
 	PipelineEntry *e = findPipelineEntry(key);
@@ -788,8 +812,10 @@ struct SamplerEntry {
 	VkSampler sampler;
 	uint32 batchEpoch;	// the rt texture set's it was written to for the batched draws, 0 not yet
 };
-static SamplerEntry *samplers;
-static int32 numSamplers, maxSamplers;
+// never moved, the batched draws read it while a part may add one
+#define MAX_SAMPLERS 1024
+static SamplerEntry samplers[MAX_SAMPLERS];
+static int32 numSamplers;
 
 static VkSamplerAddressMode addressConvMap[] = {
 	VK_SAMPLER_ADDRESS_MODE_REPEAT,	// actually invalid
@@ -810,10 +836,13 @@ findSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32
 	if(maxAniso > 255) maxAniso = 255;
 	uint32 key = filter | addressU<<4 | addressV<<8 | maxAniso<<12 | (mipmaps ? 1 : 0)<<20;
 
+	std::lock_guard<std::mutex> l(cacheLock);
 	for(int32 i = 0; i < numSamplers; i++)
 		if(samplers[i].key == key)
 			return i;
 
+	if(numSamplers >= MAX_SAMPLERS)
+		return 0;
 	VkSamplerCreateInfo info = {};
 	info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
 	// odd filters are nearest, even ones linear: NEAREST LINEAR MIPNEAREST MIPLINEAR LINEARMIPNEAREST LINEARMIPLINEAR
@@ -833,10 +862,6 @@ findSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32
 	VkSampler sampler = VK_NULL_HANDLE;
 	vkCreateSampler(vkGlobals.device, &info, nil, &sampler);
 	// cached texture sets use it, so it has to live until shutdown
-	if(numSamplers >= maxSamplers){
-		maxSamplers = maxSamplers ? maxSamplers*2 : 64;
-		samplers = rwResizeT(SamplerEntry, samplers, maxSamplers, MEMDUR_EVENT | ID_DRIVER);
-	}
 	samplers[numSamplers].key = key;
 	samplers[numSamplers].sampler = sampler;
 	samplers[numSamplers].batchEpoch = 0;
@@ -846,7 +871,6 @@ findSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32
 VkSampler
 getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 mipmaps)
 {
-	// it may grow the cache
 	int32 i = findSampler(filter, addressU, addressV, maxAniso, mipmaps);
 	return samplers[i].sampler;
 }
@@ -1413,9 +1437,10 @@ VkBuffer getZeroBuffer(void) { return zeroBuffer; }
 static void
 checkCommandBuffer(void)
 {
-	if(dc->lastCmd == vkGlobals.cmd)
+	VkCommandBuffer cmd = dc->stream ? dc->partCmd : vkGlobals.cmd;
+	if(dc->lastCmd == cmd)
 		return;
-	dc->lastCmd = vkGlobals.cmd;
+	dc->lastCmd = cmd;
 	dc->boundPipeline = VK_NULL_HANDLE;
 	VkDeviceSize zeroOffset = 0;
 	streamBindVertexBuffers(ZERO_BINDING, 1, &zeroBuffer, &zeroOffset);
@@ -1535,7 +1560,8 @@ bindPipeline(int shader)
 {
 	dc->curFrameStats.numDraws++;
 	checkCommandBuffer();
-	if(!inRendering())
+	// a part is put into one
+	if(dc->stream == nil && !inRendering())
 		beginRendering();
 
 	// like gl3 a disabled blend keeps no factors, so they don't split the key
@@ -1864,8 +1890,9 @@ destroyRing(void *arg)
 }
 
 static void
-growUniformRing(UniformRing *ring, uint32 need)
+growUniformRing(UniformRings *u, uint32 need)
 {
+	UniformRing *ring = &u->rings[vkGlobals.frame];
 	uint32 size = ring->size;
 	while(size < need)
 		size *= 2;
@@ -1874,31 +1901,43 @@ growUniformRing(UniformRing *ring, uint32 need)
 	*old = *ring;
 	createRing(ring, size);
 	// offsets handed out this frame (bones, bound blocks) stay valid in the new buffer
-	memcpy(ring->data, old->data, ringPos);
+	memcpy(ring->data, old->data, u->pos);
 	deferDestroy(destroyRing, old);
 	dc->uniformSetDirty = 1;
 }
 
 // before the frame uses it, so frames like the last one don't grow it midway
 static void
-sizeUniformRing(void)
+beginUniformRings(UniformRings *u, uint32 minSize)
 {
-	UniformRing *ring = &rings[vkGlobals.frame];
-	uint32 need = ringHighWater + ringHighWater/4;
-	if(ring->size >= need)
-		return;
-	ringPos = 0;
-	growUniformRing(ring, need);
+	UniformRing *ring = &u->rings[vkGlobals.frame];
+	uint32 need = u->pos + u->pos/4;
+	u->pos = 0;
+	if(ring->size == 0)
+		createRing(ring, minSize);
+	if(ring->size < need)
+		growUniformRing(u, need);
+}
+
+static void
+destroyUniformRings(UniformRings *u)
+{
+	for(int i = 0; i < VK_MAX_FRAMES; i++){
+		vkDestroyDescriptorPool(vkGlobals.device, u->rings[i].pool, nil);
+		vmaDestroyBuffer(vkGlobals.allocator, u->rings[i].buf, u->rings[i].alloc);
+	}
+	*u = {};
 }
 
 uint8*
 allocUniform(uint32 size, uint32 *offset)
 {
-	UniformRing *ring = &rings[vkGlobals.frame];
-	uint32 pos = (ringPos + ringAlign-1) & ~(ringAlign-1);
+	UniformRings *u = dc->uniforms;
+	UniformRing *ring = &u->rings[vkGlobals.frame];
+	uint32 pos = (u->pos + ringAlign-1) & ~(ringAlign-1);
 	if(pos + size > ring->size)
-		growUniformRing(ring, pos + size);
-	ringPos = pos + size;
+		growUniformRing(u, pos + size);
+	u->pos = pos + size;
 	*offset = pos;
 	return ring->data + pos;
 }
@@ -1930,17 +1969,27 @@ freeSetCB(void *arg)
 }
 
 static void
+dropTexCombos(TexComboEntry *combos, Raster *raster)
+{
+	for(int32 c = 0; c < TEX_COMBO_SIZE; c++)
+		for(int32 i = 0; i < NUM_TEXTURE_BINDINGS; i++)
+			if(combos[c].rasters[i] == raster){
+				combos[c].set = VK_NULL_HANDLE;
+				break;
+			}
+}
+
+static void
 dropTexSets(Raster *raster)
 {
+	std::lock_guard<std::mutex> l(cacheLock);
 	GETVKRASTEREXT(raster)->texSet = VK_NULL_HANDLE;
 	if(rasterCounts[rasterSlot(raster)] == 0)
 		return;
-	for(int32 c = 0; c < TEX_COMBO_SIZE; c++)
-		for(int32 i = 0; i < NUM_TEXTURE_BINDINGS; i++)
-			if(texCombos[c].rasters[i] == raster){
-				texCombos[c].set = VK_NULL_HANDLE;
-				break;
-			}
+	dropTexCombos(mainTexCombos, raster);
+	for(int32 i = 0; i < MAX_DRAW_PARTS; i++)
+		if(parts[i])
+			dropTexCombos(parts[i]->texCombos, raster);
 	for(uint32 b = 0; b < numTexSetBuckets; b++){
 		int32 *link = &texSetBuckets[b];
 		while(*link >= 0){
@@ -2039,6 +2088,7 @@ growTexSetBuckets(void)
 static VkDescriptorSet
 getTextureSet(Raster **rasters, VkImageView *views, VkSampler *samplers)
 {
+	std::lock_guard<std::mutex> l(cacheLock);
 	uint32 h = texSetHash(views, samplers);
 	if(numTexSetBuckets){
 		for(int32 i = texSetBuckets[h & (numTexSetBuckets-1)]; i >= 0; i = texSets[i].next){
@@ -2106,10 +2156,10 @@ bindTextureSet(VkDescriptorSet set)
 static void
 flushTextures(void)
 {
-	// mostly one texture, its raster remembers the set
+	// mostly one texture, its raster remembers the set. for the main thread only
 	RwRasterStateCache *ts = &dc->rwStateCache.texstage[0];
 	VkRaster *natras = ts->raster ? GETVKRASTEREXT(ts->raster) : nil;
-	bool single = natras != nil;
+	bool single = natras != nil && dc->stream == nil;
 	for(int i = 1; i < NUM_TEXTURE_BINDINGS; i++)
 		if(dc->rwStateCache.texstage[i].raster)
 			single = false;
@@ -2129,7 +2179,7 @@ flushTextures(void)
 			sampling[i] = (uint32)s->filter | (uint32)s->addressingU<<8 | (uint32)s->addressingV<<16 | (uint32)s->maxAniso<<24;
 			h = h*31 + (uint32)((uintptr)s->raster >> 4) + sampling[i];
 		}
-		combo = &texCombos[(h * 2654435761u) >> 24];
+		combo = &dc->texCombos[(h * 2654435761u) >> 24];
 		bool hit = combo->set != VK_NULL_HANDLE && combo->epoch == texSetEpoch;
 		for(int i = 0; hit && i < NUM_TEXTURE_BINDINGS; i++)
 			hit = combo->rasters[i] == dc->rwStateCache.texstage[i].raster && combo->sampling[i] == sampling[i];
@@ -2236,7 +2286,7 @@ flushUniforms(void)
 		dc->pushDirty = 0;
 	}
 	if(dc->uniformSetDirty){
-		streamBindSets(pipelineLayout, SET_UNIFORMS, 1, &rings[vkGlobals.frame].set, NUM_UNIFORM_BINDINGS, dc->dynOffsets);
+		streamBindSets(pipelineLayout, SET_UNIFORMS, 1, &dc->uniforms->rings[vkGlobals.frame].set, NUM_UNIFORM_BINDINGS, dc->dynOffsets);
 		dc->uniformSetDirty = 0;
 	}
 	// sampled rasters have to be shader readable, which can't change while rendering
@@ -2246,8 +2296,16 @@ flushUniforms(void)
 			Raster *r = dc->rwStateCache.texstage[i].raster;
 			if(r == nil)
 				continue;
-			GETVKRASTEREXT(r)->useSerial = recordSerial;
-			if(GETVKRASTEREXT(r)->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
+			VkRaster *natras = GETVKRASTEREXT(r);
+			if(dc->stream){
+				// a part can't leave the rendering it's in, preparePartRaster was forgotten
+				assert(natras->image == VK_NULL_HANDLE || natras->useSerial == recordSerial);
+				if(natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+					dc->rwStateCache.texstage[i].raster = nil;
+				continue;
+			}
+			natras->useSerial = recordSerial;
+			if(natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
 				endRendering();
 				queueTransitionRaster(r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 				beginRendering();
@@ -3829,8 +3887,8 @@ createUniformRing(void)
 	maxAnisotropy = props.limits.maxSamplerAnisotropy;
 
 	for(int i = 0; i < vkGlobals.numFrames; i++)
-		createRing(&rings[i], UNIFORM_RING_SIZE);
-	ringPos = 0;
+		createRing(&mainUniforms.rings[i], UNIFORM_RING_SIZE);
+	mainUniforms.pos = 0;
 }
 
 static void
@@ -3912,6 +3970,8 @@ void
 openState(void)
 {
 	assert(vkGlobals.numFrames <= VK_MAX_FRAMES);
+	dc->uniforms = &mainUniforms;
+	dc->texCombos = mainTexCombos;
 	createLayouts();
 	createUniformRing();
 	createWhiteTexture();
@@ -3949,15 +4009,18 @@ beginFrameState(void)
 	ZoneScopedN("vk beginFrameState");
 	lastFrameStats = dc->curFrameStats;
 	dc->curFrameStats = {};
+	for(int32 i = 0; i < numParts; i++){
+		lastFrameStats.numDraws += parts[i]->context.curFrameStats.numDraws;
+		lastFrameStats.numPipelineBinds += parts[i]->context.curFrameStats.numPipelineBinds;
+	}
+	numParts = 0;
 	recordSerial++;
-	ringHighWater = ringPos;
 	batchNumDraws = 0;
 	batchNumLights = 0;
 	batchNumCmds = 0;
 	sceneResetDraws();
 	sceneFrameDone();
-	sizeUniformRing();
-	ringPos = 0;
+	beginUniformRings(&mainUniforms, UNIFORM_RING_SIZE);
 	// the next texture pool is ready before the last one runs out
 	if(spareTexPool == VK_NULL_HANDLE && texPoolUsed > SETS_PER_POOL*3/4)
 		spareTexPool = createTexPool();
@@ -3972,6 +4035,76 @@ beginFrameState(void)
 	// the bones binding must always be valid: a zero block for non-skin shaders
 	memset(allocUniform(sizeof(UniformBones), &dc->dynOffsets[BINDING_BONES]), 0, sizeof(UniformBones));
 	dc->lastCmd = VK_NULL_HANDLE;
+}
+
+DrawPart*
+queuePart(void)
+{
+	assert(dc == &mainContext);
+	beginFrame();
+	if(!vkGlobals.frameStarted || numParts >= MAX_DRAW_PARTS)
+		return nil;
+	DrawPart *part = parts[numParts];
+	if(part == nil){
+		part = parts[numParts] = new DrawPart();
+		part->context.stream = streamCreatePart();
+	}
+	StreamPart *stream = part->context.stream;
+	beginRendering();
+	if(!streamPutPart(stream))
+		return nil;
+	numParts++;
+
+	// it goes on from the states here with nothing bound
+	part->context = mainContext;
+	DrawContext *c = &part->context;
+	c->stream = stream;
+	c->partCmd = vkGlobals.cmd;
+	c->lastCmd = VK_NULL_HANDLE;
+	c->uniforms = &part->uniforms;
+	c->texCombos = part->texCombos;
+	c->stateDirty = 1;
+	c->sceneDirty = 1;
+	c->objectDirty = 1;
+	c->userDirty = 1;
+	c->lastObjectValid = 0;
+	c->bindSerial = 0;
+	c->curFrameStats = {};
+	dc = c;
+	beginUniformRings(&part->uniforms, PART_UNIFORM_RING_SIZE);
+	memset(allocUniform(sizeof(UniformBones), &dc->dynOffsets[BINDING_BONES]), 0, sizeof(UniformBones));
+	dc = &mainContext;
+
+	// the part leaves its own things bound
+	dirtyCmdState();
+	resetVertexInput();
+	return part;
+}
+
+void
+beginPart(DrawPart *part)
+{
+	part->prev = dc;
+	dc = &part->context;
+}
+
+void
+endPart(DrawPart *part)
+{
+	assert(dc == &part->context);
+	dc = part->prev;
+	streamPartDone(part->context.stream);
+}
+
+void
+preparePartRaster(Raster *raster)
+{
+	VkRaster *natras = GETVKRASTEREXT(raster);
+	natras->useSerial = recordSerial;
+	if(natras->image == VK_NULL_HANDLE || natras->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+		return;
+	endRendering();
+	queueTransitionRaster(raster, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 void
@@ -3994,10 +4127,7 @@ closeState(void)
 	pipelineCache = VK_NULL_HANDLE;
 	for(int32 i = 0; i < numSamplers; i++)
 		vkDestroySampler(dev, samplers[i].sampler, nil);
-	rwFree(samplers);
-	samplers = nil;
 	numSamplers = 0;
-	maxSamplers = 0;
 	for(int i = 0; i < numTexPools; i++)
 		vkDestroyDescriptorPool(dev, texPools[i], nil);
 	rwFree(texPools);
@@ -4019,11 +4149,15 @@ closeState(void)
 	numFreeSets = maxFreeSets = 0;
 	memset(rasterCounts, 0, sizeof(rasterCounts));
 	dc->boundTexSet = VK_NULL_HANDLE;
-	for(int i = 0; i < vkGlobals.numFrames; i++){
-		vkDestroyDescriptorPool(dev, rings[i].pool, nil);
-		vmaDestroyBuffer(vkGlobals.allocator, rings[i].buf, rings[i].alloc);
-		rings[i] = UniformRing{};
-	}
+	destroyUniformRings(&mainUniforms);
+	for(int32 i = 0; i < MAX_DRAW_PARTS; i++)
+		if(parts[i]){
+			destroyUniformRings(&parts[i]->uniforms);
+			streamDestroyPart(parts[i]->context.stream);
+			delete parts[i];
+			parts[i] = nil;
+		}
+	numParts = 0;
 	vmaDestroyBuffer(vkGlobals.allocator, zeroBuffer, zeroAlloc);
 	vkDestroyImageView(dev, whiteView, nil);
 	vmaDestroyImage(vkGlobals.allocator, whiteImage, whiteAlloc);

@@ -93,9 +93,13 @@ checkResult(VkResult res, const char *what)
  * Frames and deferred destruction
  */
 
+// the parts' threads defer too
+static std::mutex deferLock;
+
 void
 deferDestroy(void (*fn)(void*), void *arg)
 {
+	std::lock_guard<std::mutex> l(deferLock);
 	// between frames the last submitted frame is the one that may still use it
 	int i = vkGlobals.frameStarted ? vkGlobals.frame : (vkGlobals.frame+vkGlobals.numFrames-1) % vkGlobals.numFrames;
 	VkFrame *f = &vkGlobals.frames[i];
@@ -665,7 +669,7 @@ destroyUploads(void)
 
 struct PresentJob
 {
-	VkCommandBufferSubmitInfo cbi[2];
+	VkCommandBufferSubmitInfo cbi[1 + MAX_FRAME_CMDS];	// the uploads first
 	uint32 numCmds;
 	VkSemaphore waitSem;	// null if the frame waited on its acquire already
 	VkSemaphore renderSem;
@@ -1324,11 +1328,11 @@ readFrameTime(VkFrame *f)
 }
 
 static void
-endFrameTime(VkFrame *f)
+endFrameTime(VkFrame *f, VkCommandBuffer cmd)
 {
 	if(!f->timestamps)
 		return;
-	vkCmdWriteTimestamp2(f->cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f->timestamps, 1);
+	vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f->timestamps, 1);
 	f->timed = 1;
 }
 
@@ -1453,14 +1457,11 @@ beginFrame(void)
 		vkResetFences(vkGlobals.device, 1, &f->fence);
 		vkResetCommandPool(vkGlobals.device, f->pool, 0);
 	}
-	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	vkBeginCommandBuffer(f->cmd, &bi);
+	streamBeginCmd(f->cmd);
 	if(f->timestamps){
 		vkCmdResetQueryPool(f->cmd, f->timestamps, 0, 2);
 		vkCmdWriteTimestamp2(f->cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, f->timestamps, 0);
 	}
-	vkGlobals.cmd = f->cmd;
 	vkGlobals.frameStarted = 1;
 	// vma fetches the budget again. optimisation: not every frame, it's a call into the kernel and only the console
 	// shows it. vma counts its own allocations in between
@@ -1504,21 +1505,19 @@ submitAndWait(void)
 	if(!vkGlobals.frameStarted)
 		return;
 	endRendering();
-	recordCmd();
+	vkEndCommandBuffer(streamFinishCmd());
 
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];
-	vkEndCommandBuffer(f->cmd);
 	VkSemaphoreSubmitInfo wait = { VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
 	wait.semaphore = f->acquireSem;
 	wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	VkCommandBufferSubmitInfo cbi[2];
+	VkCommandBufferSubmitInfo cbi[1 + MAX_FRAME_CMDS];
 	uint32 n = recordUploads(f, &cbi[0]);
-	cbi[n] = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	cbi[n].commandBuffer = f->cmd;
+	n += streamGetCmds(&cbi[n]);
 	VkSubmitInfo2 si = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
 	si.waitSemaphoreInfoCount = vkGlobals.acquireWaited ? 0 : 1;
 	si.pWaitSemaphoreInfos = &wait;
-	si.commandBufferInfoCount = n+1;
+	si.commandBufferInfoCount = n;
 	si.pCommandBufferInfos = cbi;
 	// the last frame has to be on the queue before this
 	waitPresentSubmit();
@@ -1529,9 +1528,7 @@ submitAndWait(void)
 	retireStaging(f->stagingEnd);
 
 	vkResetCommandPool(vkGlobals.device, f->pool, 0);
-	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	vkBeginCommandBuffer(f->cmd, &bi);
+	streamBeginCmd(f->cmd);
 	// nothing is bound in the new recording
 	invalidateCmdState();
 }
@@ -2155,22 +2152,22 @@ showRaster(Raster *raster, uint32 flags)
 	streamCloseZones();
 #endif
 	endRendering();
+	VkCommandBuffer cmd = streamFinishCmd();
 	if(!vkGlobals.minimized){
-		applyGamma(recordCmd());
-		drawOverlay(recordCmd());
+		applyGamma(cmd);
+		drawOverlay(cmd);
 	}
 
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];
 	if(vkGlobals.minimized){
 		// finish the frame so its resources retire, but don't present
-		endFrameTime(f);
-		vkEndCommandBuffer(f->cmd);
-		VkCommandBufferSubmitInfo cbi[2];
+		endFrameTime(f, cmd);
+		vkEndCommandBuffer(cmd);
+		VkCommandBufferSubmitInfo cbi[1 + MAX_FRAME_CMDS];
 		uint32 n = recordUploads(f, &cbi[0]);
-		cbi[n] = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-		cbi[n].commandBuffer = f->cmd;
+		n += streamGetCmds(&cbi[n]);
 		VkSubmitInfo2 si = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-		si.commandBufferInfoCount = n+1;
+		si.commandBufferInfoCount = n;
 		si.pCommandBufferInfos = cbi;
 		VKCHECK(queueSubmit(&si, f->fence));
 		vkGlobals.cmd = VK_NULL_HANDLE;
@@ -2183,13 +2180,13 @@ showRaster(Raster *raster, uint32 flags)
 			SDL_Delay(16);
 		return;
 	}
-	transitionImage(f->cmd, vkGlobals.images[vkGlobals.imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
+	transitionImage(cmd, vkGlobals.images[vkGlobals.imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
 		vkGlobals.imageLayouts[vkGlobals.imageIndex], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 	vkGlobals.imageLayouts[vkGlobals.imageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	{
 		ZoneScopedN("vk end cmd");
-		endFrameTime(f);
-		vkEndCommandBuffer(f->cmd);
+		endFrameTime(f, cmd);
+		vkEndCommandBuffer(cmd);
 	}
 
 	// one job at a time, the last present is normally done by now
@@ -2203,9 +2200,7 @@ showRaster(Raster *raster, uint32 flags)
 	int next = (vkGlobals.frame+1) % vkGlobals.numFrames;
 	PresentJob *j = &presentJob;
 	j->numCmds = recordUploads(f, &j->cbi[0]);
-	j->cbi[j->numCmds] = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	j->cbi[j->numCmds].commandBuffer = f->cmd;
-	j->numCmds++;
+	j->numCmds += streamGetCmds(&j->cbi[j->numCmds]);
 	j->waitSem = vkGlobals.acquireWaited ? VK_NULL_HANDLE : f->acquireSem;
 	j->renderSem = vkGlobals.renderSems[vkGlobals.imageIndex];
 	j->fence = f->fence;
@@ -2717,6 +2712,7 @@ stopVulkan(void)
 			vkDestroyQueryPool(vkGlobals.device, f->timestamps, nil);
 		vkDestroyCommandPool(vkGlobals.device, f->pool, nil);
 	}
+	streamDestroyCmds();
 	destroyBufferArena();
 	TracyVkDestroy(tracyCtx);
 	tracyCtx = nil;

@@ -3791,7 +3791,7 @@ viewLightBound(RtFrame *f, Camera *cam)
 static void
 renderPasses(RtShadowPush *push, Camera *cam, bool32 rays, int32 ssaoMode)
 {
-	VkCommandBuffer cmd = recordCmd();
+	VkCommandBuffer cmd;
 	VkPipeline shadow;
 	VkPipeline scatter = VK_NULL_HANDLE;
 	VkPipeline haze = VK_NULL_HANDLE;
@@ -3804,6 +3804,7 @@ renderPasses(RtShadowPush *push, Camera *cam, bool32 rays, int32 ssaoMode)
 		DepthReadPass pass;
 		if(!beginDepthReadPass(&pass))
 			return;
+		cmd = recordCmd();
 		setPassPush(push, &pass);
 		// pixels per unit at a distance of 1
 		push->ao[3] = fabsf(cam->devProj.up.y)*pass.rect.h*0.5f;
@@ -4065,7 +4066,6 @@ rtRenderWet(float32 wetness, float32 ripples, float32 time)
 	memset(push.clouds, 0, sizeof(push.clouds));
 	push.clouds[0] = ripples > 1.0f ? 1.0f : ripples < 0.0f ? 0.0f : ripples;
 	push.clouds[1] = time;
-	VkCommandBuffer cmd = recordCmd();
 	RtFrame *f = &rtFrames[vkGlobals.frame];
 	TracyVkZone(tracyCtx, cmd, "rt wet");
 	// the camera's pass ends for its depth to be read, the reflections are traced at half resolution and blended
@@ -4073,6 +4073,7 @@ rtRenderWet(float32 wetness, float32 ripples, float32 time)
 	DepthReadPass pass;
 	if(!beginDepthReadPass(&pass))
 		return;
+	VkCommandBuffer cmd = recordCmd();
 	setPassPush(&push, &pass);
 	VkExtent2D half = { (uint32)(pass.rect.w+1)/2, (uint32)(pass.rect.h+1)/2 };
 	bool32 msaa = pass.samples > 1;
@@ -5286,11 +5287,11 @@ cloudsRender(bool32 high)
 	RtShadowPush shadowPush;
 	if(cam == nil || !setShadowPush(&shadowPush, cam))
 		return;
-	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "clouds");
 	DepthReadPass pass;
 	if(!beginDepthReadPass(&pass))
 		return;
+	VkCommandBuffer cmd = recordCmd();
 	setPassPush(&shadowPush, &pass);
 	CloudPush push;
 	assert(offsetof(CloudPush, sunColor) == offsetof(RtShadowPush, ao));
