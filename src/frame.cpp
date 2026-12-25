@@ -111,6 +111,7 @@ Frame::addChild(Frame *child, bool32 append)
 	child->object.parent = this;
 	// as rw's rwSetHierarchyRoot: the whole subtree gets the parent's root, not the parent
 	child->setHierarchyRoot(this->root);
+	this->subtreeHasObjects();
 	// If the child was a root, remove from dirty list
 	if(child->object.privateFlags & Frame::HIERARCHYSYNC){
 		child->inDirtyList.remove();
@@ -174,76 +175,76 @@ Frame::count(void)
  * Every unsynched frame is marked with the SUBTREESYNC flags.
  * If the LTM is not synched, the LTM flags are set.
  * If attached objects need synching, the OBJ flags are set.
+ *
+ * optimisation: most of a skinned model's frames, and many of a car's, have no
+ * objects on them or below and nobody asks for their LTMs. Synching finds these
+ * subtrees, flags all their frames SUBTREENOOBJ and leaves them unsynched, so with
+ * the hierarchy's flags clear only such a frame's LTM can still be out of date.
  */
 
-/* Synch just LTM matrices in a hierarchy */
-static void
-syncLTMRecurse(Frame *frame, uint8 hierarchyFlags)
+/* Objects may come to this frame or below, synching has to look there again */
+void
+Frame::subtreeHasObjects(void)
 {
-	for(; frame; frame = frame->next){
-		// If frame is dirty or any parent was dirty, update LTM
-		uint8 accum = hierarchyFlags | frame->object.privateFlags;
-		if(accum & Frame::SUBTREESYNCLTM){
-			Matrix::mult(&frame->ltm, &frame->matrix,
-			             &frame->getParent()->ltm);
-			frame->object.privateFlags &= ~Frame::SUBTREESYNCLTM;
-		}
-		// And synch all children
-		syncLTMRecurse(frame->child, accum);
-	}
+	for(Frame *f = this; f; f = f->getParent())
+		f->object.privateFlags &= ~Frame::SUBTREENOOBJ;
 }
 
-/* Synch just objects in a hierarchy */
-static void
-syncObjRecurse(Frame *frame)
-{
-	for(; frame; frame = frame->next){
-		// Synch attached objects
-		FORLIST(lnk, frame->objectList)
-			ObjectWithFrame::fromFrame(lnk)->sync();
-		frame->object.privateFlags &= ~Frame::SUBTREESYNCOBJ;
-		// And synch all children
-		syncObjRecurse(frame->child);
-	}
-}
-
-/* Synch LTM and objects */
-static void
+/* Synch objects, and LTMs if they aren't clean, in a hierarchy.
+ * Returns whether there are any objects */
+static bool32
 syncRecurse(Frame *frame, uint8 hierarchyFlags)
 {
+	bool32 anyObjects = 0;
 	for(; frame; frame = frame->next){
 		// If frame is dirty or any parent was dirty, update LTM
-		uint8 accum = hierarchyFlags | frame->object.privateFlags;
-		if(accum & Frame::SUBTREESYNCLTM)
+		uint8 accum = hierarchyFlags | (frame->object.privateFlags & Frame::SUBTREESYNCLTM);
+		if(frame->object.privateFlags & Frame::SUBTREENOOBJ){
+			frame->object.privateFlags |= accum;
+			continue;
+		}
+		if(accum)
 			Matrix::mult(&frame->ltm, &frame->matrix,
 			             &frame->getParent()->ltm);
+		frame->object.privateFlags &= ~Frame::SUBTREESYNC;
 		// Synch attached objects
 		FORLIST(lnk, frame->objectList)
 			ObjectWithFrame::fromFrame(lnk)->sync();
-		frame->object.privateFlags &= ~Frame::SUBTREESYNC;
 		// And synch all children
-		syncRecurse(frame->child, accum);
+		bool32 hasObjects = syncRecurse(frame->child, accum);
+		if(hasObjects || !frame->objectList.isEmpty())
+			anyObjects = 1;
+		else
+			frame->object.privateFlags |= Frame::SUBTREENOOBJ;
 	}
+	return anyObjects;
 }
 
-/* Sync the LTMs of the hierarchy of which 'this' is the root */
-void
-Frame::syncHierarchyLTM(void)
+/* Synch the LTMs from the root down to this frame, the children they
+ * leave behind are dirty themselves then */
+static void
+syncPath(Frame *frame)
 {
-	// Sync root's LTM
-	if(this->object.privateFlags & Frame::SUBTREESYNCLTM)
-		this->ltm = this->matrix;
-	// ...and children
-	syncLTMRecurse(this->child, this->object.privateFlags);
-	// all clean now
-	this->object.privateFlags &= ~Frame::SYNCLTM;
+	Frame *parent = frame->getParent();
+	if(parent)
+		syncPath(parent);
+	if((frame->object.privateFlags & Frame::SUBTREESYNCLTM) == 0)
+		return;
+	if(parent)
+		Matrix::mult(&frame->ltm, &frame->matrix, &parent->ltm);
+	else
+		frame->ltm = frame->matrix;
+	frame->object.privateFlags &= ~Frame::SUBTREESYNCLTM;
+	for(Frame *child = frame->child; child; child = child->next)
+		child->object.privateFlags |= Frame::SUBTREESYNCLTM;
 }
 
 Matrix*
 Frame::getLTM(void)
 {
-	if(this->root->object.privateFlags & Frame::HIERARCHYSYNCLTM)
-		this->root->syncHierarchyLTM();
+	if(this->root->object.privateFlags & Frame::HIERARCHYSYNCLTM ||
+	   this->object.privateFlags & Frame::SUBTREENOOBJ)
+		syncPath(this);
 	return &this->ltm;
 }
 
@@ -254,23 +255,18 @@ Frame::syncDirty(void)
 	Frame *frame;
 	FORLIST(lnk, engine->frameDirtyList){
 		frame = LLLinkGetData(lnk, Frame, inDirtyList);
-		if(frame->object.privateFlags & Frame::HIERARCHYSYNCLTM){
-			// Sync root's LTM
-			if(frame->object.privateFlags & Frame::SUBTREESYNCLTM)
-				frame->ltm = frame->matrix;
-			// Synch attached objects
-			FORLIST(lnk, frame->objectList)
-				ObjectWithFrame::fromFrame(lnk)->sync();
-			// ...and children
-			syncRecurse(frame->child, frame->object.privateFlags);
-		}else{
-			// LTMs are clean, just synch objects
-			FORLIST(lnk, frame->objectList)
-				ObjectWithFrame::fromFrame(lnk)->sync();
-			syncObjRecurse(frame->child);
-		}
+		uint8 dirty = frame->object.privateFlags & Frame::SUBTREESYNCLTM;
+		// Sync root's LTM
+		if(dirty)
+			frame->ltm = frame->matrix;
+		frame->object.privateFlags &= ~Frame::SUBTREESYNC;
+		// Synch attached objects
+		FORLIST(lnk, frame->objectList)
+			ObjectWithFrame::fromFrame(lnk)->sync();
+		// ...and children
+		syncRecurse(frame->child, dirty);
 		// all clean now
-		frame->object.privateFlags &= ~(Frame::SYNCLTM | Frame::SYNCOBJ);
+		frame->object.privateFlags &= ~Frame::HIERARCHYSYNC;
 	}
 	engine->frameDirtyList.init();
 }

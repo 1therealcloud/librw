@@ -41,8 +41,11 @@ struct Frame
 		SUBTREESYNCOBJ   = 0x08,
 		SUBTREESYNC      = SUBTREESYNCLTM | SUBTREESYNCOBJ,
 		SYNCLTM          = HIERARCHYSYNCLTM | SUBTREESYNCLTM,
-		SYNCOBJ          = HIERARCHYSYNCOBJ | SUBTREESYNCOBJ
+		SYNCOBJ          = HIERARCHYSYNCOBJ | SUBTREESYNCOBJ,
 		// STATIC = 0x10
+		// no objects on this frame and below, as synching found it.
+		// synching skips it, its LTMs wait for getLTM
+		SUBTREENOOBJ     = 0x20
 	};
 
 	Object object;
@@ -78,7 +81,7 @@ struct Frame
 	void updateObjects(void);
 
 
-	void syncHierarchyLTM(void);
+	void subtreeHasObjects(void);
 	void setHierarchyRoot(Frame *root);
 	Frame *cloneAndLink(void);
 	void purgeClone(void);
@@ -114,6 +117,7 @@ struct ObjectWithFrame
 		this->object.parent = f;
 		if(f){
 			f->objectList.add(&this->inFrame);
+			f->subtreeHasObjects();
 			f->updateObjects();
 		}
 	}
