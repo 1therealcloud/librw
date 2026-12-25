@@ -200,7 +200,6 @@ compileshader(GLenum type, const char **src, GLuint *shader)
 		glGetShaderInfoLog(shdr, len, nil, log);
 		fprintf(stderr, "%s\n", log);
 		rwFree(log);
-		glDeleteShader(shdr);
 		return 1;
 	}
 	*shader = shdr;
@@ -244,7 +243,6 @@ linkprogram(GLint vs, GLint fs, GLuint *program)
 		glGetProgramInfoLog(prog, len, nil, log);
 		fprintf(stderr, "%s\n", log);
 		rwFree(log);
-		glDeleteProgram(prog);
 		return 1;
 	}
 	*program = prog;
@@ -353,9 +351,6 @@ Shader::use(void)
 void
 Shader::destroy(void)
 {
-	// a new shader could reuse this address and use() would skip binding it
-	if(currentShader == this)
-		currentShader = nil;
 	glDeleteProgram(this->program);
 	rwFree(this->uniformLocations);
 	rwFree(this->serialNums);

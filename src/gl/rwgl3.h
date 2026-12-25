@@ -22,7 +22,7 @@ struct EngineOpenParams
 	SDL_Window **window;
 	bool32 fullscreen;
 #elif defined(LIBRW_SDL3)
-	SDL_Window **window;	// a window here is used instead of making one, it needs SDL_WINDOW_OPENGL
+	SDL_Window **window;
 	bool32 fullscreen;
 #elif defined(LIBRW_GLFW)
 	GLFWwindow **window;
@@ -169,10 +169,6 @@ struct Im2DVertex
 	float getV(void) { return this->v; }
 };
 
-// cached buffer bindings and attrib arrays, all gl3 code must go through these
-void bindArrayBuffer(uint32 buf);
-void bindElementBuffer(uint32 buf);
-void deleteBuffer(uint32 *buf);
 void setAttribPointers(AttribDesc *attribDescs, int32 numAttribs);
 void disableAttribPointers(AttribDesc *attribDescs, int32 numAttribs);
 void setupVertexInput(InstanceDataHeader *header);
@@ -197,13 +193,6 @@ extern const char *header_vert_src;
 extern const char *header_frag_src;
 
 extern Shader *im2dOverrideShader;
-// used instead of the im3d shader for unlit im3d geometry, nil for none
-extern Shader *im3dOverrideShader;
-
-// a copy of the current camera's depth as it is now, for soft particles: a depth texture of the camera's
-// viewport, bottom row first. made by the first call of the camera's update, after the opaque scene, the
-// later ones return it. nil if it can't
-Raster *sceneDepth(void);
 
 // per Scene
 void setProjectionMatrix(float32*);
@@ -301,29 +290,12 @@ struct Gl3Caps
 	float maxAnisotropy;
 };
 extern Gl3Caps gl3Caps;
-// an overlay over the finished frame (dear imgui's opengl backend): called by the show before the swap,
-// with the window's framebuffer bound. gl's state must be as it was when it returns. nil for none
-void setOverlayCallback(void (*cb)(void));
-// the device the context runs on, as the driver names it
-struct DeviceInfo
-{
-	const char *name;
-	const char *vendor;
-	const char *version;	// gl's and the driver's
-};
-void getDeviceInfo(DeviceInfo *info);
-// ms of a frame on the gpu, of the last one measured. -1 without timer queries (gles, gl below 3.3)
-float32 getGpuTime(void);
-// the video memory in bytes, from the driver's extensions: nvidia's tells both, amd's only the available
-// one, the rest neither. 0 for what isn't known, false for nothing
-bool32 getVideoMemory(uint64 *total, uint64 *available);
 // GLES can't read back textures very nicely.
 // In most cases that's not an issue, but when it is,
 // this has to be set before the texture is filled:
 extern bool32 needToReadBackTextures;
 
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
-bool32 rasterHasAlpha(Raster *raster);
 
 Texture *readNativeTexture(Stream *stream);
 void writeNativeTexture(Texture *tex, Stream *stream);

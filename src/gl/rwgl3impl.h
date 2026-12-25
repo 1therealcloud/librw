@@ -50,7 +50,6 @@ struct GlGlobals
 	SDL_Window **pWindow;
 	SDL_Window *window;
 	SDL_GLContext glcontext;
-	bool32 externalWindow;	// the application's window, librw only makes the context
 
 	int numDisplays;
 	int currentDisplay;

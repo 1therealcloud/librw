@@ -15,7 +15,6 @@
 #include "rwgl3.h"
 #include "rwgl3shader.h"
 #include "rwgl3impl.h"
-#include <tracy/Tracy.hpp>
 
 #define PLUGIN_ID 0
 
@@ -30,10 +29,6 @@ bool32 needToReadBackTextures;
 
 int32   alphaFunc;
 float32 alphaRef;
-
-// the alpha test compares 8-bit alphas as d3d and the ps2 did, its bounds half a step off the ref: an alpha at the
-// ref (the cars' glass, 128 under the dual pass's 128) doesn't pass or fail by the interpolation's rounding per pixel
-static const float32 ALPHA_HALF_STEP = 0.5f/255.0f;
 
 struct UniformState
 {
@@ -250,8 +245,6 @@ static int32 activeTexture;
 static uint32 boundTexture[MAXNUMSTAGES];
 
 static uint32 currentFramebuffer;
-// counts the cameras' updates, for what's kept for one of them
-static uint32 cameraUpdateSerial;
 
 static uint32 blendMap[] = {
 	GL_ZERO,	// actually invalid
@@ -540,17 +533,11 @@ setFilterMode(uint32 stage, int32 filter, int32 maxAniso = 1)
 				}
 				natras->filterMode = filter;
 			}
-		}
-	}
-	// the anisotropy is the raster's own state, as rw's d3d9 driver sets it with each texture: binding a raster
-	// takes the stage's filter from it, so tested only on a filter change it would almost never be applied
-	Raster *raster = rwStateCache.texstage[stage].raster;
-	if(raster){
-		Gl3Raster *natras = PLUGINOFFSET(Gl3Raster, raster, nativeRasterOffset);
-		if(natras->maxAnisotropy != maxAniso){
-			setActiveTexture(stage);
-			glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)maxAniso);
-			natras->maxAnisotropy = maxAniso;
+			if(natras->maxAnisotropy != maxAniso){
+				setActiveTexture(stage);
+				glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)maxAniso);
+				natras->maxAnisotropy = maxAniso;
+			}
 		}
 	}
 }
@@ -563,7 +550,7 @@ setAddressU(uint32 stage, int32 addressing)
 		Raster *raster = rwStateCache.texstage[stage].raster;
 		if(raster){
 			Gl3Raster *natras = PLUGINOFFSET(Gl3Raster, raster, nativeRasterOffset);
-			if(natras->addressU != addressing){
+			if(natras->addressU == addressing){
 				setActiveTexture(stage);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, addressConvMap[addressing]);
 				natras->addressU = addressing;
@@ -580,7 +567,7 @@ setAddressV(uint32 stage, int32 addressing)
 		Raster *raster = rwStateCache.texstage[stage].raster;
 		if(raster){
 			Gl3Raster *natras = PLUGINOFFSET(Gl3Raster, rwStateCache.texstage[stage].raster, nativeRasterOffset);
-			if(natras->addressV != addressing){
+			if(natras->addressV == addressing){
 				setActiveTexture(stage);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, addressConvMap[addressing]);
 				natras->addressV = addressing;
@@ -916,7 +903,7 @@ getRenderState(int32 state)
 		val = rwStateCache.alphaFunc;
 		break;
 	case ALPHATESTREF:
-		val = (uint32)(alphaRef*255.0f + 0.5f);
+		val = (uint32)(alphaRef*255.0f);
 		break;
 	case GSALPHATEST:
 		val = rwStateCache.gsalpha;
@@ -989,9 +976,6 @@ resetRenderState(void)
 
 	activeTexture = -1;
 	for(int i = 0; i < MAXNUMSTAGES; i++){
-		// forget a previous context's bindings
-		rwStateCache.texstage[i].raster = nil;
-		boundTexture[i] = ~0u;
 		setActiveTexture(i);
 		bindTexture(whitetex);
 	}
@@ -1029,7 +1013,7 @@ setLights(WorldLights *lightData)
 		bits |= VSLIGHT_DIRECT;
 		n++;
 		if(n >= MAX_LIGHTS)
-			goto full;
+			goto out;
 	}
 
 	for(i = 0; i < lightData->numLocals; i++){
@@ -1044,7 +1028,7 @@ setLights(WorldLights *lightData)
 			bits |= VSLIGHT_POINT;
 			n++;
 			if(n >= MAX_LIGHTS)
-				goto full;
+				goto out;
 			break;
 		case Light::SPOT:
 		case Light::SOFTSPOT:
@@ -1062,19 +1046,19 @@ setLights(WorldLights *lightData)
 			bits |= VSLIGHT_SPOT;
 			n++;
 			if(n >= MAX_LIGHTS)
-				goto full;
+				goto out;
 			break;
 		}
 	}
 
-	// the list ends at the first type 0, a full list has none
 	uniformObject.lightParams[n].type = 0.0f;
-full:
+
 	setUniform(u_ambLight, &uniformObject.ambLight);
 	setUniform(u_lightParams, uniformObject.lightParams);
 	setUniform(u_lightPosition, uniformObject.lightPosition);
 	setUniform(u_lightDirection, uniformObject.lightDirection);
 	setUniform(u_lightColor, uniformObject.lightColor);
+out:
 	objectDirty = 1;
 	return bits;
 }
@@ -1134,16 +1118,12 @@ flushCache(void)
 			alphaTest[1] = 1000.0f;
 			break;
 		case ALPHAGREATEREQUAL:
-			alphaTest[0] = alphaRef - ALPHA_HALF_STEP;
+			alphaTest[0] = alphaRef;
 			alphaTest[1] = 1000.0f;
 			break;
 		case ALPHALESS:
 			alphaTest[0] = -1000.0f;
-			alphaTest[1] = alphaRef - ALPHA_HALF_STEP;
-			break;
-		case ALPHAGREATER:
-			alphaTest[0] = alphaRef + ALPHA_HALF_STEP;
-			alphaTest[1] = 1000.0f;
+			alphaTest[1] = alphaRef;
 			break;
 		}
 		setUniform(u_alphaRef, alphaTest);
@@ -1192,16 +1172,12 @@ flushCache(void)
 			uniformState.alphaRefHigh = 1000.0f;
 			break;
 		case ALPHAGREATEREQUAL:
-			uniformState.alphaRefLow = alphaRef - ALPHA_HALF_STEP;
+			uniformState.alphaRefLow = alphaRef;
 			uniformState.alphaRefHigh = 1000.0f;
 			break;
 		case ALPHALESS:
 			uniformState.alphaRefLow = -1000.0f;
-			uniformState.alphaRefHigh = alphaRef - ALPHA_HALF_STEP;
-			break;
-		case ALPHAGREATER:
-			uniformState.alphaRefLow = alphaRef + ALPHA_HALF_STEP;
-			uniformState.alphaRefHigh = 1000.0f;
+			uniformState.alphaRefHigh = alphaRef;
 			break;
 		}
 		uniformState.fogDisable = rwStateCache.fogEnable ? 0.0f : 1.0f;
@@ -1221,7 +1197,7 @@ static void
 setFrameBuffer(Camera *cam)
 {
 	Raster *fbuf = cam->frameBuffer->parent;
-	Raster *zbuf = cam->zBuffer ? cam->zBuffer->parent : nil;
+	Raster *zbuf = cam->zBuffer->parent;
 	assert(fbuf);
 
 	Gl3Raster *natfb = PLUGINOFFSET(Gl3Raster, fbuf, nativeRasterOffset);
@@ -1271,8 +1247,7 @@ getFramebufferRect(Raster *frameBuffer)
 #ifdef LIBRW_SDL2
 		SDL_GetWindowSize(glGlobals.window, &r.w, &r.h);
 #elif defined(LIBRW_SDL3)
-		// the back buffer's pixels, as glfw's framebuffer size: the window's size is in points on a high density display
-		SDL_GetWindowSizeInPixels(glGlobals.window, &r.w, &r.h);
+		SDL_GetWindowSize(glGlobals.window, &r.w, &r.h);
 #elif defined(LIBRW_GLFW)
 		glfwGetFramebufferSize(glGlobals.window, &r.w, &r.h);
 #else
@@ -1315,7 +1290,6 @@ static void
 beginUpdate(Camera *cam)
 {
 	float view[16], proj[16];
-	cameraUpdateSerial++;
 	// View Matrix
 	Matrix inv;
 	Matrix::invert(&inv, cam->getFrame()->getLTM());
@@ -1424,147 +1398,10 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 		mask |= GL_STENCIL_BUFFER_BIT;
 	glDepthMask(GL_TRUE);
 	glClear(mask);
-	// back to the mask gl has (the flushed one): the cache's own, if not flushed yet, would leave the two apart and a
-	// change back before the next draw would never reach gl
-	glDepthMask(oldGlState.depthMask);
+	glDepthMask(rwStateCache.zwrite);
 
 	if(setScissor)
 		glDisable(GL_SCISSOR_TEST);
-}
-
-static void (*overlayCallback)(void);
-
-void
-setOverlayCallback(void (*cb)(void))
-{
-	overlayCallback = cb;
-}
-
-void
-getDeviceInfo(DeviceInfo *info)
-{
-	info->name = (const char*)glGetString(GL_RENDERER);
-	info->vendor = (const char*)glGetString(GL_VENDOR);
-	info->version = (const char*)glGetString(GL_VERSION);
-}
-
-// the frame's gpu time: a time elapsed query from swap to swap, its result read when the query comes round
-// again, by then it's done and the cpu never waits on it
-#define NUM_TIMER_QUERIES 4
-static GLuint timerQueries[NUM_TIMER_QUERIES];
-static int32 numTimerQueriesBegun;
-static bool32 timerQueryActive;
-static float32 gpuTime = -1.0f;
-
-static bool32
-hasTimerQueries(void)
-{
-	return !gl3Caps.gles && gl3Caps.glversion >= 33;
-}
-
-static void
-endTimerQuery(void)
-{
-	if(!timerQueryActive)
-		return;
-	glEndQuery(GL_TIME_ELAPSED);
-	timerQueryActive = 0;
-	numTimerQueriesBegun++;
-}
-
-static void
-beginTimerQuery(void)
-{
-	if(!hasTimerQueries())
-		return;
-	if(timerQueries[0] == 0)
-		glGenQueries(NUM_TIMER_QUERIES, timerQueries);
-	GLuint query = timerQueries[numTimerQueriesBegun % NUM_TIMER_QUERIES];
-	if(numTimerQueriesBegun >= NUM_TIMER_QUERIES){
-		GLuint available = 0;
-		glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &available);
-		if(available){
-			GLuint64 ns = 0;
-			glGetQueryObjectui64v(query, GL_QUERY_RESULT, &ns);
-			gpuTime = ns / 1000000.0f;
-		}
-	}
-	glBeginQuery(GL_TIME_ELAPSED, query);
-	timerQueryActive = 1;
-}
-
-static void
-destroyTimerQueries(void)
-{
-	if(timerQueryActive)
-		glEndQuery(GL_TIME_ELAPSED);
-	if(timerQueries[0])
-		glDeleteQueries(NUM_TIMER_QUERIES, timerQueries);
-	memset(timerQueries, 0, sizeof(timerQueries));
-	numTimerQueriesBegun = 0;
-	timerQueryActive = 0;
-	gpuTime = -1.0f;
-}
-
-float32
-getGpuTime(void)
-{
-	return gpuTime;
-}
-
-// GL_NVX_gpu_memory_info's and GL_ATI_meminfo's, glad doesn't have them
-#define GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX 0x9048
-#define GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX 0x9049
-#define GL_TEXTURE_FREE_MEMORY_ATI 0x87FC
-
-enum { MEMINFO_UNKNOWN = -1, MEMINFO_NONE, MEMINFO_NVX, MEMINFO_ATI };
-static int32 memoryInfoExtension = MEMINFO_UNKNOWN;
-
-static bool32
-hasExtension(const char *name)
-{
-	if(gl3Caps.glversion >= 30){
-		GLint numExt = 0;
-		glGetIntegerv(GL_NUM_EXTENSIONS, &numExt);
-		for(GLint i = 0; i < numExt; i++){
-			const char *ext = (const char*)glGetStringi(GL_EXTENSIONS, i);
-			if(ext && strcmp(ext, name) == 0)
-				return 1;
-		}
-		return 0;
-	}
-	const char *exts = (const char*)glGetString(GL_EXTENSIONS);
-	size_t len = strlen(name);
-	for(const char *p = exts; p && (p = strstr(p, name)); p += len)
-		if((p == exts || p[-1] == ' ') && (p[len] == ' ' || p[len] == '\0'))
-			return 1;
-	return 0;
-}
-
-bool32
-getVideoMemory(uint64 *total, uint64 *available)
-{
-	*total = 0;
-	*available = 0;
-	if(memoryInfoExtension == MEMINFO_UNKNOWN)
-		memoryInfoExtension = hasExtension("GL_NVX_gpu_memory_info") ? MEMINFO_NVX :
-			hasExtension("GL_ATI_meminfo") ? MEMINFO_ATI : MEMINFO_NONE;
-	// in kb
-	GLint kb[4] = {};
-	switch(memoryInfoExtension){
-	case MEMINFO_NVX:
-		glGetIntegerv(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX, kb);
-		*total = (uint64)kb[0] * 1024;
-		glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, kb);
-		*available = (uint64)kb[0] * 1024;
-		return 1;
-	case MEMINFO_ATI:
-		// the free memory of the pool, the largest free block and the auxiliary's two
-		glGetIntegerv(GL_TEXTURE_FREE_MEMORY_ATI, kb);
-		*available = (uint64)kb[0] * 1024;
-		return 1;
-	}
-	return 0;
 }
 
 static void
@@ -1573,12 +1410,6 @@ showRaster(Raster *raster, uint32 flags)
 //	glViewport(raster->offsetX, raster->offsetY,
 //		raster->width, raster->height);
 
-	if(overlayCallback){
-		bindFramebuffer(0);
-		overlayCallback();
-	}
-	endTimerQuery();
-
 #ifdef LIBRW_SDL2
 	if(flags & Raster::FLIPWAITVSYNCH)
 		SDL_GL_SetSwapInterval(1);
@@ -1586,11 +1417,10 @@ showRaster(Raster *raster, uint32 flags)
 		SDL_GL_SetSwapInterval(0);
 	SDL_GL_SwapWindow(glGlobals.window);
 #elif defined(LIBRW_SDL3)
-	// set only on a change: wglSwapIntervalEXT every frame can stall the driver
-	int interval = (flags & Raster::FLIPWAITVSYNCH) ? 1 : 0;
-	int current;
-	if(!SDL_GL_GetSwapInterval(&current) || current != interval)
-		SDL_GL_SetSwapInterval(interval);
+	if(flags & Raster::FLIPWAITVSYNCH)
+		SDL_GL_SetSwapInterval(1);
+	else
+		SDL_GL_SetSwapInterval(0);
 	SDL_GL_SwapWindow(glGlobals.window);
 #elif defined(LIBRW_GLFW)
 	if(flags & Raster::FLIPWAITVSYNCH)
@@ -1601,7 +1431,6 @@ showRaster(Raster *raster, uint32 flags)
 #else
 	not implemented
 #endif
-	beginTimerQuery();
 }
 
 static bool32
@@ -1618,181 +1447,16 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 	case Raster::CAMERATEXTURE:
 		switch(src->type){
 		case Raster::CAMERA:
-			{
-			// read from the source, not whatever render target is bound
-			uint32 prevfb = currentFramebuffer;
-			bindFramebuffer(natsrc->fbo);
 			setActiveTexture(0);
 			glBindTexture(GL_TEXTURE_2D, natdst->texid);
 			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, (dst->height-src->height)-y,
 				0, 0, src->width, src->height);
 			glBindTexture(GL_TEXTURE_2D, boundTexture[0]);
-			bindFramebuffer(prevfb);
-			}
 			return 1;
 		}
 		break;
 	}
 	return 0;
-}
-
-/*
- * the scene's depth, for soft particles
- */
-
-static Raster *depthRaster;
-static uint32 depthFbo;
-static uint32 depthSrcFbo;	// the framebuffer depthRaster's format was taken from
-static bool32 depthFailed;	// the copy doesn't work here, not tried again
-static Camera *depthCam;
-static uint32 depthSerial;
-
-static void
-destroySceneDepth(void)
-{
-	if(depthFbo){
-		glDeleteFramebuffers(1, &depthFbo);
-		depthFbo = 0;
-	}
-	if(depthRaster){
-		depthRaster->destroy();
-		depthRaster = nil;
-	}
-	depthCam = nil;
-}
-
-// the format of the bound read framebuffer's depth, as glBlitFramebuffer wants the same on both sides. 0 if none
-static int32
-readDepthFormat(uint32 fbo, GLenum *attachment, GLenum *format, GLenum *type)
-{
-	GLenum depthAtt = fbo ? GL_DEPTH_ATTACHMENT : GL_DEPTH;
-	GLenum stencilAtt = fbo ? GL_STENCIL_ATTACHMENT : GL_STENCIL;
-	GLint obj = GL_NONE, depthBits = 0, stencilBits = 0, comp = GL_NONE;
-	glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, depthAtt, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &obj);
-	if(obj == GL_NONE)
-		return 0;
-	glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, depthAtt, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &depthBits);
-	glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, depthAtt, GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &comp);
-	obj = GL_NONE;
-	glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, stencilAtt, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &obj);
-	if(obj != GL_NONE)
-		glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, stencilAtt, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencilBits);
-
-	*attachment = stencilBits ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
-	*format = stencilBits ? GL_DEPTH_STENCIL : GL_DEPTH_COMPONENT;
-	if(comp == GL_FLOAT && depthBits == 32){
-		*type = stencilBits ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : GL_FLOAT;
-		return stencilBits == 8 ? GL_DEPTH32F_STENCIL8 : stencilBits == 0 ? GL_DEPTH_COMPONENT32F : 0;
-	}
-	if(stencilBits == 8){
-		*type = GL_UNSIGNED_INT_24_8;
-		return depthBits == 24 ? GL_DEPTH24_STENCIL8 : 0;
-	}
-	if(stencilBits != 0)
-		return 0;
-	switch(depthBits){
-	case 16:
-		*type = GL_UNSIGNED_SHORT;
-		return GL_DEPTH_COMPONENT16;
-	case 24:
-		*type = GL_UNSIGNED_INT;
-		return GL_DEPTH_COMPONENT24;
-	case 32:
-		*type = GL_UNSIGNED_INT;
-		return gl3Caps.gles ? 0 : GL_DEPTH_COMPONENT32;
-	}
-	return 0;
-}
-
-// depthRaster and its fbo, of the format of srcFbo's depth (bound for reading)
-static bool32
-makeSceneDepth(uint32 srcFbo, int32 w, int32 h)
-{
-	destroySceneDepth();
-
-	GLenum attachment, format, type;
-	int32 internalFormat = readDepthFormat(srcFbo, &attachment, &format, &type);
-	if(internalFormat == 0)
-		return 0;
-
-	depthRaster = Raster::create(w, h, 32, Raster::TEXTURE | Raster::DONTALLOCATE, PLATFORM_GL3);
-	if(depthRaster == nil)
-		return 0;
-	Gl3Raster *natras = GETGL3RASTEREXT(depthRaster);
-	natras->internalFormat = internalFormat;
-	natras->format = format;
-	natras->type = type;
-	natras->bpp = 4;
-	natras->hasAlpha = 0;
-	natras->autogenMipmap = 0;
-	natras->numLevels = 1;
-	glGenTextures(1, &natras->texid);
-	uint32 prev = bindTexture(natras->texid);
-	glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, w, h, 0, format, type, nil);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	natras->filterMode = Texture::NEAREST;
-	natras->addressU = Texture::CLAMP;
-	natras->addressV = Texture::CLAMP;
-	natras->maxAnisotropy = 1;
-	bindTexture(prev);
-
-	glGenFramebuffers(1, &depthFbo);
-	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, depthFbo);
-	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment, GL_TEXTURE_2D, natras->texid, 0);
-	GLenum none = GL_NONE;
-	glDrawBuffers(1, &none);
-	if(glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE){
-		destroySceneDepth();
-		return 0;
-	}
-	depthSrcFbo = srcFbo;
-	return 1;
-}
-
-Raster*
-sceneDepth(void)
-{
-	Camera *cam = (Camera*)engine->currentCamera;
-	if(cam == nil || cam->projection != Camera::PERSPECTIVE || depthFailed || gl3Caps.glversion < 30)
-		return nil;
-	if(depthRaster && depthCam == cam && depthSerial == cameraUpdateSerial)
-		return depthRaster;
-	ZoneScopedN("sceneDepth");
-	depthCam = nil;
-
-	Gl3Raster *natfb = GETGL3RASTEREXT(cam->frameBuffer->parent);
-	Rect r = getFramebufferRect(cam->frameBuffer);
-	if(r.w <= 0 || r.h <= 0)
-		return nil;
-
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, natfb->fbo);
-	bool32 fresh = 0;
-	if(depthRaster == nil || depthRaster->width != r.w || depthRaster->height != r.h || depthSrcFbo != natfb->fbo){
-		if(!makeSceneDepth(natfb->fbo, r.w, r.h)){
-			depthFailed = 1;
-			glBindFramebuffer(GL_FRAMEBUFFER, currentFramebuffer);
-			return nil;
-		}
-		fresh = 1;
-		// what's left from before, not to be taken for the copy's
-		for(int32 i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++);
-	}
-	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, depthFbo);
-	// a multisampled depth is resolved to one of its samples
-	glBlitFramebuffer(r.x, r.y, r.x+r.w, r.y+r.h, 0, 0, r.w, r.h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
-	bool32 failed = fresh && glGetError() != GL_NO_ERROR;
-	glBindFramebuffer(GL_FRAMEBUFFER, currentFramebuffer);
-	if(failed){
-		destroySceneDepth();
-		depthFailed = 1;
-		return nil;
-	}
-	depthSerial = cameraUpdateSerial;
-	depthCam = cam;
-	return depthRaster;
 }
 
 #ifdef LIBRW_SDL2
@@ -2014,7 +1678,6 @@ openSDL3(EngineOpenParams *openparams)
 	glGlobals.winHeight = openparams->height;
 	glGlobals.winTitle = openparams->windowtitle;
 	glGlobals.pWindow = openparams->window;
-	glGlobals.externalWindow = *openparams->window != nil;
 
 	memset(&gl3Caps, 0, sizeof(gl3Caps));
 
@@ -2057,56 +1720,11 @@ static struct {
 };
 
 static int
-startSDL3External(void)
-{
-	SDL_Window *win = *glGlobals.pWindow;
-	SDL_GLContext ctx = nil;
-
-	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, glGlobals.numSamples);
-
-	int i;
-	for(i = 0; profiles[i].gl; i++){
-		SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, profiles[i].gl);
-		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, profiles[i].major);
-		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, profiles[i].minor);
-
-		ctx = SDL_GL_CreateContext(win);
-		if(ctx){
-			gl3Caps.gles = profiles[i].gl == SDL_GL_CONTEXT_PROFILE_ES;
-			gl3Caps.glversion = profiles[i].major*10 + profiles[i].minor;
-			break;
-		}
-	}
-	if(ctx == nil){
-		RWERROR((ERR_GENERAL, SDL_GetError()));
-		return 0;
-	}
-
-	if (!((gl3Caps.gles ? gladLoadGLES2Loader : gladLoadGLLoader) ((GLADloadproc) SDL_GL_GetProcAddress, gl3Caps.glversion)) ) {
-		RWERROR((ERR_GENERAL, "gladLoadGLLoader failed"));
-		SDL_GL_DestroyContext(ctx);
-		return 0;
-	}
-
-	glGlobals.window = win;
-	glGlobals.glcontext = ctx;
-	glGlobals.presentWidth = 0;
-	glGlobals.presentHeight = 0;
-	glGlobals.presentOffX = 0;
-	glGlobals.presentOffY = 0;
-	return 1;
-}
-
-static int
 startSDL3(void)
 {
 	SDL_Window *win;
 	SDL_GLContext ctx;
 	DisplayMode *mode;
-
-	// the application owns the window, its size and fullscreen
-	if(glGlobals.externalWindow)
-		return startSDL3External();
 
 	mode = &glGlobals.modes[glGlobals.currentMode];
 
@@ -2165,8 +1783,7 @@ static int
 stopSDL3(void)
 {
 	SDL_GL_DestroyContext(glGlobals.glcontext);
-	if(!glGlobals.externalWindow)
-		SDL_DestroyWindow(glGlobals.window);
+	SDL_DestroyWindow(glGlobals.window);
 	return 1;
 }
 #elif defined(LIBRW_GLFW)
@@ -2469,7 +2086,6 @@ termOpenGL(void)
 {
 	closeIm3D();
 	closeIm2D();
-	destroySceneDepth();
 
 	defaultShader->destroy();
 	defaultShader = nil;
@@ -2482,9 +2098,6 @@ termOpenGL(void)
 
 	glDeleteTextures(1, &whitetex);
 	whitetex = 0;
-
-	destroyTimerQueries();
-	memoryInfoExtension = MEMINFO_UNKNOWN;
 
 	return 1;
 }
@@ -2614,11 +2227,7 @@ deviceSystemSDL3(DeviceReq req, void *arg, int32 n)
 		return 1;
 
 	case DEVICEGETSUBSSYSTEMINFO: {
-		// sdl3 names a display by its id, not its index
-		int count;
-		SDL_DisplayID *displays = SDL_GetDisplays(&count);
-		const char *display_name = displays && n >= 0 && n < count ? SDL_GetDisplayName(displays[n]) : nil;
-		SDL_free(displays);
+		const char *display_name = SDL_GetDisplayName(n);
 		if (display_name == nil)
 			return 0;
 		strncpy(((SubSystemInfo*)arg)->name, display_name, sizeof(SubSystemInfo::name));

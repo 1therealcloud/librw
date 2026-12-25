@@ -29,28 +29,29 @@ getLevelSize(Raster *raster, int32 level)
 
 	int w = raster->originalWidth;
 	int h = raster->originalHeight;
-
-	for(i = 0; i < level; i++){
-		if(w > 1)
-			w /= 2;
-		if(h > 1)
-			h /= 2;
-	}
+	int s = raster->originalStride;
+	int minDim = 1;
 
 #ifdef RW_OPENGL
-	// whole 4x4 blocks, the size needn't be a multiple of 4
 	switch(natras->internalFormat){
 	case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
 	case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
-		return (w+3)/4 * ((h+3)/4) * 8;
 	case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
 	case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
-		return (w+3)/4 * ((h+3)/4) * 16;
+		minDim = 4;
+		break;
 	}
 #endif
 
-	// halving the stride is wrong for odd widths
-	int s = level > 0 ? w*natras->bpp : raster->originalStride;
+	for(i = 0; i < level; i++){
+		if(w > minDim){
+			w /= 2;
+			s /= 2;
+		}
+		if(h > minDim)
+			h /= 2;
+	}
+
 	return s*h;
 }
 
@@ -269,12 +270,6 @@ rasterCreateZbuffer(Raster *raster)
 #endif
 
 
-bool32
-rasterHasAlpha(Raster *raster)
-{
-	return GETGL3RASTEREXT(raster)->hasAlpha;
-}
-
 void
 allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha)
 {
@@ -462,8 +457,6 @@ rasterLock(Raster *raster, int32 level, int32 lockMode)
 			if(raster->height > 1)
 				raster->height /= 2;
 		}
-		if(!natras->isCompressed && level > 0)
-			raster->stride = raster->width*natras->bpp;
 
 		allocSz = getLevelSize(raster, level);
 		px = (uint8*)rwMalloc(allocSz, MEMDUR_EVENT | ID_DRIVER);
@@ -507,10 +500,6 @@ assert(natras->format == GL_RGBA);
 	case Raster::CAMERA:
 		if(lockMode & Raster::PRIVATELOCK_WRITE)
 			assert(0 && "can't lock framebuffer for writing");
-		// the unlock puts back the size the app gave the camera since its creation, not the creation size
-		raster->originalWidth = raster->width;
-		raster->originalHeight = raster->height;
-		raster->originalStride = raster->stride;
 		raster->width = glGlobals.presentWidth;
 		raster->height = glGlobals.presentHeight;
 		raster->stride = raster->width*natras->bpp;
@@ -520,10 +509,7 @@ assert(natras->format == GL_RGBA);
 		assert(raster->pixels == nil);
 		raster->pixels = px;
 		glReadBuffer(GL_BACK);
-		// rows are tightly packed, gl pads them to 4 by default
-		glPixelStorei(GL_PACK_ALIGNMENT, 1);
 		glReadPixels(0, 0, raster->width, raster->height, GL_RGB, GL_UNSIGNED_BYTE, px);
-		glPixelStorei(GL_PACK_ALIGNMENT, 4);
 
 		raster->privateFlags = lockMode;
 		break;
@@ -705,15 +691,11 @@ rasterFromImage(Raster *raster, Image *image)
 	case 4:
 	default:
 	err:
-		if(truecolimg)
-			truecolimg->destroy();
 		RWERROR((ERR_INVRASTER));
 		return 0;
 	}
 
-	// only level 0 decides alpha, smaller mips must not overwrite it
-	if(raster->width == raster->originalWidth && raster->height == raster->originalHeight)
-		natras->hasAlpha = image->hasAlpha();
+	natras->hasAlpha = image->hasAlpha();
 
 	bool unlock = false;
 	if(raster->pixels == nil){
@@ -754,6 +736,12 @@ rasterToImage(Raster *raster)
 	int32 depth;
 	Image *image;
 
+	bool unlock = false;
+	if(raster->pixels == nil){
+		raster->lock(0, Raster::LOCKREAD);
+		unlock = true;
+	}
+
 	Gl3Raster *natras = GETGL3RASTEREXT(raster);
 	if(natras->isCompressed){
 		// TODO
@@ -790,14 +778,7 @@ rasterToImage(Raster *raster)
 		RWERROR((ERR_INVRASTER));
 		return nil;
 	}
-
-	// lock only after validating so error returns don't leave it locked
-	bool unlock = false;
-	if(raster->pixels == nil){
-		raster->lock(0, Raster::LOCKREAD);
-		unlock = true;
-	}
-
+		
 	uint8 *in, *out;
 	image = Image::create(raster->width, raster->height, depth);
 	image->allocate();
@@ -891,8 +872,7 @@ destroyNativeRaster(void *object, int32 offset, int32)
 	natras->texid = 0;
 	natras->fbo = 0;
 
-	rwFree(natras->backingStore);
-	natras->backingStore = nil;
+	free(natras->backingStore);
 
 #endif
 	return object;
