@@ -2146,12 +2146,13 @@ showRaster(Raster *raster, uint32 flags)
 	beginFrame();
 	if(!vkGlobals.frameStarted)
 		return;
+	endRendering();
+	resolveColor();
 	// everything queued goes in before the frame ends
 	recordCmd();
 #ifdef TRACY_ENABLE
 	streamCloseZones();
 #endif
-	endRendering();
 	VkCommandBuffer cmd = streamFinishCmd();
 	if(!vkGlobals.minimized){
 		applyGamma(cmd);
@@ -2596,6 +2597,12 @@ startVulkan(void)
 	vkGlobals.queueFamily = dev.get_queue_index(vkb::QueueType::graphics).value();
 	vkGetPhysicalDeviceProperties(vkGlobals.physDevice, &vkGlobals.props);
 	vkCaps.maxAnisotropy = vkGlobals.props.limits.maxSamplerAnisotropy;
+	VkPhysicalDeviceDepthStencilResolveProperties resolveProps = {
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES };
+	VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+	props2.pNext = &resolveProps;
+	vkGetPhysicalDeviceProperties2(vkGlobals.physDevice, &props2);
+	vkGlobals.depthResolveMax = (resolveProps.supportedDepthResolveModes & VK_RESOLVE_MODE_MAX_BIT) != 0;
 
 	// memory
 	VmaVulkanFunctions vf = {};

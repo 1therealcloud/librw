@@ -13,6 +13,8 @@ bool32 rasterRenderFast(Raster *raster, int32 x, int32 y);
 void beginRendering(void);
 void endRendering(void);
 bool inRendering(void);
+// the multisampled colour into the swapchain image, before that is read, ends the rendering. nothing when it has it all
+void resolveColor(void);
 // vkstate's depth test for setFarDepth
 void setFarDepthState(bool32 on);
 
@@ -21,19 +23,26 @@ void setFarDepthState(bool32 on);
 // false without a readable depth buffer
 struct DepthReadPass
 {
-	VkImageView depthView;	// multisampled when samples > 1
+	VkImageView depthView;	// multisampled when samples > 1. single sampled with DEPTHREAD_RESOLVED
 	VkFormat colorFormat;
 	VkFormat depthFormat;
 	uint32 samples;
 	Rect rect;	// the camera's viewport in the image's rows
 	bool32 bottomUp;	// row 0 is gl's bottom one
 };
-bool32 beginDepthReadPass(DepthReadPass *pass);
+enum {
+	// optimisation: one sample of the multisampled depth, the farthest, where the device can. the multisampled one
+	// costs more to make readable. not with beginDepthReadColor
+	DEPTHREAD_RESOLVED = 1,
+	// blitTargetColor is used in it
+	DEPTHREAD_COLOR = 2
+};
+bool32 beginDepthReadPass(DepthReadPass *pass, uint32 flags = 0);
 // the same but only queued, for what records on the stream's worker
-bool32 queueDepthReadPass(DepthReadPass *pass);
+bool32 queueDepthReadPass(DepthReadPass *pass, uint32 flags = 0);
 void beginDepthReadColor(bool32 depthTest);
 void endDepthReadPass(bool32 colorBegun);
-// in a depth read pass before beginDepthReadColor: the camera's resolved colour in its viewport scaled into all of
+// in a DEPTHREAD_COLOR pass before beginDepthReadColor: the camera's resolved colour in its viewport scaled into all of
 // dst with filter, top row first. dst is left a transfer destination
 bool32 blitTargetColor(Raster *dst, VkFilter filter);
 // the same into the top left of an image at least the viewport's size, already a transfer destination

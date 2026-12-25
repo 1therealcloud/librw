@@ -4482,9 +4482,9 @@ copyScene(void)
 	RtShadowPush push;
 	if(cam == nil || !setShadowPush(&push, cam))
 		return 0;
-	// the camera's pass ends, it resolves the multisampled colour, and its depth turns readable
+	// the camera's pass ends, its colour and depth are resolved and the depth turns readable
 	DepthReadPass pass;
-	if(!beginDepthReadPass(&pass))
+	if(!beginDepthReadPass(&pass, DEPTHREAD_RESOLVED | DEPTHREAD_COLOR))
 		return 0;
 	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "scene copy");
@@ -4531,7 +4531,7 @@ copySceneDist(Raster **raster)
 	if(cam == nil || !setShadowPush(&push, cam))
 		return 0;
 	DepthReadPass pass;
-	if(!beginDepthReadPass(&pass))
+	if(!beginDepthReadPass(&pass, DEPTHREAD_RESOLVED))
 		return 0;
 	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "scene distance");
@@ -4798,7 +4798,7 @@ occlusionCapture(uint32 tag)
 	if(vkAllocateDescriptorSets(vkGlobals.device, &ainfo, &set) != VK_SUCCESS)
 		return;
 	DepthReadPass pass;
-	if(!queueDepthReadPass(&pass))
+	if(!queueDepthReadPass(&pass, DEPTHREAD_RESOLVED))
 		return;
 	setPassPush(&push, &pass);
 

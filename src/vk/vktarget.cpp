@@ -35,7 +35,6 @@ struct Target
 	Raster *zb;
 	VkImage colorImage;
 	VkImageView colorView;
-	VkImageView resolveView;	// swapchain image when multisampled
 	VkImageView depthView;
 	uint32 samples;
 	VkFormat colorFormat;
@@ -47,6 +46,8 @@ struct Target
 
 static Target target;
 static bool rendering;
+// the multisampled images have what their single sampled ones don't yet
+static bool colorDirty, depthDirty;
 static bool32 farDepth;
 
 void
@@ -105,8 +106,11 @@ makeImageBarrier(VkImageMemoryBarrier2 *out, VkImage image, VkImageAspectFlags a
 	layoutMasks(oldLayout, &b.srcStageMask, &b.srcAccessMask);
 	layoutMasks(newLayout, &b.dstStageMask, &b.dstAccessMask);
 	// the swapchain's acquire semaphore waits at color output, start the transition there too
-	if(oldLayout == VK_IMAGE_LAYOUT_UNDEFINED || oldLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+	if(oldLayout == VK_IMAGE_LAYOUT_UNDEFINED || oldLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR){
 		b.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+		// the stand-in is the last frame's too
+		b.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	}
 	b.oldLayout = oldLayout;
 	b.newLayout = newLayout;
 	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -214,11 +218,8 @@ setFrameBuffer(Camera *cam)
 		target.extent.height = fb->height;
 		target.samples = 1;
 	}
-	target.resolveView = VK_NULL_HANDLE;
-	if(target.samples > 1){
-		target.resolveView = target.colorView;
+	if(target.samples > 1)
 		target.colorView = vkGlobals.msaaColorView;
-	}
 	if(zb){
 		VkRaster *natzb = GETVKRASTEREXT(zb);
 		// the z raster isn't read back, multisampled depth takes its place as gl's default framebuffer does
@@ -296,11 +297,9 @@ beginRendering(void)
 	color.loadOp = loadClear & VK_IMAGE_ASPECT_COLOR_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 	color.clearValue = loadClearColor;
 	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	if(target.resolveView){
-		color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-		color.resolveImageView = target.resolveView;
-		color.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	}
+	// optimisation: resolved when it's read, not at the end of each pass
+	if(target.samples > 1)
+		colorDirty = depthDirty = true;
 
 	VkRenderingAttachmentInfo depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 	depth.imageView = target.depthView;
@@ -339,6 +338,121 @@ endRendering(void)
 
 bool inRendering(void) { return rendering; }
 
+// a barrier without the masks of a layout
+static void
+queueImageBarrier(VkImage image, VkImageAspectFlags aspect, VkImageLayout oldLayout, VkImageLayout newLayout,
+	VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
+{
+	VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+	b.srcStageMask = srcStage;
+	b.srcAccessMask = srcAccess;
+	b.dstStageMask = dstStage;
+	b.dstAccessMask = dstAccess;
+	b.oldLayout = oldLayout;
+	b.newLayout = newLayout;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = image;
+	b.subresourceRange.aspectMask = aspect;
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.layerCount = 1;
+	streamBarrier(&b);
+}
+
+void
+resolveColor(void)
+{
+	if(!colorDirty)
+		return;
+	endRendering();
+	colorDirty = false;
+	VkImageLayout *l = getSwapchainLayout();
+	queueTransitionImage(getSwapchainImage(), VK_IMAGE_ASPECT_COLOR_BIT, *l, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	*l = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	const VkAccessFlags2 access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	queueImageBarrier(vkGlobals.msaaColor, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, access);
+
+	// a pass without draws
+	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	color.imageView = vkGlobals.msaaColorView;
+	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+	color.resolveImageView = getSwapchainView();
+	color.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+	info.renderArea.extent = vkGlobals.msaaExtent;
+	info.layerCount = 1;
+	info.colorAttachmentCount = 1;
+	info.pColorAttachments = &color;
+	streamBeginRendering(&info);
+	streamEndRendering();
+}
+
+// the farthest sample of the multisampled depth into the z raster, left readable. nothing else has a use for the
+// raster's image while the camera is multisampled
+static bool
+resolveDepth(void)
+{
+	VkRaster *natzb = GETVKRASTEREXT(target.zb);
+	if(!vkGlobals.depthResolveMax || natzb->image == VK_NULL_HANDLE || natzb->view == VK_NULL_HANDLE ||
+	   natzb->format != vkGlobals.depthFormat ||
+	   (uint32)natzb->imageWidth < target.extent.width || (uint32)natzb->imageHeight < target.extent.height)
+		return false;
+	endRendering();
+	natzb->useSerial = recordSerial;
+	if(!depthDirty && natzb->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+		return true;
+	depthDirty = false;
+
+	const VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT |
+		(hasStencil(natzb->format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+	const VkPipelineStageFlags2 tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+	const VkPipelineStageFlags2 readers = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	// a resolve reads and writes at the colour output, depth too
+	const VkPipelineStageFlags2 output = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	queueImageBarrier(vkGlobals.msaaDepth, aspect,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		tests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		tests | output, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+	// what it had is dropped
+	queueImageBarrier(natzb->image, aspect,
+		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		tests | readers | output, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+		output, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+
+	VkRenderingAttachmentInfo depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	depth.imageView = vkGlobals.msaaDepthView;
+	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+	depth.resolveMode = VK_RESOLVE_MODE_MAX_BIT;
+	depth.resolveImageView = natzb->view;
+	depth.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+	info.renderArea.extent = target.extent;
+	info.layerCount = 1;
+	info.pDepthAttachment = &depth;
+	streamBeginRendering(&info);
+	streamEndRendering();
+
+	// the draws after it write the multisampled one
+	queueImageBarrier(vkGlobals.msaaDepth, aspect,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		output, VK_ACCESS_2_NONE,
+		tests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+	queueImageBarrier(natzb->image, aspect,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+		output, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, readers, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	natzb->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	return true;
+}
+
 void
 setFarDepth(bool32 on)
 {
@@ -348,14 +462,18 @@ setFarDepth(bool32 on)
 		queueViewport();
 }
 
+// the open pass reads the multisampled depth itself
+static bool depthReadMsaa;
+
 bool32
-queueDepthReadPass(DepthReadPass *pass)
+queueDepthReadPass(DepthReadPass *pass, uint32 flags)
 {
 	beginFrame();
 	if(!vkGlobals.frameStarted || target.fb == nil || target.zb == nil)
 		return 0;
+	bool resolved = target.samples > 1 && flags & DEPTHREAD_RESOLVED && resolveDepth();
 	VkImageView depthView;
-	if(target.samples > 1)
+	if(target.samples > 1 && !resolved)
 		depthView = vkGlobals.msaaDepthReadView;
 	else
 		depthView = GETVKRASTEREXT(target.zb)->view;
@@ -363,25 +481,28 @@ queueDepthReadPass(DepthReadPass *pass)
 		return 0;
 
 	endRendering();
-	if(target.samples > 1)
+	if(flags & DEPTHREAD_COLOR && target.samples > 1)
+		resolveColor();
+	depthReadMsaa = target.samples > 1 && !resolved;
+	if(depthReadMsaa)
 		queueTransitionImage(vkGlobals.msaaDepth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
 			VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
-	else
+	else if(!resolved)
 		queueTransitionRaster(target.zb, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
 
 	pass->depthView = depthView;
 	pass->colorFormat = target.colorFormat;
 	pass->depthFormat = target.depthFormat;
-	pass->samples = target.samples;
+	pass->samples = resolved ? 1 : target.samples;
 	pass->rect = target.rect;
 	pass->bottomUp = target.bottomUp;
 	return 1;
 }
 
 bool32
-beginDepthReadPass(DepthReadPass *pass)
+beginDepthReadPass(DepthReadPass *pass, uint32 flags)
 {
-	if(!queueDepthReadPass(pass))
+	if(!queueDepthReadPass(pass, flags))
 		return 0;
 	recordCmd();
 	return 1;
@@ -392,7 +513,8 @@ beginDepthReadColor(bool32 depthTest)
 {
 	VkCommandBuffer cmd = recordCmd();
 	transitionColor(cmd, target.fb->parent, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	// the camera's rendering resolves the multisampled color when it ends, not this
+	if(target.samples > 1)
+		colorDirty = true;
 	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 	color.imageView = target.colorView;
 	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -424,7 +546,7 @@ endDepthReadPass(bool32 colorBegun)
 	if(colorBegun)
 		vkCmdEndRendering(recordCmd());
 	// beginRendering takes the z raster back
-	if(target.samples > 1)
+	if(depthReadMsaa)
 		queueTransitionImage(vkGlobals.msaaDepth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
 			VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 	beginRendering();
@@ -733,6 +855,7 @@ restoreDepth(void)
 	}
 	TracyVkZone(tracyCtx, recordCmd(), "rt depth restore");
 	copyDepth(false);
+	depthDirty = true;
 }
 
 void
@@ -810,7 +933,10 @@ beginUpdate(Camera *cam)
 void
 endUpdate(Camera *cam)
 {
-	endRendering();
+	// optimisation: the frame's own pass stays open, the next update of the camera mostly goes on in it. what can't be
+	// in a pass ends it
+	if(target.fb == nil || target.fb->parent->type != Raster::CAMERA)
+		endRendering();
 }
 
 void
@@ -896,6 +1022,7 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 			// copies can't happen inside a render pass, the next draw begins it again
 			bool wasRendering = rendering;
 			endRendering();
+			resolveColor();
 			VkCommandBuffer cmd = recordCmd();
 			VkRaster *natdst = GETVKRASTEREXT(dst);
 			VkImageLayout dstLayout = natdst->layout;
@@ -996,6 +1123,8 @@ readbackRaster(Raster *raster, uint8 *out)
 	// what the frame drew so far has to be finished first
 	bool wasRendering = rendering;
 	endRendering();
+	if(fb->type == Raster::CAMERA)
+		resolveColor();
 	submitAndWait();
 
 	VkCommandBuffer cmd = beginOneTimeCmd();

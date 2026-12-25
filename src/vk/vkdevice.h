@@ -111,6 +111,7 @@ struct VkGlobals
 	bool32 tessellation;
 	// depthBounds, the occlusion's blend's test
 	bool32 depthBounds;
+	bool32 depthResolveMax;	// a multisampled depth's farthest sample
 	bool32 multiDrawIndirect;	// and the first instance of indirect draws
 	bool32 drawIndirectCount;	// with ray queries, the gpu culled draws
 	// pipelineFragmentShadingRate, setCoarseShading
