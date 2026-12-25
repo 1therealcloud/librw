@@ -65,6 +65,7 @@ Raster::create(int32 width, int32 height, int32 depth, int32 format, int32 platf
 	raster->parent = raster;
 	raster->offsetX = 0;
 	raster->offsetY = 0;
+	raster->refCount = 1;
 	raster->platform = platform ? platform : rw::platform;
 	raster->type = format & 0x7;
 	raster->flags = format & 0xF8;
@@ -103,6 +104,8 @@ Raster::subRaster(Raster *parent, Rect *r)
 void
 Raster::destroy(void)
 {
+	if(--this->refCount > 0)
+		return;
 	s_plglist.destruct(this);
 	rwFree(this);
 	numAllocated--;
@@ -111,6 +114,8 @@ Raster::destroy(void)
 uint8*
 Raster::lock(int32 level, int32 lockMode)
 {
+	// the others' pixels would change too
+	assert((lockMode & LOCKWRITE) == 0 || this->refCount == 1);
 	return engine->driver[this->platform]->rasterLock(this, level, lockMode);
 }
 

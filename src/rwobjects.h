@@ -246,12 +246,15 @@ struct Raster
 	// subraster
 	Raster *parent;
 	int32 offsetX, offsetY;
+	// textures with the same pixels can share a raster, it's gone with the last destroy
+	int32 refCount;
 
 	static int32 numAllocated;
 
 	static Raster *create(int32 width, int32 height, int32 depth,
 	                      int32 format, int32 platform = 0);
 	void subRaster(Raster *parent, Rect *r);
+	void addRef(void) { this->refCount++; }
 	void destroy(void);
 	static bool32 imageFindRasterFormat(Image *image, int32 type,
 		int32 *pWidth, int32 *pHeight, int32 *pDepth, int32 *pFormat, int32 platform = 0);
