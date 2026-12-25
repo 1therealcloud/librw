@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <assert.h>
 
 #include "rwbase.h"
@@ -21,7 +22,9 @@ void
 defaultBeginUpdateCB(Camera *cam)
 {
 	engine->currentCamera = cam;
-	Frame::syncDirty();
+	// optimisation: not all that's dirty, most of it isn't seen. getLTM synchs
+	// what's asked for
+	cam->getFrame()->syncHierarchy();
 	engine->device.beginUpdate(cam);
 }
 
@@ -35,7 +38,8 @@ static void
 buildPlanes(Camera *cam)
 {
 	V3d *c = cam->frustumCorners;
-	FrustumPlane *p = cam->frustumPlanes;
+	// another thread may be testing against the camera's, it doesn't see a half made one
+	FrustumPlane p[6];
 	V3d v51 = sub(c[1], c[5]);
 	V3d v73 = sub(c[3], c[7]);
 
@@ -84,6 +88,7 @@ buildPlanes(Camera *cam)
 	p[5].closestX = p[5].plane.normal.x < 0.0f ? 0 : 1;
 	p[5].closestY = p[5].plane.normal.y < 0.0f ? 0 : 1;
 	p[5].closestZ = p[5].plane.normal.z < 0.0f ? 0 : 1;
+	memcpy(cam->frustumPlanes, p, sizeof(p));
 }
 
 static void
@@ -387,7 +392,7 @@ Camera::setNearPlane(float32 near)
 	this->nearPlane = near;
 	calczShiftScale(this);
 	if(this->getFrame())
-		this->getFrame()->updateObjects();
+		this->getFrame()->updateAttached();
 }
 
 void
@@ -396,7 +401,7 @@ Camera::setFarPlane(float32 far)
 	this->farPlane = far;
 	calczShiftScale(this);
 	if(this->getFrame())
-		this->getFrame()->updateObjects();
+		this->getFrame()->updateAttached();
 }
 
 void
@@ -404,7 +409,7 @@ Camera::setViewWindow(const V2d *window)
 {
 	this->viewWindow = *window;
 	if(this->getFrame())
-		this->getFrame()->updateObjects();
+		this->getFrame()->updateAttached();
 }
 
 void
@@ -412,7 +417,7 @@ Camera::setViewOffset(const V2d *offset)
 {
 	this->viewOffset = *offset;
 	if(this->getFrame())
-		this->getFrame()->updateObjects();
+		this->getFrame()->updateAttached();
 }
 
 void
@@ -420,7 +425,7 @@ Camera::setProjection(int32 proj)
 {
 	this->projection = proj;
 	if(this->getFrame())
-		this->getFrame()->updateObjects();
+		this->getFrame()->updateAttached();
 }
 
 int32

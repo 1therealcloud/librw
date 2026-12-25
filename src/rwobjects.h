@@ -79,6 +79,8 @@ struct Frame
 	void scale(const V3d *scale, CombineOp op = rw::COMBINEPOSTCONCAT);
 	void transform(const Matrix *mat, CombineOp op = rw::COMBINEPOSTCONCAT);
 	void updateObjects(void);
+	// the objects on it changed, not its matrix
+	void updateAttached(void);
 
 
 	void subtreeHasObjects(void);
@@ -90,6 +92,7 @@ struct Frame
 	static void registerModule(void);
 #endif
 	static void syncDirty(void);
+	void syncHierarchy(void);
 	// a thread other than the main one: updateObjects synchs at once, the dirty list is the main thread's
 	static void syncAtOnce(bool32 on);
 };
