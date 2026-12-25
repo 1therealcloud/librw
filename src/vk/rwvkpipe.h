@@ -208,6 +208,7 @@ enum {
 	SCENE_MESHES = 65536,
 	SCENE_DRAWS = 131072,	// a frame's records and draws, the candidates' meshes past it aren't drawn
 	SCENE_CANDIDATES = 32768,	// a dispatch's
+	SCENE_TESTS = 1024,	// a dispatch's spheres, their feedback slots after the instances'
 	SCENE_BUCKETS = 256,	// vertex inputs, a model of another one isn't made
 	// an instance's flags: its group's draws are sceneDraw's, the rest are the app's
 	SCENE_CULL_NONE = 1,
@@ -243,6 +244,13 @@ struct SceneMesh
 	uint32 texture, samplers, envTexture, pad;
 	float32 envFactor[4];
 };
+// a sphere that's only tested, nothing's drawn for it
+struct SceneTest
+{
+	float32 sphere[4];	// the centre and radius
+	uint32 slot;	// below SCENE_TESTS, the app's: its feedback is SCENE_INSTANCES + it
+	uint32 pad[3];
+};
 // the cull shader's push constants, device addresses
 struct ScenePush
 {
@@ -256,8 +264,12 @@ struct ScenePush
 	uint64 feedback;	// the app's, a uint32 an instance the host reads (sceneFeedback)
 	uint32 numCandidates;
 	uint32 frame;	// the dispatch's number, from 1
+	uint64 tests;	// SceneTest
+	uint32 numTests;
+	uint32 pad;
 };
-// once, the app's cull shader: local size 64, a candidate a thread. false if it can't
+// once, the app's cull shader: local size 64, a candidate or a test a thread, the tests after the
+// candidates. false if it can't
 bool32 sceneInit(const uint32 *code, uint32 size);
 // the header's meshes as a model, its handle, -1 if they can't be: as batchAtomic's, but all meshes drawn. once a
 // frame for each the frame's candidates have, before the dispatch, the dispatch leaves out what wasn't checked
@@ -274,12 +286,14 @@ void sceneSetInstance(int32 instance, int32 model, const Matrix *world, uint32 f
 // the frame's commands begin, false if there's no frame. before batchLightSet
 bool32 sceneBeginFrame(void);
 // the frame's candidates, n pairs of an instance and the app's lights, culled with the app's params. after
-// sceneBeginFrame, outside the camera's update. false if nothing's drawn this frame
-bool32 sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size);
+// sceneBeginFrame, outside the camera's update. false if nothing's drawn this frame. number is the dispatch's as in
+// sceneFeedback, 0 if there's none and the tests weren't made
+bool32 sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size,
+	const SceneTest *tests = nil, int32 numTests = 0, uint32 *number = nil);
 // the group's draws in the pass's state, as batchFlush's. any number of times a frame
 void sceneDraw(int32 group, Shader *shader);
-// what the app's shader wrote to the feedback table, nil if there's none. done is the last dispatch's number the gpu
-// finished, 0 if none yet. later ones' writes may be in it too
+// what the app's shader wrote to the feedback table, the instances' then the tests', nil if there's none. done is the
+// last dispatch's number the gpu finished, 0 if none yet. later ones' writes may be in it too
 const uint32 *sceneFeedback(uint32 *done);
 
 int32 lightingCB(Atomic *atomic);

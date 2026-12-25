@@ -3285,13 +3285,13 @@ sceneInit(const uint32 *code, uint32 size)
 		}
 	}
 	uint8 *feedback;
-	if(!sceneCreateBuffer((VkDeviceSize)SCENE_INSTANCES*sizeof(uint32), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 2,
+	if(!sceneCreateBuffer((VkDeviceSize)(SCENE_INSTANCES + SCENE_TESTS)*sizeof(uint32), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 2,
 	                      &sceneFeedbackBuf, &sceneFeedbackAlloc, &feedback, &sceneFeedbackAddr)){
 		sceneClose();
 		return 0;
 	}
 	sceneFeedbackData = (uint32*)feedback;
-	memset(sceneFeedbackData, 0, SCENE_INSTANCES*sizeof(uint32));
+	memset(sceneFeedbackData, 0, (SCENE_INSTANCES + SCENE_TESTS)*sizeof(uint32));
 	vmaFlushAllocation(vkGlobals.allocator, sceneFeedbackAlloc, 0, VK_WHOLE_SIZE);
 
 	uint32 dur = MEMDUR_EVENT | ID_DRIVER;
@@ -3540,8 +3540,11 @@ sceneCopyCB(VkCommandBuffer cmd, const void *data)
 }
 
 bool32
-sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size)
+sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size, const SceneTest *tests,
+	int32 numTests, uint32 *number)
 {
+	if(number)
+		*number = 0;
 	sceneResetDraws();
 	if(scenePipeline == VK_NULL_HANDLE)
 		return 0;
@@ -3560,9 +3563,11 @@ sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size
 	uint32 numCopies = 0;
 	if(n > SCENE_CANDIDATES)
 		n = SCENE_CANDIDATES;
-	// the candidates, bases and params get their room first
+	if(numTests > SCENE_TESTS)
+		numTests = SCENE_TESTS;
+	// the candidates, tests, bases and params get their room first
 	VkDeviceSize end = SCENE_UPLOAD - sceneAlign((VkDeviceSize)n*8, 16) - sceneAlign(SCENE_INDICES*8, 16) -
-		sceneAlign(size, 16) - 64;
+		sceneAlign(size, 16) - numTests*sizeof(SceneTest) - 64;
 
 	// models
 	int32 kept = 0;
@@ -3613,11 +3618,12 @@ sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size
 
 	// the candidates of checked models' uploaded instances, the room of their buckets
 	end = SCENE_UPLOAD;
-	VkDeviceSize candOff, basesOff, paramsOff;
+	VkDeviceSize candOff, testsOff, basesOff, paramsOff;
 	uint32 *cand = (uint32*)sceneRingAlloc(r, &pos, end, (VkDeviceSize)(n > 0 ? n : 1)*8, &candOff);
+	uint8 *dtests = sceneRingAlloc(r, &pos, end, (numTests > 0 ? numTests : 1)*sizeof(SceneTest), &testsOff);
 	uint32 *bases = (uint32*)sceneRingAlloc(r, &pos, end, SCENE_INDICES*8, &basesOff);
 	uint8 *dparams = sceneRingAlloc(r, &pos, end, size > 0 ? size : 16, &paramsOff);
-	if(cand == nil || bases == nil || dparams == nil){
+	if(cand == nil || dtests == nil || bases == nil || dparams == nil){
 		if(wasRendering)
 			beginRendering();
 		return 0;
@@ -3657,9 +3663,11 @@ sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size
 	}
 	if(size)
 		memcpy(dparams, params, size);
+	if(numTests > 0)
+		memcpy(dtests, tests, numTests*sizeof(SceneTest));
 	vmaFlushAllocation(vkGlobals.allocator, r->alloc, 0, pos);
 
-	if(m > 0){
+	if(m > 0 || numTests > 0){
 		SceneDispatch d;
 		d.ring = r->buf;
 		d.dev = sceneDev;
@@ -3667,7 +3675,7 @@ sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size
 		d.numCopies = numCopies;
 		d.countsOffset = sceneCountOffset;
 		d.countsSize = SCENE_INDICES*sizeof(uint32);
-		d.numGroups = (m + SCENE_GROUP_SIZE-1)/SCENE_GROUP_SIZE;
+		d.numGroups = (m + numTests + SCENE_GROUP_SIZE-1)/SCENE_GROUP_SIZE;
 		ScenePush *p = &d.push;
 		memset(p, 0, sizeof(*p));
 		p->candidates = r->addr + candOff;
@@ -3682,9 +3690,13 @@ sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size
 		p->feedback = sceneFeedbackAddr;
 		p->numCandidates = m;
 		p->frame = frame+1;
+		p->tests = r->addr + testsOff;
+		p->numTests = numTests;
 		streamCall(sceneDispatchCB, &d, sizeof(d));
 		sceneFrameDispatch[vkGlobals.frame] = frame+1;
-		sceneDispatched = 1;
+		sceneDispatched = m > 0;
+		if(number)
+			*number = frame+1;
 	}else if(numCopies){
 		// the tables still change
 		SceneDispatch d = {};
