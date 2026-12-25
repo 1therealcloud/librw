@@ -290,22 +290,18 @@ Raster *sceneDistance(void);
 enum { OCCLUSION_W = 256, OCCLUSION_H = 144, OCCLUSION_LEVELS = 9 };
 struct OcclusionDepth
 {
-	const float32 *levels[OCCLUSION_LEVELS];	// nil for the gpu's
 	float32 viewProj[16];	// relative to camPos to gl's clip space, column major: clip[r] is the sum of [c*4+r]*v[c]
 	V3d camPos;
 	float32 pixelToNdc[4];	// ndc = pixel*[0,1] + [2,3]
 	int32 rect[4];	// the viewport in pixels
 	uint32 tag;
 };
-bool32 occlusionSupported(void);
 // the batched draws (batchBegin in rwvkpipe.h), with descriptor indexing, buffer addresses and multi draw indirect
 bool32 batchSupported(void);
 // the gpu culled draws (sceneInit in rwvkpipe.h), with the batched draws and draw indirect count
 bool32 sceneSupported(void);
 // once a frame after the opaque scene, ends the camera's pass
 void occlusionCapture(uint32 tag);
-// the latest one the gpu finished, valid until the next frame begins
-const OcclusionDepth *occlusionDepth(void);
 // the last one captured, for the gpu's work queued after it (a sceneDispatch of the next frame): address is its levels'
 // floats. nil before the first or without buffer addresses
 const OcclusionDepth *occlusionDepth(uint64 *address);

@@ -208,7 +208,7 @@ enum {
 	SCENE_MESHES = 65536,
 	SCENE_DRAWS = 131072,	// a frame's records and draws, the candidates' meshes past it aren't drawn
 	SCENE_CANDIDATES = 32768,	// a dispatch's
-	SCENE_TESTS = 1024,	// a dispatch's spheres, their feedback slots after the instances'
+	SCENE_TESTS = 8192,	// a dispatch's spheres, their feedback slots after the instances'
 	SCENE_BUCKETS = 256,	// vertex inputs, a model of another one isn't made
 	// an instance's flags: its group's draws are sceneDraw's, the rest are the app's
 	SCENE_CULL_NONE = 1,
@@ -244,12 +244,14 @@ struct SceneMesh
 	uint32 texture, samplers, envTexture, pad;
 	float32 envFactor[4];
 };
-// a sphere that's only tested, nothing's drawn for it
+// a sphere or a box that's only tested, nothing's drawn for it
 struct SceneTest
 {
-	float32 sphere[4];	// the centre and radius
+	float32 sphere[4];	// the centre and radius, what's added to the box's sides
+	float32 axes[3][4];	// the box's, unit ones, with half its size along them
 	uint32 slot;	// below SCENE_TESTS, the app's: its feedback is SCENE_INSTANCES + it
-	uint32 pad[3];
+	uint32 box;
+	uint32 pad[2];
 };
 // the cull shader's push constants, device addresses
 struct ScenePush
@@ -268,12 +270,17 @@ struct ScenePush
 	uint32 numTests;
 	uint32 pad;
 };
+struct BatchCache;
 // once, the app's cull shader: local size 64, a candidate or a test a thread, the tests after the
 // candidates. false if it can't
 bool32 sceneInit(const uint32 *code, uint32 size);
 // the header's meshes as a model, its handle, -1 if they can't be: as batchAtomic's, but all meshes drawn. once a
 // frame for each the frame's candidates have, before the dispatch, the dispatch leaves out what wasn't checked
 int32 sceneModel(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen);
+// a model of the header's meshes with other materials, the atomic has them now. cache is the app's, nil at first, for
+// the same header until sceneFreeCache
+int32 sceneModel(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, BatchCache **cache);
+void sceneFreeCache(BatchCache **cache);
 // a handle sceneModel gave before, checked for this dispatch without its atomic: what changed in the atomic's
 // materials since isn't seen until sceneModel checks it again. -1 if the model's gone
 int32 sceneKeepModel(int32 model);

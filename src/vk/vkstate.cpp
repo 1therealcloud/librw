@@ -2519,13 +2519,19 @@ static void sceneUpdateModel(BatchCache *c, InstanceDataHeader *header);
 static void sceneFreeModel(int32 model);
 
 void
-batchFreeCache(InstanceDataHeader *header)
+sceneFreeCache(BatchCache **cache)
 {
-	BatchCache *c = getVkHeader(header)->batch;
+	BatchCache *c = *cache;
 	if(c && c->sceneModel >= 0)
 		sceneFreeModel(c->sceneModel);
 	rwFree(c);
-	getVkHeader(header)->batch = nil;
+	*cache = nil;
+}
+
+void
+batchFreeCache(InstanceDataHeader *header)
+{
+	sceneFreeCache(&getVkHeader(header)->batch);
 }
 
 static int32
@@ -2599,7 +2605,7 @@ batchTexture(Texture *tex, uint32 *slot, uint32 *sampler)
 
 // the meshes' records and draws from the materials and cb, nil if it can't now
 static BatchCache*
-buildCache(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen)
+buildCache(BatchCache **cache, Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen)
 {
 	ZoneScopedN("vk batch cache");
 	InstanceDataHeaderVk *h = getVkHeader(header);
@@ -2607,14 +2613,12 @@ buildCache(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 ge
 	if(h->layout.hash == 0)
 		return nil;
 	int32 n = header->numMeshes;
-	BatchCache *c = h->batch;
+	BatchCache *c = *cache;
 	if(c == nil || c->numMeshes != n){
-		if(c && c->sceneModel >= 0)
-			sceneFreeModel(c->sceneModel);
-		rwFree(c);
+		sceneFreeCache(cache);
 		c = (BatchCache*)rwMalloc(sizeof(BatchCache) + (n > 1 ? n-1 : 0)*sizeof(BatchCacheMesh),
 			MEMDUR_EVENT | ID_DRIVER);
-		h->batch = c;
+		*cache = c;
 		if(c == nil)
 			return nil;
 		c->sceneModel = -1;
@@ -2705,7 +2709,7 @@ batchAtomic(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 g
 		return 0;
 	BatchCache *c = getVkHeader(header)->batch;
 	if(!cacheValid(c, header, gen)){
-		c = buildCache(atomic, header, cb, gen);
+		c = buildCache(&getVkHeader(header)->batch, atomic, header, cb, gen);
 		if(c == nil)
 			return 0;
 	}
@@ -2855,7 +2859,21 @@ batchLightSet(bool32 lit)
 	uint8 *dst = batchData + batchLightsOffset +
 		((VkDeviceSize)vkGlobals.frame*BATCH_LIGHT_SETS + batchNumLights)*sizeof(BatchLights);
 	if(lit){
-		lightingCB();
+		WorldLights lights;
+		Light *directionals[8];
+		Light *locals[8];
+		lights.directionals = directionals;
+		lights.numDirectionals = 8;
+		lights.locals = locals;
+		lights.numLocals = 8;
+		((World*)engine->currentWorld)->enumerateLights(&lights);
+		// it lists the ones that are off too, an atomic's leaves them out
+		int32 n = 0;
+		for(int32 i = 0; i < lights.numDirectionals; i++)
+			if(directionals[i]->getFlags() & Light::LIGHTATOMICS)
+				directionals[n++] = directionals[i];
+		lights.numDirectionals = n;
+		setLights(&lights);
 		memcpy(dst, &dc->uniformObject, sizeof(BatchLights));
 	}else
 		// as lightingCB's for an unlit atomic: no ambient, the list ends at once
@@ -3326,17 +3344,22 @@ sceneInit(const uint32 *code, uint32 size)
 int32
 sceneModel(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen)
 {
+	return sceneModel(atomic, header, cb, gen, &getVkHeader(header)->batch);
+}
+
+int32
+sceneModel(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, BatchCache **cache)
+{
 	if(scenePipeline == VK_NULL_HANDLE)
 		return -1;
-	InstanceDataHeaderVk *h = getVkHeader(header);
-	BatchCache *c = h->batch;
+	BatchCache *c = *cache;
 	// optimisation: once a dispatch
 	if(c && c->sceneModel >= 0 && sceneModels[c->sceneModel].stamp == sceneFrame)
 		return sceneModels[c->sceneModel].ok ? sceneHandle(c->sceneModel) : -1;
 	if(!cacheValid(c, header, gen)){
-		c = buildCache(atomic, header, cb, gen);
+		c = buildCache(cache, atomic, header, cb, gen);
 		if(c == nil){
-			c = h->batch;
+			c = *cache;
 			if(c && c->sceneModel >= 0){
 				sceneModels[c->sceneModel].ok = 0;
 				sceneModels[c->sceneModel].stamp = sceneFrame;
