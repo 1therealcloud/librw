@@ -284,12 +284,13 @@ Raster *sceneCopyLevels(void);
 // ones of the frame return it. nil if it can't
 Raster *sceneDistance(void);
 
-// the camera's depth for occlusion culling on the cpu: each texel the farthest view depth (gl's clip w) of the
-// pixels under it, 10000 for the sky, each level above the farthest of the 2x2 under it
-enum { OCCLUSION_W = 256, OCCLUSION_H = 144, OCCLUSION_LEVELS = 5 };
+// the camera's depth for occlusion culling: each texel the farthest view depth (gl's clip w) of the
+// pixels under it, 10000 for the sky, each level above the farthest of the 2x2 under it, down to 1x1.
+// a level is ((OCCLUSION_W-1)>>l)+1 wide, as high from OCCLUSION_H, they're one after the other
+enum { OCCLUSION_W = 256, OCCLUSION_H = 144, OCCLUSION_LEVELS = 9 };
 struct OcclusionDepth
 {
-	const float32 *levels[OCCLUSION_LEVELS];
+	const float32 *levels[OCCLUSION_LEVELS];	// nil for the gpu's
 	float32 viewProj[16];	// relative to camPos to gl's clip space, column major: clip[r] is the sum of [c*4+r]*v[c]
 	V3d camPos;
 	float32 pixelToNdc[4];	// ndc = pixel*[0,1] + [2,3]
@@ -305,6 +306,9 @@ bool32 sceneSupported(void);
 void occlusionCapture(uint32 tag);
 // the latest one the gpu finished, valid until the next frame begins
 const OcclusionDepth *occlusionDepth(void);
+// the last one captured, for the gpu's work queued after it (a sceneDispatch of the next frame): address is its levels'
+// floats. nil before the first or without buffer addresses
+const OcclusionDepth *occlusionDepth(uint64 *address);
 
 // the current camera's depth set aside and put back, so that what's drawn in between
 // can write depth that what's drawn after doesn't see

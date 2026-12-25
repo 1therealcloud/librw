@@ -209,7 +209,6 @@ enum {
 	SCENE_DRAWS = 131072,	// a frame's records and draws, the candidates' meshes past it aren't drawn
 	SCENE_CANDIDATES = 32768,	// a dispatch's
 	SCENE_BUCKETS = 256,	// vertex inputs, a model of another one isn't made
-	SCENE_APP_DATA = 1<<20,	// bytes
 	// an instance's flags: its group's draws are sceneDraw's, the rest are the app's
 	SCENE_CULL_NONE = 1,
 	SCENE_GROUP_SHIFT = 1,
@@ -254,7 +253,6 @@ struct ScenePush
 	uint64 counts;	// uint32 a bucket: its draws, zero at the start
 	uint64 bases;	// two uint32 a bucket: its first command and record, how many it has room for
 	uint64 params;	// sceneDispatch's
-	uint64 appData;	// sceneAppData's
 	uint64 feedback;	// the app's, a uint32 an instance the host reads (sceneFeedback)
 	uint32 numCandidates;
 	uint32 frame;	// the dispatch's number, from 1
@@ -273,8 +271,6 @@ void sceneFreeInstance(int32 instance);
 // what it draws from the next dispatch: the model's handle, the world matrix, the rest as SceneInstance's
 void sceneSetInstance(int32 instance, int32 model, const Matrix *world, uint32 flags, uint32 lights, uint32 app,
 	const float32 *appData);
-// size bytes at offset of the shader's app data, copied at the next dispatch
-void sceneAppData(uint32 offset, const void *data, uint32 size);
 // the frame's commands begin, false if there's no frame. before batchLightSet
 bool32 sceneBeginFrame(void);
 // the frame's candidates, n pairs of an instance and the app's lights, culled with the app's params. after

@@ -4605,17 +4605,16 @@ sceneDistance(void)
  * occlusion depth
  */
 
-static const int32 OCCL_FLOATS = OCCLUSION_W*OCCLUSION_H + (OCCLUSION_W/2)*(OCCLUSION_H/2) + (OCCLUSION_W/4)*(OCCLUSION_H/4) +
-	(OCCLUSION_W/8)*(OCCLUSION_H/8) + (OCCLUSION_W/16)*(OCCLUSION_H/16);
 // keep in sync with occldepth.comp
-enum { OCCL_GROUP_SIZE = 16 };
+enum { OCCL_GROUP_SIZE = 16, OCCL_GROUP_LEVELS = 4 };
 struct OcclPush
 {
 	float32 invViewProj[16];
 	float32 pixelToNdc[4];
 	int32 rect[4];
+	int32 firstLevel;
 };
-// one a frame in flight, the one being read, a spare
+// the captures' copies for the cpu: one a frame in flight, the one being read, a spare
 enum { OCCL_BUFFERS = VK_MAX_FRAMES + 2 };
 struct OcclBuffer
 {
@@ -4624,6 +4623,12 @@ struct OcclBuffer
 	OcclusionDepth depth;
 };
 static OcclBuffer occlBuffers[OCCL_BUFFERS];
+// the gpu's own levels, each capture writes them over in the queue's order, and the last one's view
+static VkBuffer occlDev;
+static VmaAllocation occlDevAlloc;
+static VkDeviceAddress occlDevAddr;
+static OcclusionDepth occlDevDepth;
+static bool32 occlDevValid;
 // the buffer each frame slot's capture went to plus 1
 static int32 occlPending[VK_MAX_FRAMES];
 static int32 occlLatest = -1;
@@ -4642,6 +4647,11 @@ closeOcclusion(void)
 		if(occlBuffers[i].buf)
 			vmaDestroyBuffer(vkGlobals.allocator, occlBuffers[i].buf, occlBuffers[i].alloc);
 	memset(occlBuffers, 0, sizeof(occlBuffers));
+	if(occlDev)
+		vmaDestroyBuffer(vkGlobals.allocator, occlDev, occlDevAlloc);
+	occlDev = VK_NULL_HANDLE;
+	occlDevAddr = 0;
+	occlDevValid = 0;
 	memset(occlPending, 0, sizeof(occlPending));
 	occlLatest = -1;
 	occlCaptured = 0;
@@ -4662,6 +4672,12 @@ closeOcclusion(void)
 		vkDestroyDescriptorSetLayout(dev, occlSetLayout, nil);
 	occlSetLayout = VK_NULL_HANDLE;
 	occlFailed = 0;
+}
+
+static int32
+occlusionLevelSize(int32 level)
+{
+	return (((OCCLUSION_W-1) >> level) + 1)*(((OCCLUSION_H-1) >> level) + 1);
 }
 
 static bool32
@@ -4703,10 +4719,24 @@ startOcclusion(void)
 			return 0;
 		}
 	VkBufferCreateInfo binfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	binfo.size = OCCL_FLOATS*sizeof(float32);
-	binfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	for(int32 l = 0; l < OCCLUSION_LEVELS; l++)
+		binfo.size += occlusionLevelSize(l)*sizeof(float32);
+	binfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+	if(vkGlobals.bindless)
+		binfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	binfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	VmaAllocationCreateInfo ainfo = {};
+	ainfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	if(vmaCreateBuffer(vkGlobals.allocator, &binfo, &ainfo, &occlDev, &occlDevAlloc, nil) != VK_SUCCESS){
+		occlDev = VK_NULL_HANDLE;
+		return 0;
+	}
+	if(vkGlobals.bindless){
+		VkBufferDeviceAddressInfo dinfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+		dinfo.buffer = occlDev;
+		occlDevAddr = vkGetBufferDeviceAddress(dev, &dinfo);
+	}
+	binfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	ainfo.usage = VMA_MEMORY_USAGE_AUTO;
 	ainfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
 	for(int32 i = 0; i < OCCL_BUFFERS; i++){
@@ -4720,7 +4750,7 @@ startOcclusion(void)
 		const float32 *data = (const float32*)info.pMappedData;
 		for(int32 l = 0; l < OCCLUSION_LEVELS; l++){
 			b->depth.levels[l] = data;
-			data += (OCCLUSION_W >> l)*(OCCLUSION_H >> l);
+			data += occlusionLevelSize(l);
 		}
 	}
 	return 1;
@@ -4745,6 +4775,8 @@ struct OcclRecord
 	VkPipeline pipeline;
 	VkPipelineLayout layout;
 	VkDescriptorSet set;
+	VkBuffer dev, host;
+	VkDeviceSize size;
 	OcclPush push;
 };
 
@@ -4752,13 +4784,27 @@ static void
 recordOcclusion(VkCommandBuffer cmd, const void *data)
 {
 	const OcclRecord *r = (const OcclRecord*)data;
-	memoryBarrier(cmd, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	// the levels of the last capture were copied and read by the culling, the frames before wrote them
+	memoryBarrier(cmd, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+		VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipeline);
 	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r->layout, 0, 1, &r->set, 0, nil);
 	vkCmdPushConstants(cmd, r->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(r->push), &r->push);
 	vkCmdDispatch(cmd, OCCLUSION_W/OCCL_GROUP_SIZE, OCCLUSION_H/OCCL_GROUP_SIZE, 1);
+	// the levels a group's tile is too small for
 	memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	int32 firstLevel = OCCL_GROUP_LEVELS;
+	vkCmdPushConstants(cmd, r->layout, VK_SHADER_STAGE_COMPUTE_BIT, offsetof(OcclPush, firstLevel), sizeof(firstLevel), &firstLevel);
+	vkCmdDispatch(cmd, 1, 1, 1);
+	// the culling's reads wait at its own barrier (sceneDispatch)
+	memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+	VkBufferCopy copy = { 0, 0, r->size };
+	vkCmdCopyBuffer(cmd, r->dev, r->host, 1, &copy);
+	memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
 		VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
 }
 
@@ -4810,7 +4856,7 @@ occlusionCapture(uint32 tag)
 	depth.sampler = shadowSampler;
 	depth.imageView = pass.depthView;
 	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-	VkDescriptorBufferInfo levels = { b->buf, 0, VK_WHOLE_SIZE };
+	VkDescriptorBufferInfo levels = { occlDev, 0, VK_WHOLE_SIZE };
 	VkWriteDescriptorSet w[2] = {};
 	for(int32 i = 0; i < 2; i++){
 		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -4828,6 +4874,12 @@ occlusionCapture(uint32 tag)
 	rec.pipeline = occlPipelines[msaa];
 	rec.layout = occlLayouts[msaa];
 	rec.set = set;
+	rec.dev = occlDev;
+	rec.host = b->buf;
+	rec.size = 0;
+	for(int32 l = 0; l < OCCLUSION_LEVELS; l++)
+		rec.size += occlusionLevelSize(l)*sizeof(float32);
+	rec.push.firstLevel = 0;
 	memcpy(rec.push.invViewProj, push.invViewProj, sizeof(rec.push.invViewProj));
 	memcpy(rec.push.pixelToNdc, push.pixelToNdc, sizeof(rec.push.pixelToNdc));
 	memcpy(rec.push.rect, push.rect, sizeof(rec.push.rect));
@@ -4845,14 +4897,20 @@ occlusionCapture(uint32 tag)
 	dirtyCmdState();
 	endDepthReadPass(0);
 
+	OcclusionDepth *d = &occlDevDepth;
 	for(int32 i = 0; i < 16; i++)
-		b->depth.viewProj[i] = (float32)shadowViewProj[i];
-	b->depth.camPos.x = push.camPos[0];
-	b->depth.camPos.y = push.camPos[1];
-	b->depth.camPos.z = push.camPos[2];
-	memcpy(b->depth.pixelToNdc, push.pixelToNdc, sizeof(b->depth.pixelToNdc));
-	memcpy(b->depth.rect, push.rect, sizeof(b->depth.rect));
-	b->depth.tag = tag;
+		d->viewProj[i] = (float32)shadowViewProj[i];
+	d->camPos.x = push.camPos[0];
+	d->camPos.y = push.camPos[1];
+	d->camPos.z = push.camPos[2];
+	memcpy(d->pixelToNdc, push.pixelToNdc, sizeof(d->pixelToNdc));
+	memcpy(d->rect, push.rect, sizeof(d->rect));
+	d->tag = tag;
+	occlDevValid = 1;
+	// the copy's the same but for its levels
+	OcclusionDepth host = *d;
+	memcpy(host.levels, b->depth.levels, sizeof(host.levels));
+	b->depth = host;
 	occlPending[vkGlobals.frame] = target+1;
 	occlCaptured = 1;
 }
@@ -4867,6 +4925,13 @@ const OcclusionDepth*
 occlusionDepth(void)
 {
 	return occlLatest >= 0 ? &occlBuffers[occlLatest].depth : nil;
+}
+
+const OcclusionDepth*
+occlusionDepth(uint64 *address)
+{
+	*address = occlDevAddr;
+	return occlDevValid && occlDevAddr ? &occlDevDepth : nil;
 }
 
 /*

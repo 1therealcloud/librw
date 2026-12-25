@@ -2877,7 +2877,6 @@ enum {
 	SCENE_INDICES = SCENE_BUCKETS*SCENE_VARIANTS,
 	SCENE_MODEL_BITS = 14,	// SCENE_MODELS
 	SCENE_GEN_MASK = 0x1FFFF,
-	SCENE_APP_RANGES = 16,
 	SCENE_GROUP_SIZE = 64	// keep in sync with the app's shader
 };
 enum { INST_FREE, INST_NEW, INST_LIVE };
@@ -2933,7 +2932,7 @@ static bool32 sceneFailed;
 static VkBuffer sceneDev;
 static VmaAllocation sceneDevAlloc;
 static VkDeviceAddress sceneDevAddr;
-static VkDeviceSize sceneInstOffset, sceneModelOffset, sceneMeshOffset, sceneAppOffset, sceneRecordOffset,
+static VkDeviceSize sceneInstOffset, sceneModelOffset, sceneMeshOffset, sceneRecordOffset,
 	sceneCmdOffset, sceneCountOffset;
 static SceneRing sceneRings[VK_MAX_FRAMES];
 // the host copies
@@ -2952,9 +2951,6 @@ static int32 sceneNumMeshFree;
 static uint32 sceneNumMeshes;
 static SceneBucket sceneBuckets[SCENE_BUCKETS];
 static int32 sceneNumBuckets;
-static uint8 *sceneAppStage;
-static SceneRange sceneAppRanges[SCENE_APP_RANGES];
-static int32 sceneNumAppRanges;
 static VkBufferCopy *sceneCopies;	// per frame in flight, the record worker reads them later
 static VkBufferCopy *sceneFrameCopies;
 static uint32 sceneMaxCopies;
@@ -3193,7 +3189,6 @@ sceneClose(void)
 	rwFree(sceneModelFree);
 	rwFree(sceneDirtyModels);
 	rwFree(sceneMeshFree);
-	rwFree(sceneAppStage);
 	rwFree(sceneCopies);
 	sceneInsts = nil;
 	sceneInstModel = nil;
@@ -3207,14 +3202,12 @@ sceneClose(void)
 	sceneModelFree = nil;
 	sceneDirtyModels = nil;
 	sceneMeshFree = nil;
-	sceneAppStage = nil;
 	sceneCopies = nil;
 	sceneNumInstFree = sceneNumInsts = sceneNumDirtyInsts = 0;
 	sceneNumModelFree = sceneNumModels = sceneNumDirtyModels = 0;
 	sceneNumMeshFree = 0;
 	sceneNumMeshes = 0;
 	sceneNumBuckets = 0;
-	sceneNumAppRanges = 0;
 	sceneNumUsed = 0;
 	sceneDispatched = 0;
 	sceneFailed = 0;
@@ -3272,8 +3265,6 @@ sceneInit(const uint32 *code, uint32 size)
 	pos += sceneAlign((VkDeviceSize)SCENE_MODELS*sizeof(SceneModel), 256);
 	sceneMeshOffset = pos;
 	pos += sceneAlign((VkDeviceSize)SCENE_MESHES*sizeof(SceneMesh), 256);
-	sceneAppOffset = pos;
-	pos += SCENE_APP_DATA;
 	sceneRecordOffset = pos;
 	pos += sceneAlign((VkDeviceSize)SCENE_DRAWS*sizeof(BatchDraw), 256);
 	sceneCmdOffset = pos;
@@ -3316,20 +3307,18 @@ sceneInit(const uint32 *code, uint32 size)
 	sceneModelFree = rwNewT(int32, SCENE_MODELS, dur);
 	sceneDirtyModels = rwNewT(int32, SCENE_MODELS, dur);
 	sceneMeshFree = rwNewT(SceneRange, SCENE_MODELS, dur);
-	sceneAppStage = rwNewT(uint8, SCENE_APP_DATA, dur);
-	sceneMaxCopies = SCENE_INSTANCES + 2*SCENE_MODELS + SCENE_APP_RANGES;
+	sceneMaxCopies = SCENE_INSTANCES + 2*SCENE_MODELS;
 	sceneCopies = rwNewT(VkBufferCopy, sceneMaxCopies*VK_MAX_FRAMES, dur);
 	if(sceneInsts == nil || sceneInstModel == nil || sceneInstState == nil || sceneInstDirty == nil ||
 	   sceneInstFree == nil || sceneDirtyInsts == nil || sceneModels == nil || sceneModelData == nil ||
 	   sceneMeshData == nil || sceneModelFree == nil || sceneDirtyModels == nil || sceneMeshFree == nil ||
-	   sceneAppStage == nil || sceneCopies == nil){
+	   sceneCopies == nil){
 		sceneClose();
 		return 0;
 	}
 	memset(sceneInstState, INST_FREE, SCENE_INSTANCES);
 	memset(sceneInstDirty, 0, SCENE_INSTANCES);
 	memset(sceneModels, 0, SCENE_MODELS*sizeof(SceneModelInfo));
-	memset(sceneAppStage, 0, SCENE_APP_DATA);
 	sceneFailed = 0;
 	return 1;
 }
@@ -3439,32 +3428,6 @@ sceneSetInstance(int32 i, int32 model, const Matrix *world, uint32 flags, uint32
 		sceneInstDirty[i] = 1;
 		sceneDirtyInsts[sceneNumDirtyInsts++] = i;
 	}
-}
-
-void
-sceneAppData(uint32 offset, const void *data, uint32 size)
-{
-	if(scenePipeline == VK_NULL_HANDLE || size == 0 || offset + size > SCENE_APP_DATA)
-		return;
-	memcpy(sceneAppStage + offset, data, size);
-	if(sceneNumAppRanges == SCENE_APP_RANGES){
-		// all of them as one
-		uint32 lo = sceneAppRanges[0].first, hi = lo + sceneAppRanges[0].count;
-		for(int32 i = 1; i < sceneNumAppRanges; i++){
-			uint32 first = sceneAppRanges[i].first;
-			uint32 last = first + sceneAppRanges[i].count;
-			if(first < lo)
-				lo = first;
-			if(last > hi)
-				hi = last;
-		}
-		sceneAppRanges[0].first = lo;
-		sceneAppRanges[0].count = hi - lo;
-		sceneNumAppRanges = 1;
-	}
-	sceneAppRanges[sceneNumAppRanges].first = offset;
-	sceneAppRanges[sceneNumAppRanges].count = size;
-	sceneNumAppRanges++;
 }
 
 bool32
@@ -3648,20 +3611,6 @@ sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size
 	}
 	sceneNumDirtyInsts = kept;
 
-	// the app's data
-	kept = 0;
-	for(int32 i = 0; i < sceneNumAppRanges; i++){
-		SceneRange *a = &sceneAppRanges[i];
-		uint8 *d = sceneRingAlloc(r, &pos, end, a->count, &off);
-		if(d == nil){
-			sceneAppRanges[kept++] = *a;
-			continue;
-		}
-		memcpy(d, sceneAppStage + a->first, a->count);
-		sceneAddCopy(&numCopies, off, sceneAppOffset + a->first, a->count);
-	}
-	sceneNumAppRanges = kept;
-
 	// the candidates of checked models' uploaded instances, the room of their buckets
 	end = SCENE_UPLOAD;
 	VkDeviceSize candOff, basesOff, paramsOff;
@@ -3730,7 +3679,6 @@ sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size
 		p->counts = sceneDevAddr + sceneCountOffset;
 		p->bases = r->addr + basesOff;
 		p->params = r->addr + paramsOff;
-		p->appData = sceneDevAddr + sceneAppOffset;
 		p->feedback = sceneFeedbackAddr;
 		p->numCandidates = m;
 		p->frame = frame+1;
