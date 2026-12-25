@@ -2629,15 +2629,18 @@ addAtomic(Atomic *atomic, const float32 *wind)
 			meshInfos = rwResizeT(RtMeshInfo, meshInfos, maxMeshInfos, MEMDUR_EVENT | ID_DRIVER);
 		}
 		inst->firstMesh = numMeshInfos;
+		setSwapAtomic(atomic);
 		bool32 modulate = (geo->flags & Geometry::MODULATE) != 0;
 		bool32 textured = (geo->flags & (Geometry::TEXTURED | Geometry::TEXTURED2)) != 0;
 		for(uint32 i = 0; i < header->numMeshes; i++){
 			Material *m = header->inst[i].material;
 			RtMeshInfo *mi = &meshInfos[numMeshInfos++];
-			RGBA c = modulate ? m->color : RGBA{ 255, 255, 255, 255 };
+			RGBA c = modulate ? drawColor(m) : RGBA{ 255, 255, 255, 255 };
 			mi->color = c.red | c.green<<8 | c.blue<<16 | (uint32)c.alpha<<24;
-			mi->texture = textured ? textureSlot(m) : NO_TEXTURE;
+			Texture *tex = textured ? drawTexture(m) : nil;
+			mi->texture = tex ? rtRasterSlot(tex->raster) : NO_TEXTURE;
 		}
+		setSwapAtomic(nil);
 	}
 }
 

@@ -99,6 +99,7 @@ struct MaterialSwap
 	Material *material;
 	Texture *texture;
 	RGBA color;
+	SurfaceProperties surfaceProps;
 };
 struct DrawSwaps
 {
@@ -107,10 +108,13 @@ struct DrawSwaps
 	Geometry *const *modulated;	// drawn as if they had Geometry::MODULATE
 	int32 numModulated;
 	int32 maxAlpha;	// of all the materials, with MODULATE. negative for none
+	// changes the swap, the material's own, to what this atomic is drawn with. for the materials not in the list
+	void (*materialCB)(Atomic *atomic, MaterialSwap *swap);
 };
 extern thread_local DrawSwaps drawSwaps;
 Texture *drawTexture(Material *m);
 RGBA drawColor(Material *m);
+SurfaceProperties drawSurfaceProps(Material *m);
 uint32 drawFlags(Geometry *geo);
 
 // a part of the frame's draws that another thread builds while the main one goes on after it. the main thread puts it

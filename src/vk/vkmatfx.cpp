@@ -78,7 +78,7 @@ matfxDefaultRender(InstanceDataHeader *header, InstanceData *inst, int32 vsBits,
 
 	RGBA color = drawColor(m);
 	Texture *texture = drawTexture(m);
-	setMaterial(flags, color, m->surfaceProps);
+	setMaterial(flags, color, drawSurfaceProps(m));
 
 	setTexture(0, texture);
 
@@ -140,7 +140,7 @@ matfxEnvRender(InstanceDataHeader *header, InstanceData *inst, int32 vsBits, uin
 	setTexture(1, env->tex);
 	uploadEnvMatrix(env->frame);
 
-	setMaterial(flags, color, m->surfaceProps);
+	setMaterial(flags, color, drawSurfaceProps(m));
 
 	float fxparams[4];
 	fxparams[0] = env->coefficient;

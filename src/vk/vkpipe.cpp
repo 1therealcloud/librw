@@ -163,8 +163,11 @@ render(rw::ObjPipeline *rwpipe, Atomic *atomic)
 	pipe->instance(atomic);
 	assert(geo->instData != nil);
 	assert(geo->instData->platform == PLATFORM_VULKAN);
-	if(pipe->renderCB)
+	if(pipe->renderCB){
+		setSwapAtomic(atomic);
 		pipe->renderCB(atomic, (InstanceDataHeader*)geo->instData);
+		setSwapAtomic(nil);
+	}
 }
 
 void

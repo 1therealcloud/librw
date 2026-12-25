@@ -286,7 +286,7 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		m = inst->material;
 
 		RGBA color = drawColor(m);
-		setMaterial(flags, color, m->surfaceProps);
+		setMaterial(flags, color, drawSurfaceProps(m));
 
 		setTexture(0, drawTexture(m));
 

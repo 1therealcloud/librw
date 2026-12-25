@@ -43,6 +43,9 @@ enum { TESS_PATCH_SIZE = 12 };
 
 inline InstanceDataHeaderVk *getVkHeader(InstanceDataHeader *header) { return (InstanceDataHeaderVk*)header; }
 
+// the atomic drawSwaps.materialCB is asked about, nil after it (vkrender.cpp)
+void setSwapAtomic(Atomic *atomic);
+
 // buffers
 void buildVertexLayout(InstanceDataHeader *header);
 // stride is the size of an element, the start is aligned to it

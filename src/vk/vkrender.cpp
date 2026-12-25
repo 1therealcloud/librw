@@ -445,29 +445,60 @@ drawInstTess(InstanceDataHeader *header, InstanceData *inst)
  * object uniforms
  */
 
-thread_local DrawSwaps drawSwaps = { nil, 0, nil, 0, -1 };
+thread_local DrawSwaps drawSwaps = { nil, 0, nil, 0, -1, nil };
+// what materialCB is asked for, and its last answer
+static thread_local Atomic *swapAtomic;
+static thread_local MaterialSwap lastSwap;
+
+void
+setSwapAtomic(Atomic *atomic)
+{
+	swapAtomic = atomic;
+	lastSwap.material = nil;
+}
+
+// nil for the material's own
+static const MaterialSwap*
+findSwap(Material *m)
+{
+	for(int32 i = 0; i < drawSwaps.numMaterials; i++)
+		if(drawSwaps.materials[i].material == m)
+			return &drawSwaps.materials[i];
+	if(drawSwaps.materialCB == nil || swapAtomic == nil)
+		return nil;
+	// optimisation: a mesh's texture, color and the rest are asked for one after another
+	if(lastSwap.material != m){
+		lastSwap.material = m;
+		lastSwap.texture = m->texture;
+		lastSwap.color = m->color;
+		lastSwap.surfaceProps = m->surfaceProps;
+		drawSwaps.materialCB(swapAtomic, &lastSwap);
+	}
+	return &lastSwap;
+}
 
 Texture*
 drawTexture(Material *m)
 {
-	for(int32 i = 0; i < drawSwaps.numMaterials; i++)
-		if(drawSwaps.materials[i].material == m)
-			return drawSwaps.materials[i].texture;
-	return m->texture;
+	const MaterialSwap *swap = findSwap(m);
+	return swap ? swap->texture : m->texture;
 }
 
 RGBA
 drawColor(Material *m)
 {
-	RGBA c = m->color;
-	for(int32 i = 0; i < drawSwaps.numMaterials; i++)
-		if(drawSwaps.materials[i].material == m){
-			c = drawSwaps.materials[i].color;
-			break;
-		}
+	const MaterialSwap *swap = findSwap(m);
+	RGBA c = swap ? swap->color : m->color;
 	if(drawSwaps.maxAlpha >= 0 && c.alpha > drawSwaps.maxAlpha)
 		c.alpha = drawSwaps.maxAlpha;
 	return c;
+}
+
+SurfaceProperties
+drawSurfaceProps(Material *m)
+{
+	const MaterialSwap *swap = findSwap(m);
+	return swap ? swap->surfaceProps : m->surfaceProps;
 }
 
 uint32
@@ -532,7 +563,7 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		m = inst->material;
 
 		RGBA color = drawColor(m);
-		setMaterial(flags, color, m->surfaceProps);
+		setMaterial(flags, color, drawSurfaceProps(m));
 
 		setTexture(0, drawTexture(m));
 

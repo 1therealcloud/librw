@@ -2662,7 +2662,7 @@ buildCache(BatchCache **cache, Atomic *atomic, InstanceDataHeader *header, Batch
 		BatchCacheMesh *cm = &c->meshes[i];
 		cm->texture = drawTexture(m);
 		cm->color = drawColor(m);
-		cm->surfProps = m->surfaceProps;
+		cm->surfProps = drawSurfaceProps(m);
 		BatchMesh bm;
 		bm.color = cm->color;
 		bm.texture = nil;
@@ -2688,9 +2688,9 @@ buildCache(BatchCache **cache, Atomic *atomic, InstanceDataHeader *header, Batch
 		cm->flags = bm.flags<<24;
 		memcpy(cm->envFactor, bm.envFactor, sizeof(cm->envFactor));
 		convColor(&cm->matColor, &bm.color);
-		cm->recSurfProps[0] = m->surfaceProps.ambient;
-		cm->recSurfProps[1] = m->surfaceProps.specular;
-		cm->recSurfProps[2] = m->surfaceProps.diffuse;
+		cm->recSurfProps[0] = cm->surfProps.ambient;
+		cm->recSurfProps[1] = cm->surfProps.specular;
+		cm->recSurfProps[2] = cm->surfProps.diffuse;
 		cm->recSurfProps[3] = 0.0f;
 		cm->numIndex = inst->numIndex;
 		cm->firstIndex = h->ibo.offset/2 + inst->offset/2;
@@ -2716,8 +2716,9 @@ cacheValid(BatchCache *c, InstanceDataHeader *header, uint32 gen)
 		Material *m = header->inst[i].material;
 		BatchCacheMesh *cm = &c->meshes[i];
 		RGBA color = drawColor(m);
+		SurfaceProperties surfProps = drawSurfaceProps(m);
 		if(drawTexture(m) != cm->texture || memcmp(&color, &cm->color, sizeof(RGBA)) != 0 ||
-		   memcmp(&m->surfaceProps, &cm->surfProps, sizeof(SurfaceProperties)) != 0)
+		   memcmp(&surfProps, &cm->surfProps, sizeof(SurfaceProperties)) != 0)
 			return 0;
 	}
 	return 1;
@@ -2849,9 +2850,10 @@ batchMesh(Atomic *atomic, InstanceDataHeader *header, InstanceData *inst, const 
 	RGBAf color;
 	convColor(&color, &mesh->color);
 	d->matColor = color;
-	d->surfProps[0] = inst->material->surfaceProps.ambient;
+	SurfaceProperties surfProps = drawSurfaceProps(inst->material);
+	d->surfProps[0] = surfProps.ambient;
 	d->surfProps[1] = mesh->specular;
-	d->surfProps[2] = inst->material->surfaceProps.diffuse;
+	d->surfProps[2] = surfProps.diffuse;
 	d->surfProps[3] = mesh->specularPower;
 	d->lights = lights | mesh->flags<<24;
 	d->texture = slot;
