@@ -26,6 +26,8 @@ void streamDestroyCmds(void);
 struct StreamPart;
 StreamPart *streamCreatePart(void);
 void streamDestroyPart(StreamPart *part);
+// before it's built, 0 when nothing is queued
+bool32 streamOpenPart(StreamPart *part);
 bool32 streamPutPart(StreamPart *part);	// by the main thread. false when nothing is queued but recorded at once
 void streamPartDone(StreamPart *part);	// by the other one, it's all queued
 
@@ -44,7 +46,7 @@ void streamPushConstants(VkPipelineLayout layout, VkShaderStageFlags stages, uin
 void streamBindVertexBuffers(uint32 first, uint32 count, const VkBuffer *buffers, const VkDeviceSize *offsets);
 void streamBindIndexBuffer(VkBuffer buffer, VkDeviceSize offset);
 void streamDraw(uint32 numVertices, uint32 firstVertex);
-void streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset);
+void streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset, uint32 instance = 0);
 void streamVertexInput(uint32 numBindings, const VkVertexInputBindingDescription2EXT *bindings,
 	uint32 numAttribs, const VkVertexInputAttributeDescription2EXT *attribs);
 void streamBarrier(const VkImageMemoryBarrier2 *barrier);

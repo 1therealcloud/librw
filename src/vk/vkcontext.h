@@ -78,6 +78,8 @@ struct DrawContext
 {
 	// a part's, nil for the main thread's
 	StreamPart *stream;
+	Camera *camera;	// the ones a part's draws see, nil for the engine's current
+	World *world;
 	VkCommandBuffer partCmd;	// stands for the one it's recorded into, that isn't known yet
 	UniformRings *uniforms;
 	TexComboEntry *texCombos;
@@ -123,6 +125,8 @@ struct DrawContext
 	bool32 textureSetDirty;
 	bool32 texCheckDirty = 1;
 	bool32 rtSetsDirty;
+	struct BatchPass *batch;
+	uint32 batchRecord;	// drawInst's is this record's (+1), 0 for the uniforms'
 	VkDescriptorSet boundBatchSet;	// the textures' of the batched draws
 
 	FrameStats curFrameStats;

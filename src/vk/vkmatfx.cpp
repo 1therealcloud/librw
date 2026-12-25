@@ -76,14 +76,16 @@ matfxDefaultRender(InstanceDataHeader *header, InstanceData *inst, int32 vsBits,
 	Material *m;
 	m = inst->material;
 
-	setMaterial(flags, m->color, m->surfaceProps);
+	RGBA color = drawColor(m);
+	Texture *texture = drawTexture(m);
+	setMaterial(flags, color, m->surfaceProps);
 
-	setTexture(0, m->texture);
+	setTexture(0, texture);
 
-	rw::SetRenderState(VERTEXALPHA, inst->vertexAlpha || m->color.alpha != 0xFF);
+	rw::SetRenderState(VERTEXALPHA, inst->vertexAlpha || color.alpha != 0xFF);
 
 	// as d3d9, an identity transform is left off
-	if(m->texture && uv && !(uv->flags & Matrix::IDENTITY)){
+	if(texture && uv && !(uv->flags & Matrix::IDENTITY)){
 		uploadUVMatrix(uv);
 		useShader(skinned, FX_UV, vsBits);
 	}else
@@ -92,7 +94,7 @@ matfxDefaultRender(InstanceDataHeader *header, InstanceData *inst, int32 vsBits,
 	drawInst(header, inst);
 }
 
-static RawMatrix normal2texcoord = {
+static const RawMatrix normal2texcoord = {
 	{ 0.5f,  0.0f, 0.0f }, 0.0f,
 	{ 0.0f, -0.5f, 0.0f }, 0.0f,
 	{ 0.0f,  0.0f, 1.0f }, 0.0f,
@@ -105,7 +107,7 @@ uploadEnvMatrix(Frame *frame)
 	Matrix invMat;
 	bool32 flipU = MatFX::envMapFlipU;
 	if(frame == nil){
-		frame = engine->currentCamera->getFrame();
+		frame = currentCamera()->getFrame();
 		// rw d3d9 view space is mirrored in x
 		flipU = !flipU;
 	}
@@ -115,9 +117,10 @@ uploadEnvMatrix(Frame *frame)
 	Matrix::invert(&invMat, frame->getLTM());
 	convMatrix(&invMtx, &invMat);
 	invMtx.pos.set(0.0f, 0.0f, 0.0f);
-	float uscale = fabs(normal2texcoord.right.x);
-	normal2texcoord.right.x = flipU ? -uscale : uscale;
-	RawMatrix::mult(&envMtx, &invMtx, &normal2texcoord);
+	RawMatrix texcoord = normal2texcoord;
+	if(flipU)
+		texcoord.right.x = -texcoord.right.x;
+	RawMatrix::mult(&envMtx, &invMtx, &texcoord);
 	setUniform(U_TEXMATRIX, &envMtx);
 }
 
@@ -132,11 +135,12 @@ matfxEnvRender(InstanceDataHeader *header, InstanceData *inst, int32 vsBits, uin
 		return;
 	}
 
-	setTexture(0, m->texture);
+	RGBA color = drawColor(m);
+	setTexture(0, drawTexture(m));
 	setTexture(1, env->tex);
 	uploadEnvMatrix(env->frame);
 
-	setMaterial(flags, m->color, m->surfaceProps);
+	setMaterial(flags, color, m->surfaceProps);
 
 	float fxparams[4];
 	fxparams[0] = env->coefficient;
@@ -153,7 +157,7 @@ matfxEnvRender(InstanceDataHeader *header, InstanceData *inst, int32 vsBits, uin
 		setUniform(U_COLORCLAMP, one);
 	RGBAf envcol[4];
 	if(MatFX::envMapUseMatColor)
-		convColor(envcol, &m->color);
+		convColor(envcol, &color);
 	else
 		convColor(envcol, &MatFX::envMapColor);
 	setUniform(U_ENVCOLOR, envcol);
@@ -172,7 +176,7 @@ matfxEnvRender(InstanceDataHeader *header, InstanceData *inst, int32 vsBits, uin
 static void
 matfxRender(Atomic *atomic, InstanceDataHeader *header, bool32 skinned)
 {
-	uint32 flags = atomic->geometry->flags;
+	uint32 flags = drawFlags(atomic->geometry);
 	setWorldMatrix(atomic->getFrame()->getLTM());
 	int32 vsBits = lightingCB(atomic);
 

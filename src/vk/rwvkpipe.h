@@ -186,12 +186,26 @@ struct BatchMesh
 	Texture *envTexture;
 	float32 envFactor[4];
 	uint32 flags;	// the app's, 8 bits, the shader's slots.x>>24
+	// batchMesh's alone, for the app's shader: in the world matrix's last row and the free surface properties
+	float32 envXform[4];
+	float32 specular, specularPower;
 };
 typedef int32 (*BatchMeshCB)(Atomic *atomic, InstanceDataHeader *header, InstanceData *inst, BatchMesh *mesh);
 // an atomic's meshes with its world matrix and the lights of the last lightingCB. the header keeps what cb chose and
 // librw made of it until its buffers, the textures' slots, gen (the app's) or a material's texture, colour or
 // surface properties change. false if it isn't batched, skipped whether meshes were left out
 bool32 batchAtomic(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, bool32 *skipped);
+// one mesh, with the lights of the last lightingCB and the material's surface properties: drawn at batchFlush, or, for a
+// blended one, only its record is made, to be drawn in its order by batchDrawRecord with the state then. false if it
+// can't. the instance header has to stay until then
+struct BatchRecord
+{
+	InstanceDataHeader *header;
+	InstanceData *inst;
+	uint32 index;
+};
+bool32 batchMesh(Atomic *atomic, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, BatchRecord *record = nil);
+void batchDrawRecord(Shader *shader, const BatchRecord *record);
 void batchFlush(void);
 void batchEnd(void);
 // the current lights (lightingCB(void)) as a light set of this frame's batched and scene draws, none (black) if not

@@ -110,6 +110,13 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	return header;
 }
 
+bool32
+isInstanced(Geometry *geo)
+{
+	InstanceDataHeader *header = (InstanceDataHeader*)geo->instData;
+	return header && header->serialNumber == geo->meshHeader->serialNum && !geo->lockedSinceInst;
+}
+
 static void
 instance(rw::ObjPipeline *rwpipe, Atomic *atomic)
 {
@@ -150,6 +157,9 @@ render(rw::ObjPipeline *rwpipe, Atomic *atomic)
 {
 	ObjPipeline *pipe = (ObjPipeline*)rwpipe;
 	Geometry *geo = atomic->geometry;
+	// a part can't upload, what wasn't instanced before it isn't drawn
+	if(inPart() && !(geo->flags & Geometry::NATIVE) && !isInstanced(geo))
+		return;
 	pipe->instance(atomic);
 	assert(geo->instData != nil);
 	assert(geo->instData->platform == PLATFORM_VULKAN);

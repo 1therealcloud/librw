@@ -106,6 +106,7 @@ struct DrawPacket : Packet
 {
 	uint32 num, first;
 	int32 vertexOffset;
+	uint32 instance;
 };
 
 struct VertexInputPacket : Packet
@@ -165,11 +166,17 @@ struct ZonePacket : Packet
 };
 
 // commands another thread queues, the worker records them where the main thread has put the part
+#define PART_CHUNK_SIZE (64*1024)
+#define PART_PUBLISH (4*1024)
+#define MAX_PART_CHUNKS 256
+
+// in chunks that stay where they are, the worker follows while it's built
 struct StreamPart
 {
-	uint8 *data;
-	uint32 size, maxSize;
-	std::atomic<bool> done;	// all queued, the worker may take it
+	uint8 *chunks[MAX_PART_CHUNKS];	// kept for the next frame's, nil past the last
+	uint32 size;	// the builder's
+	std::atomic<uint32> published;	// the worker may take what's before
+	std::atomic<bool> done;	// all published
 };
 
 struct PartPacket : Packet
@@ -284,7 +291,7 @@ execute(VkCommandBuffer cmd, const Packet *p)
 	}
 	case OP_DRAW_INDEXED: {
 		const DrawPacket *s = (const DrawPacket*)p;
-		vkCmdDrawIndexed(cmd, s->num, 1, s->first, s->vertexOffset, 0);
+		vkCmdDrawIndexed(cmd, s->num, 1, s->first, s->vertexOffset, s->instance);
 		break;
 	}
 	case OP_VERTEX_INPUT: {
@@ -377,18 +384,31 @@ beginCmd(VkCommandBuffer cmd)
 static void
 executePart(VkCommandBuffer cmd, StreamPart *part)
 {
-	for(int spin = 0; spin < STREAM_SPIN && !part->done.load(std::memory_order_acquire); spin++)
-		cpuRelax();
-	if(!part->done.load(std::memory_order_acquire)){
-		std::unique_lock<std::mutex> l(sleepLock);
-		sleeping.store(true);
-		sleepCond.wait(l, [&]{ return part->done.load(); });
-		sleeping.store(false);
-	}
-	for(uint32 pos = 0; pos < part->size;){
-		const Packet *p = (const Packet*)(part->data + pos);
-		execute(cmd, p);
-		pos += p->size;
+	uint32 pos = 0;
+	int spin = 0;
+	for(;;){
+		// done first, nothing is published after it
+		bool done = part->done.load(std::memory_order_acquire);
+		uint32 end = part->published.load(std::memory_order_acquire);
+		if(pos == end){
+			if(done)
+				return;
+			if(spin++ < STREAM_SPIN){
+				cpuRelax();
+				continue;
+			}
+			std::unique_lock<std::mutex> l(sleepLock);
+			sleeping.store(true);
+			sleepCond.wait(l, [&]{ return part->done.load() || part->published.load() != pos; });
+			sleeping.store(false);
+			continue;
+		}
+		spin = 0;
+		while(pos != end){
+			const Packet *p = (const Packet*)(part->chunks[pos/PART_CHUNK_SIZE] + pos%PART_CHUNK_SIZE);
+			execute(cmd, p);
+			pos += p->size;
+		}
 	}
 }
 
@@ -449,17 +469,35 @@ publish(void)
 	}
 }
 
+static void
+publishPart(StreamPart *part)
+{
+	part->published.store(part->size, std::memory_order_seq_cst);
+	if(sleeping.load(std::memory_order_seq_cst)){
+		std::lock_guard<std::mutex> l(sleepLock);
+		sleepCond.notify_one();
+	}
+}
+
 // room for a packet of size bytes, a multiple of 8
 static void*
 allocPacket(uint32 op, uint32 size)
 {
 	if(StreamPart *part = dc->stream){
-		if(part->size + size > part->maxSize){
-			while(part->size + size > part->maxSize)
-				part->maxSize = part->maxSize ? part->maxSize*2 : 64*1024;
-			part->data = (uint8*)realloc(part->data, part->maxSize);
+		assert(size <= PART_CHUNK_SIZE);
+		uint32 off = part->size % PART_CHUNK_SIZE;
+		if(off + size > PART_CHUNK_SIZE){
+			Packet *w = (Packet*)(part->chunks[part->size/PART_CHUNK_SIZE] + off);
+			w->op = OP_WRAP;
+			w->size = PART_CHUNK_SIZE - off;
+			part->size += w->size;
+			off = 0;
 		}
-		Packet *p = (Packet*)(part->data + part->size);
+		assert(part->size < MAX_PART_CHUNKS*PART_CHUNK_SIZE);
+		uint8 *&chunk = part->chunks[part->size/PART_CHUNK_SIZE];
+		if(chunk == nil)
+			chunk = (uint8*)malloc(PART_CHUNK_SIZE);
+		Packet *p = (Packet*)(chunk + off);
 		p->op = op;
 		p->size = size;
 		return p;
@@ -489,7 +527,10 @@ static void
 commit(const void *p)
 {
 	if(dc->stream){
-		dc->stream->size += ((const Packet*)p)->size;
+		StreamPart *part = dc->stream;
+		part->size += ((const Packet*)p)->size;
+		if(part->size - part->published.load(std::memory_order_relaxed) >= PART_PUBLISH)
+			publishPart(part);
 		return;
 	}
 	writePos += ((const Packet*)p)->size;
@@ -665,8 +706,9 @@ StreamPart*
 streamCreatePart(void)
 {
 	StreamPart *part = new StreamPart;
-	part->data = nil;
-	part->size = part->maxSize = 0;
+	memset(part->chunks, 0, sizeof(part->chunks));
+	part->size = 0;
+	part->published.store(0);
 	part->done.store(false);
 	return part;
 }
@@ -674,8 +716,20 @@ streamCreatePart(void)
 void
 streamDestroyPart(StreamPart *part)
 {
-	free(part->data);
+	for(uint32 i = 0; i < MAX_PART_CHUNKS; i++)
+		free(part->chunks[i]);
 	delete part;
+}
+
+bool32
+streamOpenPart(StreamPart *part)
+{
+	if(!streaming)
+		return 0;
+	part->size = 0;
+	part->published.store(0);
+	part->done.store(false);
+	return 1;
 }
 
 bool32
@@ -683,8 +737,6 @@ streamPutPart(StreamPart *part)
 {
 	if(!streaming)
 		return 0;
-	part->size = 0;
-	part->done.store(false);
 	PartPacket *p = (PartPacket*)allocPacket(OP_PART, ALIGN8(sizeof(PartPacket)));
 	p->part = part;
 	commit(p);
@@ -695,6 +747,7 @@ streamPutPart(StreamPart *part)
 void
 streamPartDone(StreamPart *part)
 {
+	part->published.store(part->size, std::memory_order_seq_cst);
 	part->done.store(true, std::memory_order_seq_cst);
 	if(sleeping.load(std::memory_order_seq_cst)){
 		std::lock_guard<std::mutex> l(sleepLock);
@@ -829,16 +882,17 @@ streamDraw(uint32 numVertices, uint32 firstVertex)
 }
 
 void
-streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset)
+streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset, uint32 instance)
 {
 	if(!streaming){
-		vkCmdDrawIndexed(vkGlobals.cmd, numIndices, 1, firstIndex, vertexOffset, 0);
+		vkCmdDrawIndexed(vkGlobals.cmd, numIndices, 1, firstIndex, vertexOffset, instance);
 		return;
 	}
 	DrawPacket *p = (DrawPacket*)allocPacket(OP_DRAW_INDEXED, ALIGN8(sizeof(DrawPacket)));
 	p->num = numIndices;
 	p->first = firstIndex;
 	p->vertexOffset = vertexOffset;
+	p->instance = instance;
 	commit(p);
 }
 

@@ -268,7 +268,7 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		return;
 	}
 
-	uint32 flags = atomic->geometry->flags;
+	uint32 flags = drawFlags(atomic->geometry);
 	setWorldMatrix(atomic->getFrame()->getLTM());
 	int32 vsBits = lightingCB(atomic);
 
@@ -285,11 +285,12 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	while(n--){
 		m = inst->material;
 
-		setMaterial(flags, m->color, m->surfaceProps);
+		RGBA color = drawColor(m);
+		setMaterial(flags, color, m->surfaceProps);
 
-		setTexture(0, m->texture);
+		setTexture(0, drawTexture(m));
 
-		rw::SetRenderState(VERTEXALPHA, inst->vertexAlpha || m->color.alpha != 0xFF);
+		rw::SetRenderState(VERTEXALPHA, inst->vertexAlpha || color.alpha != 0xFF);
 
 		if((vsBits & VSLIGHT_MASK) == 0){
 			if(getAlphaTest())

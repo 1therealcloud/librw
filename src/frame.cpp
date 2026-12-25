@@ -248,6 +248,31 @@ Frame::getLTM(void)
 	return &this->ltm;
 }
 
+static thread_local bool32 syncsAtOnce;
+
+void
+Frame::syncAtOnce(bool32 on)
+{
+	syncsAtOnce = on;
+}
+
+static void
+syncHierarchy(Frame *frame)
+{
+	uint8 dirty = frame->object.privateFlags & Frame::SUBTREESYNCLTM;
+	// Sync root's LTM
+	if(dirty)
+		frame->ltm = frame->matrix;
+	frame->object.privateFlags &= ~Frame::SUBTREESYNC;
+	// Synch attached objects
+	FORLIST(lnk, frame->objectList)
+		ObjectWithFrame::fromFrame(lnk)->sync();
+	// ...and children
+	syncRecurse(frame->child, dirty);
+	// all clean now
+	frame->object.privateFlags &= ~Frame::HIERARCHYSYNC;
+}
+
 /* Synch all dirty frames; LTMs and objects */
 void
 Frame::syncDirty(void)
@@ -255,18 +280,7 @@ Frame::syncDirty(void)
 	Frame *frame;
 	FORLIST(lnk, engine->frameDirtyList){
 		frame = LLLinkGetData(lnk, Frame, inDirtyList);
-		uint8 dirty = frame->object.privateFlags & Frame::SUBTREESYNCLTM;
-		// Sync root's LTM
-		if(dirty)
-			frame->ltm = frame->matrix;
-		frame->object.privateFlags &= ~Frame::SUBTREESYNC;
-		// Synch attached objects
-		FORLIST(lnk, frame->objectList)
-			ObjectWithFrame::fromFrame(lnk)->sync();
-		// ...and children
-		syncRecurse(frame->child, dirty);
-		// all clean now
-		frame->object.privateFlags &= ~Frame::HIERARCHYSYNC;
+		syncHierarchy(frame);
 	}
 	engine->frameDirtyList.init();
 }
@@ -309,6 +323,12 @@ Frame::transform(const Matrix *mat, CombineOp op)
 void
 Frame::updateObjects(void)
 {
+	// one the main thread has in its list stays there, getLTM does with that
+	if(syncsAtOnce && (this->root->object.privateFlags & HIERARCHYSYNC) == 0){
+		this->object.privateFlags |= SUBTREESYNC;
+		syncHierarchy(this->root);
+		return;
+	}
 	// Mark root as dirty and insert into dirty list if necessary
 	if((this->root->object.privateFlags & HIERARCHYSYNC) == 0)
 		engine->frameDirtyList.add(&this->root->inDirtyList);

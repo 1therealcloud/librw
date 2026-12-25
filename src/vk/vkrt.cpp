@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <thread>
 #include <atomic>
+#include <mutex>
 #include <system_error>
 
 #include "../rwbase.h"
@@ -605,6 +606,7 @@ static uint32 maxTextures;
 static uint32 nextSlot;
 static uint32 *freeSlots;
 static uint32 numFreeSlots;
+static std::mutex slotLock;	// of the slots and the set, a part's thread takes them too
 static uint32 rtEpoch;	// slots of rasters from before openRt are gone
 static uint32 rtSlotsFreed;	// for rtTextureSerial
 static VkPipelineLayout skinLayout;
@@ -1420,6 +1422,7 @@ static void
 freeSlotCB(void *arg)
 {
 	// rt is closed, the slots went with it
+	std::lock_guard<std::mutex> l(slotLock);
 	if(freeSlots)
 		freeSlots[numFreeSlots++] = (uint32)(uintptr)arg - 1;
 }
@@ -1443,6 +1446,12 @@ rtRasterSlot(Raster *r)
 	if(r == nil || (r->type != Raster::TEXTURE && r->type != Raster::NORMAL))
 		return NO_TEXTURE;
 	VkRaster *natras = GETVKRASTEREXT(r);
+	if(natras->rtEpoch == rtEpoch){
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if(natras->rtSlot)
+			return natras->rtSlot - 1;
+	}
+	std::lock_guard<std::mutex> l(slotLock);
 	if(natras->rtSlot && natras->rtEpoch == rtEpoch)
 		return natras->rtSlot - 1;
 	if(natras->view == VK_NULL_HANDLE || natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
@@ -1467,6 +1476,7 @@ rtRasterSlot(Raster *r)
 	w.pImageInfo = &img;
 	vkUpdateDescriptorSets(vkGlobals.device, 1, &w, 0, nil);
 	natras->rtSlot = slot + 1;
+	std::atomic_thread_fence(std::memory_order_release);
 	natras->rtEpoch = rtEpoch;
 	return slot;
 }
@@ -1482,6 +1492,7 @@ rtSetSampler(uint32 slot, VkSampler sampler)
 {
 	if(textureSet == VK_NULL_HANDLE || slot >= BATCH_SAMPLERS)
 		return 0;
+	std::lock_guard<std::mutex> l(slotLock);
 	VkDescriptorImageInfo img = {};
 	img.sampler = sampler;
 	VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };

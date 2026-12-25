@@ -90,6 +90,8 @@ struct Frame
 	static void registerModule(void);
 #endif
 	static void syncDirty(void);
+	// a thread other than the main one: updateObjects synchs at once, the dirty list is the main thread's
+	static void syncAtOnce(bool32 on);
 };
 
 struct FrameList_

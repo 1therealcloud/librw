@@ -93,17 +93,47 @@ struct FrameStats
 };
 void getFrameStats(FrameStats *stats);
 
+// what the thread's draws have in place of a model's materials: the model is shared and another thread may be drawing it
+struct MaterialSwap
+{
+	Material *material;
+	Texture *texture;
+	RGBA color;
+};
+struct DrawSwaps
+{
+	const MaterialSwap *materials;
+	int32 numMaterials;
+	Geometry *const *modulated;	// drawn as if they had Geometry::MODULATE
+	int32 numModulated;
+	int32 maxAlpha;	// of all the materials, with MODULATE. negative for none
+};
+extern thread_local DrawSwaps drawSwaps;
+Texture *drawTexture(Material *m);
+RGBA drawColor(Material *m);
+uint32 drawFlags(Geometry *geo);
+
 // a part of the frame's draws that another thread builds while the main one goes on after it. the main thread puts it
 // where its draws belong, with the render states set there. it's in the camera's rendering then: no camera update,
 // render target or im2d and im3d in it, only what render cbs do. its textures are given to preparePartRaster and its
 // geometry is instanced before, and nothing of it is destroyed or changed until endPart
 struct DrawPart;
 // nil when there can't be one, the draws are done at once then. each has to be built, showing the frame waits for it
-DrawPart *queuePart(void);
+DrawPart *openPart(void);
+// where its draws belong, it may be begun or done already
+void putPart(DrawPart *part);
 void preparePartRaster(Raster *raster);
+// whether a part may draw it, instance its atomic before if not
+bool32 isInstanced(Geometry *geometry);
 // around its draws on the thread that builds it, SetRenderState and the rest are the part's own there
 void beginPart(DrawPart *part);
 void endPart(DrawPart *part);
+// whose lights light the part, the current one's without it. set before it's begun
+void setPartWorld(DrawPart *part, World *world);
+bool32 inPart(void);
+// the part's on the thread that builds one, the engine's current else
+Camera *currentCamera(void);
+World *currentWorld(void);
 
 // Set before device creation. The surface must support the requested format.
 void preferRgba8Swapchain(bool32 enabled);

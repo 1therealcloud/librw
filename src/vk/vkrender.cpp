@@ -332,7 +332,9 @@ drawInst_simple(InstanceDataHeader *header, InstanceData *inst)
 		streamBindIndexBuffer(dc->bindIbo, 0);
 		return;
 	}
-	streamDrawIndexed(inst->numIndex, dc->indexBase + inst->offset/2, dc->vertexBase);
+	if(dc->batchRecord)
+		bindBatchSet();
+	streamDrawIndexed(inst->numIndex, dc->indexBase + inst->offset/2, dc->vertexBase, dc->batchRecord ? dc->batchRecord-1 : 0);
 }
 
 // emulate ps2 alpha test FB_ONLY: failed alpha writes to frame but not depth buffer
@@ -406,7 +408,7 @@ setTessellation(Camera *camera, float32 maxFactor, float32 errorPixels, float32 
 bool32
 setupTessellation(Atomic *atomic, InstanceDataHeader *header)
 {
-	Camera *cam = engine->currentCamera;
+	Camera *cam = currentCamera();
 	if(tessCamera == nil || cam != tessCamera || cam->frameBuffer == nil)
 		return 0;
 	// optimisation: what's further away is drawn as it is
@@ -443,6 +445,42 @@ drawInstTess(InstanceDataHeader *header, InstanceData *inst)
  * object uniforms
  */
 
+thread_local DrawSwaps drawSwaps = { nil, 0, nil, 0, -1 };
+
+Texture*
+drawTexture(Material *m)
+{
+	for(int32 i = 0; i < drawSwaps.numMaterials; i++)
+		if(drawSwaps.materials[i].material == m)
+			return drawSwaps.materials[i].texture;
+	return m->texture;
+}
+
+RGBA
+drawColor(Material *m)
+{
+	RGBA c = m->color;
+	for(int32 i = 0; i < drawSwaps.numMaterials; i++)
+		if(drawSwaps.materials[i].material == m){
+			c = drawSwaps.materials[i].color;
+			break;
+		}
+	if(drawSwaps.maxAlpha >= 0 && c.alpha > drawSwaps.maxAlpha)
+		c.alpha = drawSwaps.maxAlpha;
+	return c;
+}
+
+uint32
+drawFlags(Geometry *geo)
+{
+	if(drawSwaps.maxAlpha >= 0)
+		return geo->flags | Geometry::MODULATE;
+	for(int32 i = 0; i < drawSwaps.numModulated; i++)
+		if(drawSwaps.modulated[i] == geo)
+			return geo->flags | Geometry::MODULATE;
+	return geo->flags;
+}
+
 int32
 lightingCB(Atomic *atomic)
 {
@@ -455,7 +493,7 @@ lightingCB(Atomic *atomic)
 	lightData.numLocals = 8;
 
 	if(atomic->geometry->flags & rw::Geometry::LIGHT)
-		((World*)engine->currentWorld)->enumerateLights(atomic, &lightData);
+		currentWorld()->enumerateLights(atomic, &lightData);
 	else
 		memset(&lightData, 0, sizeof(lightData));
 	return setLights(&lightData);
@@ -472,7 +510,7 @@ lightingCB(void)
 	lightData.locals = locals;
 	lightData.numLocals = 8;
 
-	((World*)engine->currentWorld)->enumerateLights(&lightData);
+	currentWorld()->enumerateLights(&lightData);
 	return setLights(&lightData);
 }
 
@@ -481,7 +519,7 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 {
 	Material *m;
 
-	uint32 flags = atomic->geometry->flags;
+	uint32 flags = drawFlags(atomic->geometry);
 	setWorldMatrix(atomic->getFrame()->getLTM());
 	int32 vsBits = lightingCB(atomic);
 
@@ -493,11 +531,12 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	while(n--){
 		m = inst->material;
 
-		setMaterial(flags, m->color, m->surfaceProps);
+		RGBA color = drawColor(m);
+		setMaterial(flags, color, m->surfaceProps);
 
-		setTexture(0, m->texture);
+		setTexture(0, drawTexture(m));
 
-		rw::SetRenderState(VERTEXALPHA, inst->vertexAlpha || m->color.alpha != 0xFF);
+		rw::SetRenderState(VERTEXALPHA, inst->vertexAlpha || color.alpha != 0xFF);
 
 		// fog and alpha ref are state uniforms, flushUniforms picks them up
 		if((vsBits & VSLIGHT_MASK) == 0){
