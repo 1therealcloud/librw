@@ -315,7 +315,7 @@ bool32 sceneCopySupported(void);
 Raster *sceneCopy(void);
 // the last sceneCopy's levels, nil before the first
 Raster *sceneCopyLevels(void);
-// how far each pixel is from the camera (no colour), 10000 where there's nothing, in its only channel, red, of the
+// each pixel's depth along the camera's view (no colour), 10000 where there's nothing, in its only channel, red, of the
 // current camera as it is now, for soft particles: made by the frame's first call, after the opaque scene, the later
 // ones of the frame return it. nil if it can't
 Raster *sceneDistance(void);

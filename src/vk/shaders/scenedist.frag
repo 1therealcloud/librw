@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
-// sceneDistance's red, see vkrt.cpp: how far each of its pixels is from the camera, SKY where there's nothing.
+// sceneDistance's red, see vkrt.cpp: each of its pixels' depth along the camera's view, SKY where there's nothing.
 // it has the camera's viewport's pixels, top row first
 
 #include "rtcommon.glsl"
@@ -19,5 +19,7 @@ main(void)
 	ivec2 px = ivec2(floor((ndc - u_pixelToNdc.zw)/u_pixelToNdc.xy));
 	px = clamp(px, u_rect.xy, u_rect.xy + u_rect.zw - 1);
 	float depth = Depth(px);
-	fragData = vec4(depth >= 1.0 ? SKY : length(Position(px, depth)));
+	vec2 pxNdc = (vec2(px) + 0.5)*u_pixelToNdc.xy + u_pixelToNdc.zw;
+	// back from the clip space its w is one over the clip space's own, the depth along the view
+	fragData = vec4(depth >= 1.0 ? SKY : 1.0/(u_invViewProj * vec4(pxNdc, depth*2.0 - 1.0, 1.0)).w);
 }
