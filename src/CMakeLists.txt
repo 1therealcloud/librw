@@ -170,7 +170,9 @@ target_include_directories(librw
 target_compile_definitions(librw
     PRIVATE
         LODEPNG_NO_COMPILE_CPP
-        "$<IF:$<CONFIG:DEBUG>,DEBUG,NDEBUG>"
+        "$<$<CONFIG:DEBUG>:DEBUG>"
+        # a mixed build of the game's is a release one with the asserts
+        "$<$<NOT:$<CONFIG:DEBUG,MIXED>>:NDEBUG>"
     PUBLIC
         "RW_${LIBRW_PLATFORM}"
 )
