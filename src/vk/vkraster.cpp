@@ -490,6 +490,7 @@ resizeZbuffer(Raster *raster)
 	   raster->width <= 0 || raster->height <= 0 ||
 	   natras->imageWidth == raster->width && natras->imageHeight == raster->height)
 		return 0;
+	waitDrawn();
 	// frames in flight keep the old one
 	destroyImage(natras);
 	rasterReplaced(raster);
@@ -540,6 +541,7 @@ resizeCopyCameraTexture(Raster *raster, int32 width, int32 height, VkFormat form
 	VkRaster *natras = GETVKRASTEREXT(raster);
 	if(natras->image && natras->imageWidth == width && natras->imageHeight == height && natras->format == format)
 		return 1;
+	waitDrawn();
 	// frames in flight keep the old one
 	destroyImage(natras);
 	rasterReplaced(raster);

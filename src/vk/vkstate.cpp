@@ -58,6 +58,21 @@ static const float32 ALPHA_HALF_STEP = 0.5f/255.0f;
 // the main thread's
 static DrawContext mainContext;
 thread_local DrawContext *dc = &mainContext;
+static DrawContext lentContext;	// of the thread that lent its own
+
+void
+lendStates(bool32 on)
+{
+	if(on){
+		assert(dc == &mainContext);
+		lentContext = mainContext;
+		lentContext.batch = nil;
+		dc = &lentContext;
+	}else{
+		assert(dc == &lentContext);
+		dc = &mainContext;
+	}
+}
 
 VkPipelineLayout pipelineLayout;
 uint32 recordSerial = 1;
@@ -2555,10 +2570,14 @@ void
 sceneFreeCache(BatchCache **cache)
 {
 	BatchCache *c = *cache;
-	if(c && c->sceneModel >= 0)
-		sceneFreeModel(c->sceneModel);
-	rwFree(c);
 	*cache = nil;
+	if(c == nil)
+		return;
+	gpuDelete([c] {
+		if(c->sceneModel >= 0)
+			sceneFreeModel(c->sceneModel);
+		rwFree(c);
+	});
 }
 
 void
@@ -3566,10 +3585,12 @@ sceneNewInstance(void)
 void
 sceneFreeInstance(int32 i)
 {
-	if(scenePipeline == VK_NULL_HANDLE || i < 0 || i >= sceneNumInsts || sceneInstState[i] == INST_FREE)
-		return;
-	sceneInstState[i] = INST_FREE;
-	sceneInstFree[sceneNumInstFree++] = i;
+	gpuDelete([i] {
+		if(scenePipeline == VK_NULL_HANDLE || i < 0 || i >= sceneNumInsts || sceneInstState[i] == INST_FREE)
+			return;
+		sceneInstState[i] = INST_FREE;
+		sceneInstFree[sceneNumInstFree++] = i;
+	});
 }
 
 void

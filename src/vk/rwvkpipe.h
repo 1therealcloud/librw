@@ -242,8 +242,14 @@ void endFrameList(FrameList *list);
 void drawFrameList(FrameList *list);
 void queueGpuWork(bool32 on);
 void deleteDrawn(void);
-// all that waits is done now, by this thread. nothing may be drawn meanwhile
+// all that waits is done now, by this thread, after what's drawn meanwhile
 void flushGpuWork(void);
+// this thread draws the lists, its own work on the gpu waits for nobody
+void setDrawThread(bool32 on);
+// called by a thread that has to touch the gpu itself, returns when nothing is drawn by another
+void setDrawWait(void (*wait)(void));
+// the states of the thread that draws are another's meanwhile, this one sets states that go nowhere
+void lendStates(bool32 on);
 // nil for im2d's and im3d's
 const DrawItem *listItem(const DrawList *list, int32 i);
 

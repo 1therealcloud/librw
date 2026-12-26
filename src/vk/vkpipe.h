@@ -51,6 +51,8 @@ void listAtomic(ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader *header);
 void listIm3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
 void listIm3DRender(PrimitiveType primType, void *indices, int32 numIndices);
 void listIm2DRender(PrimitiveType primType, void *vertices, int32 numVertices, void *indices, int32 numIndices);
+// until no other thread draws
+void waitDrawn(void);
 // what a raster or a geometry does to the gpu, now or with the next list of a frame
 void gpuWork(void (*fn)(const void*), const void *data, uint32 size, bool32 deletes);
 template<typename F> inline void

@@ -909,17 +909,24 @@ Material::clone(void)
 	return mat;
 }
 
+static void
+destroyMaterial(PluginList *plugins, Material *mat)
+{
+	plugins->destruct(mat);
+	if(mat->texture)
+		mat->texture->destroy();
+	rwFree(mat);
+	Material::numAllocated--;
+}
+
 void
 Material::destroy(void)
 {
 	this->refCount--;
-	if(this->refCount <= 0){
-		s_plglist.destruct(this);
-		if(this->texture)
-			this->texture->destroy();
-		rwFree(this);
-		numAllocated--;
-	}
+	if(this->refCount > 0)
+		return;
+	if(!destroyDrawn([](void *mat) { destroyMaterial(&s_plglist, (Material*)mat); }, this))
+		destroyMaterial(&s_plglist, this);
 }
 
 void

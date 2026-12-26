@@ -167,6 +167,8 @@ static thread_local bool32 drawsLists;	// this thread's work is done at once, it
 static uint32 lastList;
 static std::atomic<uint32> lastDrawn;
 static std::vector<DeadObject> deadObjects;
+static thread_local bool32 deletesDrawn;	// what's in a deleted object goes with it
+static void (*drawWait)(void);
 
 static void
 runWork(WorkQueue *queue)
@@ -203,7 +205,7 @@ gpuWork(void (*fn)(const void*), const void *data, uint32 size, bool32 deletes)
 bool32
 deleteLater(void (*fn)(void*), void *object)
 {
-	if(!workQueued || drawsLists)
+	if(!workQueued || drawsLists || deletesDrawn)
 		return 0;
 	std::lock_guard<std::mutex> l(workLock);
 	deadObjects.push_back({ fn, object, lastList });
@@ -223,8 +225,29 @@ deleteDrawn(void)
 		deadObjects.erase(it, deadObjects.end());
 	}
 	// they're called again for what they hold, that's in no list either
+	deletesDrawn = 1;
 	for(const DeadObject &d : drawn)
 		d.fn(d.object);
+	deletesDrawn = 0;
+}
+
+void
+setDrawThread(bool32 on)
+{
+	drawsLists = on;
+}
+
+void
+setDrawWait(void (*wait)(void))
+{
+	drawWait = wait;
+}
+
+void
+waitDrawn(void)
+{
+	if(drawWait && !drawsLists)
+		drawWait();
 }
 
 void
@@ -232,6 +255,7 @@ flushGpuWork(void)
 {
 	if(drawsLists || !workQueued)
 		return;
+	waitDrawn();
 	WorkQueue q;
 	{
 		std::lock_guard<std::mutex> l(workLock);
@@ -248,6 +272,7 @@ queueGpuWork(bool32 on)
 	if(on == workQueued)
 		return;
 	assert(!listOpen);
+	waitDrawn();
 	if(!on){
 		lastDrawn = lastList;
 		// a geometry's may have more to delete
@@ -264,7 +289,11 @@ struct FrameList
 	DrawList *draws;
 	WorkQueue work;
 	uint32 number;
+	uint64 latencyId;	// its markers'
 };
+
+static uint64 latencyFrameId;	// of the frame being made
+static uint64 latencyDrawId;	// of the frame being drawn
 
 FrameList*
 createFrameList(void)
@@ -272,6 +301,7 @@ createFrameList(void)
 	FrameList *list = new FrameList;
 	list->draws = createDrawList();
 	list->number = 0;
+	list->latencyId = 0;
 	return list;
 }
 
@@ -300,6 +330,7 @@ void
 endFrameList(FrameList *list)
 {
 	endList(list->draws);
+	list->latencyId = latencyFrameId;
 	std::lock_guard<std::mutex> l(workLock);
 	listOpen = 0;
 	list->work.swap(workNow);
@@ -311,6 +342,7 @@ drawFrameList(FrameList *list)
 {
 	const bool32 draws = drawsLists;
 	drawsLists = 1;
+	latencyDrawId = list->latencyId;
 	runWork(&list->work);
 	drawList(list->draws, 0, listLength(list->draws));
 	drawsLists = draws;
@@ -355,6 +387,8 @@ struct OwnStaging
 
 // written to the ring and not queued yet: locked rasters, and what waits in the gpu's work. where they start
 static std::vector<uint64> stagingHolds;
+// reflex's calls come from the game's thread, the one that draws makes a new one
+static std::recursive_mutex swapchainLock;
 // the ring's, any thread may write to it
 static std::mutex stagingLock;
 
@@ -1509,6 +1543,7 @@ recreateSwapchain(void)
 {
 	if(!windowHasPixels())
 		return 0;
+	std::lock_guard<std::recursive_mutex> l(swapchainLock);
 	deviceWaitIdle();
 	return createSwapchain();
 }
@@ -2243,7 +2278,6 @@ static VkSemaphore latencySem;	// timeline, the sleep signals it when the frame 
 static uint64 latencySemValue;
 static int32 latencyMode;
 static uint32 latencyInterval;
-static uint64 latencyFrameId;	// of the frame being made
 static uint64 latencyPresentId;	// of the last present, they only grow
 static const uint64 latencySleepTimeout = 200*1000*1000;	// ns
 
@@ -2272,6 +2306,7 @@ destroyLatencySem(void)
 static void
 applyLatencySleepMode(void)
 {
+	std::lock_guard<std::recursive_mutex> l(swapchainLock);
 	if(!vkGlobals.lowLatency || vkGlobals.swapchain == VK_NULL_HANDLE)
 		return;
 	VkLatencySleepModeInfoNV mi = { VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV };
@@ -2311,8 +2346,11 @@ reflexSleep(void)
 	VkLatencySleepInfoNV si = { VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV };
 	si.signalSemaphore = latencySem;
 	si.value = latencySemValue+1;
-	if(vkLatencySleepNV(vkGlobals.device, vkGlobals.swapchain, &si) != VK_SUCCESS)
-		return 0;
+	{
+		std::lock_guard<std::recursive_mutex> l(swapchainLock);
+		if(vkGlobals.swapchain == VK_NULL_HANDLE || vkLatencySleepNV(vkGlobals.device, vkGlobals.swapchain, &si) != VK_SUCCESS)
+			return 0;
+	}
 	latencySemValue = si.value;
 	VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
 	wi.semaphoreCount = 1;
@@ -2336,6 +2374,7 @@ reflexMarker(int32 marker)
 		return;
 	if(marker == REFLEX_SIMULATION_START)
 		latencyFrameId++;
+	std::lock_guard<std::recursive_mutex> l(swapchainLock);
 	setLatencyMarker(markers[marker], latencyFrameId);
 }
 
@@ -2345,16 +2384,22 @@ takeLatencyPresentId(void)
 {
 	if(!vkGlobals.lowLatency)
 		return 0;
-	if(latencyFrameId <= latencyPresentId)
-		latencyFrameId = latencyPresentId+1;
-	latencyPresentId = latencyFrameId;
-	return latencyPresentId;
+	// the game may be in its next frame by now
+	uint64 id = latencyDrawId;
+	if(id <= latencyPresentId){
+		if(latencyFrameId <= latencyPresentId)
+			latencyFrameId = latencyPresentId+1;
+		id = latencyFrameId;
+	}
+	latencyPresentId = id;
+	return id;
 }
 
 static void
 showRaster(Raster *raster, uint32 flags)
 {
 	ZoneScopedN("vk showRaster");
+	waitDrawn();
 	bool32 vsync = !!(flags & Raster::FLIPWAITVSYNCH);
 
 	beginFrame();
@@ -3059,6 +3104,7 @@ deviceSystemSDL3(DeviceReq req, void *arg, int32 n)
 		return vkGlobals.currentMode;
 
 	case DEVICESETVIDEOMODE:
+		waitDrawn();
 		if(n >= vkGlobals.numModes)
 			return 0;
 		vkGlobals.currentMode = n;
@@ -3082,6 +3128,7 @@ deviceSystemSDL3(DeviceReq req, void *arg, int32 n)
 			return 1;
 		return vkGlobals.numSamples;
 	case DEVICESETMULTISAMPLINGLEVELS:
+		waitDrawn();
 		vkGlobals.numSamples = (uint32)n;
 		return 1;
 	default:
