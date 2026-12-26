@@ -267,6 +267,10 @@ im2DSetup(PrimitiveType primType)
 void
 im2DRenderPrimitive(PrimitiveType primType, void *vertices, int32 numVertices)
 {
+	if(inList()){
+		listIm2DRender(primType, vertices, numVertices, nil, 0);
+		return;
+	}
 #ifdef FANS_AS_LISTS
 	if(primType == PRIMTYPETRIFAN){
 		int32 numIndices = fanToList(nil, numVertices);
@@ -292,6 +296,10 @@ im2DRenderIndexedPrimitive(PrimitiveType primType,
 	void *vertices, int32 numVertices,
 	void *indices, int32 numIndices)
 {
+	if(inList()){
+		listIm2DRender(primType, vertices, numVertices, indices, numIndices);
+		return;
+	}
 #ifdef FANS_AS_LISTS
 	if(primType == PRIMTYPETRIFAN){
 		numIndices = fanToList((uint16*)indices, numIndices);

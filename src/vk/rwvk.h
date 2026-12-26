@@ -141,6 +141,8 @@ void setPartWorld(DrawPart *part, World *world);
 bool32 inPart(void);
 // the part's on the thread that builds one, the engine's current else
 Camera *currentCamera(void);
+// cam is the current one, or what's drawn is of a list that it was updated in
+bool32 isCurrentCamera(const Camera *cam);
 World *currentWorld(void);
 
 // Set before device creation. The surface must support the requested format.
@@ -321,9 +323,6 @@ Raster *sceneCopyLevels(void);
 // current camera as it is now, for soft particles: made by the frame's first call, after the opaque scene, the later
 // ones of the frame return it. nil if it can't
 Raster *sceneDistance(void);
-// for a part that's drawn after sceneDistance: the raster it will return, nil if it can't tell. the main thread's, before
-// the part is opened
-Raster *preparePartDistance(void);
 
 // the camera's depth for occlusion culling: each texel the farthest view depth (gl's clip w) of the
 // pixels under it, 10000 for the sky, each level above the farthest of the 2x2 under it, down to 1x1.

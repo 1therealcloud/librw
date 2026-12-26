@@ -4618,18 +4618,6 @@ sceneDistance(void)
 	return distRaster;
 }
 
-Raster*
-preparePartDistance(void)
-{
-	// it's the last one's while the camera draws as big, a new one would be another image
-	Camera *cam = (Camera*)engine->currentCamera;
-	if(distRaster == nil || cam == nil || distCam != cam ||
-	   distFbWidth != cam->frameBuffer->width || distFbHeight != cam->frameBuffer->height)
-		return nil;
-	preparePartRaster(distRaster);
-	return distRaster;
-}
-
 /*
  * occlusion depth
  */

@@ -18,10 +18,19 @@ int32 Camera::numAllocated;
 
 PluginList Camera::s_plglist(sizeof(Camera));
 
+#ifdef RW_VULKAN
+namespace vk { bool32 inList(void); }
+// a list being filled has its own camera and world, these are of what's drawn now
+static bool32 updatesCurrent(void) { return !vk::inList(); }
+#else
+static bool32 updatesCurrent(void) { return 1; }
+#endif
+
 void
 defaultBeginUpdateCB(Camera *cam)
 {
-	engine->currentCamera = cam;
+	if(updatesCurrent())
+		engine->currentCamera = cam;
 	// optimisation: not all that's dirty, most of it isn't seen. getLTM synchs
 	// what's asked for
 	cam->getFrame()->syncHierarchy();
@@ -262,7 +271,8 @@ cameraSync(ObjectWithFrame *obj)
 void
 worldBeginUpdateCB(Camera *cam)
 {
-	engine->currentWorld = cam->world;
+	if(updatesCurrent())
+		engine->currentWorld = cam->world;
 	cam->originalBeginUpdate(cam);
 }
 

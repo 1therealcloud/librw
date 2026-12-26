@@ -417,7 +417,7 @@ bool32
 setupTessellation(const DrawItem *item, InstanceDataHeader *header)
 {
 	Camera *cam = currentCamera();
-	if(tessCamera == nil || cam != tessCamera || cam->frameBuffer == nil)
+	if(tessCamera == nil || !isCurrentCamera(tessCamera) || cam->frameBuffer == nil)
 		return 0;
 	// optimisation: what's further away is drawn as it is
 	const Sphere *s = &item->sphere;
@@ -655,6 +655,9 @@ struct DrawState
 	uint32 gsalpha, gsalpharef;
 	uint32 stencil[8];
 	float32 alphaRef;
+	RGBAf fogColor;
+	bool32 farDepth;
+	uint32 shadingRate;
 };
 
 struct ImDraw
@@ -665,8 +668,13 @@ struct ImDraw
 	PrimitiveType primType;
 	void *indices;
 	int32 numIndices;	// none without indices
-	Shader *shader;	// im3dOverrideShader
+	bool32 is2D;
+	Shader *shader;	// im3dOverrideShader, im2dOverrideShader
 	RwRasterStateCache texture;
+	Texture *texture1;	// stage 1, its raster is looked at when it's drawn
+	// listCall's, instead of all that's to draw
+	void (*call)(const void *data);
+	void *data;
 	RGBA color;
 	SurfaceProperties surfaceProps;
 };
@@ -684,6 +692,12 @@ struct DrawList
 	const LightSet *lastLights;
 	DrawItem im;	// the last im3DTransform
 	ImDraw imDraw;
+	// optimisation: im2d triangles drawn one after another with the same states are one draw
+	std::vector<Im2DVertex> vertices2D;
+	std::vector<uint16> indices2D;
+	ImDraw im2D;	// theirs, none without indices
+	int32 state2D;
+	Texture *texture1;
 	// what the items point to, chunks are kept
 	std::vector<uint8*> chunks;
 	int32 numChunks;	// used, the last one up to chunkPos
@@ -719,6 +733,9 @@ clearList(DrawList *list)
 	list->big.clear();
 	list->items.clear();
 	list->states.clear();
+	list->vertices2D.clear();
+	list->indices2D.clear();
+	list->texture1 = nil;
 	list->lastLights = nil;
 	list->numChunks = 0;
 	list->chunkPos = 0;
@@ -744,29 +761,32 @@ destroyDrawList(DrawList *list)
 void
 openList(DrawList *list, World *world, Camera *camera)
 {
-	assert(!inPart() && !inList());
+	assert(!inPart());
 	clearList(list);
 	list->context = *dc;
 	list->context.list = list;
 	list->context.batch = nil;
-	list->context.camera = camera ? camera : engine->currentCamera;
-	list->context.world = world ? world : (World*)engine->currentWorld;
+	list->context.camera = camera ? camera : currentCamera();
+	list->context.world = world ? world : currentWorld();
 	list->mainThread = std::this_thread::get_id();
 }
 
 void
 beginList(DrawList *list)
 {
-	assert(!inList());
+	assert(dc != &list->context);
 	list->prev = dc;
 	list->worker = std::this_thread::get_id() != list->mainThread;
 	dc = &list->context;
 }
 
+static void flushList2D(DrawList *list);
+
 void
 endList(DrawList *list)
 {
 	assert(dc == &list->context);
+	flushList2D(list);
 	dc = list->prev;
 }
 
@@ -783,8 +803,9 @@ inWorkerList(void)
 }
 
 int32
-listLength(const DrawList *list)
+listLength(DrawList *list)
 {
+	flushList2D(list);
 	return (int32)list->items.size();
 }
 
@@ -818,6 +839,9 @@ getState(DrawState *s)
 	s->stencil[6] = c->stencilmask;
 	s->stencil[7] = c->stencilwritemask;
 	s->alphaRef = dc->alphaRef;
+	s->fogColor = dc->uniformState.fogColor;
+	s->farDepth = dc->farDepth;
+	s->shadingRate = dc->curDynState.shadingRate;
 }
 
 static void
@@ -845,6 +869,13 @@ setState(const DrawState *s)
 		dc->alphaRef = s->alphaRef;
 		dc->stateDirty = 1;
 	}
+	if(memcmp(&cur.fogColor, &s->fogColor, sizeof(RGBAf)) != 0){
+		dc->uniformState.fogColor = s->fogColor;
+		dc->stateDirty = 1;
+	}
+	if(cur.farDepth != s->farDepth)
+		setFarDepth(s->farDepth);
+	dc->curDynState.shadingRate = s->shadingRate;
 }
 
 static int32
@@ -879,6 +910,7 @@ void
 listAtomic(ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader *header)
 {
 	DrawList *list = dc->list;
+	flushList2D(list);
 	DrawMesh *meshes = (DrawMesh*)listAlloc(list, header->numMeshes*sizeof(DrawMesh));
 	Matrix *bones = nil;
 	if(pipe->pluginID == ID_SKIN)
@@ -923,10 +955,16 @@ void
 listIm3DRender(PrimitiveType primType, void *indices, int32 numIndices)
 {
 	DrawList *list = dc->list;
+	flushList2D(list);
+	// as drawing it leaves them
+	if((list->imDraw.flags & im3d::VERTEXUV) == 0)
+		SetRenderStatePtr(TEXTURERASTER, nil);
+	SetRenderState(VERTEXALPHA, !(list->imDraw.flags & im3d::ALLOPAQUE));
 	ImDraw *im = (ImDraw*)listAlloc(list, sizeof(ImDraw));
 	*im = list->imDraw;
 	im->primType = primType;
 	im->texture = dc->rwStateCache.texstage[0];
+	im->texture1 = list->texture1;
 	if(indices){
 		im->indices = listAlloc(list, numIndices*sizeof(uint16));
 		memcpy(im->indices, indices, numIndices*sizeof(uint16));
@@ -938,16 +976,287 @@ listIm3DRender(PrimitiveType primType, void *indices, int32 numIndices)
 	list->items.push_back(item);
 }
 
+void
+listTexture1(Texture *tex)
+{
+	dc->list->texture1 = tex;
+}
+
+void
+listCall(void (*call)(const void *data), const void *data, uint32 size)
+{
+	if(!inList()){
+		call(data);
+		return;
+	}
+	DrawList *list = dc->list;
+	flushList2D(list);
+	ImDraw *im = (ImDraw*)listAlloc(list, sizeof(ImDraw));
+	memset((void*)im, 0, sizeof(*im));
+	im->call = call;
+	im->data = listAlloc(list, size);
+	memcpy(im->data, data, size);
+	im->texture = dc->rwStateCache.texstage[0];
+	list->items.emplace_back();
+	DrawItem *item = &list->items.back();
+	memset((void*)item, 0, sizeof(*item));
+	item->im = im;
+	item->state = listState(list);
+}
+
+/*
+ * the cameras in a list. they're drawn with copies, the game's can be somewhere else by then
+ */
+
+struct ListCamera
+{
+	Camera *cam;
+	World *world;
+	Matrix ltm;
+	V2d viewWindow, viewOffset;
+	float32 nearPlane, farPlane, fogPlane;
+	float32 zScale, zShift;
+	int32 projection;
+	Raster *frameBuffer, *zBuffer;
+};
+
+struct CameraCopy
+{
+	const Camera *of;
+	Camera *cam;
+};
+static std::vector<CameraCopy> cameraCopies;
+
+static ListCamera
+takeCamera(Camera *cam)
+{
+	ListCamera c;
+	c.cam = cam;
+	c.world = cam->world;
+	c.ltm = *cam->getFrame()->getLTM();
+	c.viewWindow = cam->viewWindow;
+	c.viewOffset = cam->viewOffset;
+	c.nearPlane = cam->nearPlane;
+	c.farPlane = cam->farPlane;
+	c.fogPlane = cam->fogPlane;
+	c.zScale = cam->zScale;
+	c.zShift = cam->zShift;
+	c.projection = cam->projection;
+	c.frameBuffer = cam->frameBuffer;
+	c.zBuffer = cam->zBuffer;
+	return c;
+}
+
+static Camera*
+copyCamera(const ListCamera *c)
+{
+	Camera *cam = nil;
+	for(const CameraCopy &copy : cameraCopies)
+		if(copy.of == c->cam)
+			cam = copy.cam;
+	if(cam == nil){
+		cam = Camera::create();
+		cam->setFrame(Frame::create());
+		cam->getFrame()->syncHierarchy();
+		cameraCopies.push_back({ c->cam, cam });
+	}
+	cam->getFrame()->matrix = c->ltm;
+	cam->getFrame()->ltm = c->ltm;
+	cam->viewWindow = c->viewWindow;
+	cam->viewOffset = c->viewOffset;
+	cam->nearPlane = c->nearPlane;
+	cam->farPlane = c->farPlane;
+	cam->fogPlane = c->fogPlane;
+	cam->zScale = c->zScale;
+	cam->zShift = c->zShift;
+	cam->projection = c->projection;
+	cam->frameBuffer = c->frameBuffer;
+	cam->zBuffer = c->zBuffer;
+	return cam;
+}
+
+void
+destroyListCameras(void)
+{
+	for(const CameraCopy &copy : cameraCopies){
+		Frame *frame = copy.cam->getFrame();
+		copy.cam->destroy();
+		frame->destroy();
+	}
+	cameraCopies.clear();
+}
+
+bool32
+isCurrentCamera(const Camera *cam)
+{
+	const Camera *cur = currentCamera();
+	if(cur == cam)
+		return 1;
+	for(const CameraCopy &copy : cameraCopies)
+		if(copy.cam == cur)
+			return copy.of == cam;
+	return 0;
+}
+
+void
+listBeginUpdate(Camera *cam)
+{
+	dc->camera = cam;
+	dc->world = cam->world;
+	const ListCamera c = takeCamera(cam);
+	later([c] {
+		Camera *cam = copyCamera(&c);
+		engine->currentCamera = cam;
+		engine->currentWorld = c.world;
+		engine->device.beginUpdate(cam);
+	});
+}
+
+void
+listEndUpdate(void)
+{
+	later([] { engine->device.endUpdate((Camera*)engine->currentCamera); });
+}
+
+void
+listClearCamera(Camera *cam, RGBA *col, uint32 mode)
+{
+	const ListCamera c = takeCamera(cam);
+	const RGBA color = *col;
+	later([c, color, mode] {
+		RGBA col = color;
+		engine->device.clearCamera(copyCamera(&c), &col, mode);
+	});
+}
+
+void
+listRenderFast(Raster *raster, int32 x, int32 y)
+{
+	Raster *context = Raster::getCurrentContext();
+	later([raster, context, x, y] {
+		Raster::pushContext(context);
+		engine->device.rasterRenderFast(raster, x, y);
+		Raster::popContext();
+	});
+}
+
+static void
+listIm2D(DrawList *list, const ImDraw *draw, int32 state)
+{
+	ImDraw *im = (ImDraw*)listAlloc(list, sizeof(ImDraw));
+	*im = *draw;
+	im->vertices = listAlloc(list, im->numVertices*sizeof(Im2DVertex));
+	memcpy(im->vertices, draw->vertices, im->numVertices*sizeof(Im2DVertex));
+	if(im->numIndices){
+		im->indices = listAlloc(list, im->numIndices*sizeof(uint16));
+		memcpy(im->indices, draw->indices, im->numIndices*sizeof(uint16));
+	}
+	list->items.emplace_back();
+	DrawItem *item = &list->items.back();
+	memset(item, 0, sizeof(*item));
+	item->im = im;
+	item->state = state;
+}
+
+static void
+flushList2D(DrawList *list)
+{
+	if(list->indices2D.empty())
+		return;
+	ImDraw im = list->im2D;
+	im.vertices = list->vertices2D.data();
+	im.numVertices = (int32)list->vertices2D.size();
+	im.indices = list->indices2D.data();
+	im.numIndices = (int32)list->indices2D.size();
+	listIm2D(list, &im, list->state2D);
+	list->vertices2D.clear();
+	list->indices2D.clear();
+}
+
+void
+listIm2DRender(PrimitiveType primType, void *vertices, int32 numVertices, void *indices, int32 numIndices)
+{
+	DrawList *list = dc->list;
+	if(numVertices <= 0)
+		return;
+	ImDraw im;
+	memset((void*)&im, 0, sizeof(im));
+	im.is2D = 1;
+	im.primType = primType;
+	im.shader = im2dOverrideShader;
+	im.texture = dc->rwStateCache.texstage[0];
+	im.texture1 = list->texture1;
+	int32 state = listState(list);
+	if(primType != PRIMTYPETRILIST && primType != PRIMTYPETRISTRIP && primType != PRIMTYPETRIFAN){
+		flushList2D(list);
+		im.vertices = vertices;
+		im.numVertices = numVertices;
+		im.indices = indices;
+		im.numIndices = numIndices;
+		listIm2D(list, &im, state);
+		return;
+	}
+
+	const RwRasterStateCache *a = &im.texture, *b = &list->im2D.texture;
+	if(list->indices2D.empty() || state != list->state2D || im.shader != list->im2D.shader || im.texture1 != list->im2D.texture1 ||
+	   a->raster != b->raster || a->filter != b->filter || a->addressingU != b->addressingU || a->addressingV != b->addressingV ||
+	   list->vertices2D.size() + numVertices > 0xFFFF){
+		flushList2D(list);
+		im.primType = PRIMTYPETRILIST;
+		list->im2D = im;
+		list->state2D = state;
+	}
+	int32 base = (int32)list->vertices2D.size();
+	Im2DVertex *verts = (Im2DVertex*)vertices;
+	list->vertices2D.insert(list->vertices2D.end(), verts, verts + numVertices);
+	const uint16 *ix = (const uint16*)indices;
+	int32 count = indices ? numIndices : numVertices;
+	for(int32 i = 0; i+2 < count; i += primType == PRIMTYPETRILIST ? 3 : 1){
+		int32 tri[3] = { i, i+1, i+2 };
+		if(primType == PRIMTYPETRISTRIP && i & 1){
+			tri[0] = i+1;
+			tri[1] = i;
+		}else if(primType == PRIMTYPETRIFAN)
+			tri[0] = 0;
+		for(int32 j = 0; j < 3; j++)
+			list->indices2D.push_back((uint16)(base + (ix ? ix[tri[j]] : tri[j])));
+	}
+}
+
+static void
+setImTextures(const ImDraw *im)
+{
+	SetRenderStatePtr(TEXTURERASTER, im->texture.raster);
+	SetRenderState(TEXTUREFILTER, im->texture.filter);
+	SetRenderState(TEXTUREADDRESSU, im->texture.addressingU);
+	SetRenderState(TEXTUREADDRESSV, im->texture.addressingV);
+	if(im->texture1)
+		setTexture(1, im->texture1);
+}
+
+static void
+drawIm2D(const DrawItem *item)
+{
+	const ImDraw *im = item->im;
+	Shader *shader = im2dOverrideShader;
+	im2dOverrideShader = im->shader;
+	setImTextures(im);
+	if(im->indices)
+		im2DRenderIndexedPrimitive(im->primType, im->vertices, im->numVertices, im->indices, im->numIndices);
+	else
+		im2DRenderPrimitive(im->primType, im->vertices, im->numVertices);
+	im2dOverrideShader = shader;
+	if(im->texture1)
+		setTexture(1, nil);
+}
+
 static void
 drawIm3D(const DrawItem *item)
 {
 	const ImDraw *im = item->im;
 	Shader *shader = im3dOverrideShader;
 	im3dOverrideShader = im->shader;
-	SetRenderStatePtr(TEXTURERASTER, im->texture.raster);
-	SetRenderState(TEXTUREFILTER, im->texture.filter);
-	SetRenderState(TEXTUREADDRESSU, im->texture.addressingU);
-	SetRenderState(TEXTUREADDRESSV, im->texture.addressingV);
+	setImTextures(im);
 	im3DTransformLit(im->vertices, im->numVertices, &item->world, im->flags, item->lights, im->color, im->surfaceProps);
 	if(im->indices)
 		im3DRenderIndexedPrimitive(im->primType, im->indices, im->numIndices);
@@ -955,6 +1264,21 @@ drawIm3D(const DrawItem *item)
 		im3DRenderPrimitive(im->primType);
 	im3DEnd();
 	im3dOverrideShader = shader;
+	if(im->texture1)
+		setTexture(1, nil);
+}
+
+struct ListRange
+{
+	DrawList *list;
+	int32 first, last;
+};
+
+static void
+drawListRange(const void *data)
+{
+	const ListRange *r = (const ListRange*)data;
+	drawList(r->list, r->first, r->last);
 }
 
 void
@@ -962,7 +1286,12 @@ drawList(DrawList *list, int32 first, int32 last)
 {
 	if(first >= last)
 		return;
-	assert(!inList() && last <= listLength(list));
+	assert(last <= listLength(list));
+	if(inList()){
+		ListRange r = { list, first, last };
+		listCall(drawListRange, &r, sizeof(r));
+		return;
+	}
 	DrawState saved;
 	getState(&saved);
 	int32 state = -1;
@@ -975,6 +1304,13 @@ drawList(DrawList *list, int32 first, int32 last)
 		}
 		if(item->geometry)
 			item->pipeline->renderCB(item, (InstanceDataHeader*)item->geometry->instData);
+		else if(item->im->call){
+			setImTextures(item->im);
+			item->im->call(item->im->data);
+			// it leaves what it likes
+			state = -1;
+		}else if(item->im->is2D)
+			drawIm2D(item);
 		else
 			drawIm3D(item);
 	}

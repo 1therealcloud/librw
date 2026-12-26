@@ -203,9 +203,10 @@ inline const DrawMesh *drawMesh(const DrawItem *item, const InstanceDataHeader *
 	return &item->meshes[inst - header->inst];
 }
 
-// what a thread draws between beginList and endList (atomics and im3d) is put in the list instead, with the render
+// what a thread draws between beginList and endList (atomics, im2d and im3d) is put in the list instead, with the render
 // states and lights it has then, and is drawn by drawList any number of times, by any thread, until the list is opened
-// again. no im2d and no render target or camera update in it
+// again. render targets, camera updates and the rest that isn't a draw go in it by listCall. a list can be filled while
+// another is being filled, and drawn into it
 struct DrawList;
 DrawList *createDrawList(void);
 void destroyDrawList(DrawList *list);
@@ -216,10 +217,20 @@ void openList(DrawList *list, World *world = nil, Camera *camera = nil);
 void beginList(DrawList *list);
 void endList(DrawList *list);
 bool32 inList(void);
-int32 listLength(const DrawList *list);
+int32 listLength(DrawList *list);
 // draws from first up to last, the render states are left as they were
 void drawList(DrawList *list, int32 first, int32 last);
-// nil for im3d's
+// in a list drawList calls it there with a copy of the data, else it's called at once. what it leaves of the render
+// states isn't seen by what's drawn after it
+void listCall(void (*call)(const void *data), const void *data, uint32 size);
+// the same of a lambda with values
+template<typename F> inline void
+later(const F &f)
+{
+	static_assert(__is_trivially_copyable(F), "a list copies it as bytes");
+	listCall([](const void *data) { (*(const F*)data)(); }, &f, sizeof(F));
+}
+// nil for im2d's and im3d's
 const DrawItem *listItem(const DrawList *list, int32 i);
 
 // re-uploads header->vertexBuffer (fresh buffer, old one deferred), moved if the positions changed

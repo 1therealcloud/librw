@@ -50,6 +50,13 @@ void listAtomic(ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader *header);
 // im3d in a list, the arguments are im3d's
 void listIm3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
 void listIm3DRender(PrimitiveType primType, void *indices, int32 numIndices);
+void listIm2DRender(PrimitiveType primType, void *vertices, int32 numVertices, void *indices, int32 numIndices);
+void listTexture1(Texture *tex);
+void listBeginUpdate(Camera *cam);
+void listEndUpdate(void);
+void listClearCamera(Camera *cam, RGBA *col, uint32 mode);
+void listRenderFast(Raster *raster, int32 x, int32 y);
+void destroyListCameras(void);
 
 // the atomic drawSwaps.materialCB is asked about, nil after it (vkrender.cpp)
 void setSwapAtomic(Atomic *atomic);

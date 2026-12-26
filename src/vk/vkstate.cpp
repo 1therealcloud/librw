@@ -1055,6 +1055,10 @@ rasterReplaced(Raster *raster)
 void
 setTexture(int32 stage, Texture *tex)
 {
+	if(stage == 1 && inList()){
+		listTexture1(tex);
+		return;
+	}
 	if(tex == nil || tex->raster == nil){
 		setRasterStage(stage, nil);
 		return;
@@ -4276,6 +4280,7 @@ closeState(void)
 {
 	VkDevice dev = vkGlobals.device;
 	deviceWaitIdle();
+	destroyListCameras();
 	savePipelineCache();
 	if(keysFile){
 		fclose(keysFile);

@@ -17,6 +17,9 @@
 #include "vkraster.h"
 #include "vkstate.h"
 #include "vktarget.h"
+#include "vkshader.h"
+#include "vkpipe.h"
+#include "vkcontext.h"
 #ifdef RW_VULKAN
 #include "vkprofile.h"
 #include <tracy/Tracy.hpp>
@@ -456,6 +459,10 @@ resolveDepth(void)
 void
 setFarDepth(bool32 on)
 {
+	if(inList()){
+		dc->farDepth = on;
+		return;
+	}
 	farDepth = on;
 	setFarDepthState(on);
 	if(rendering)
@@ -861,6 +868,10 @@ restoreDepth(void)
 void
 beginUpdate(Camera *cam)
 {
+	if(inList()){
+		listBeginUpdate(cam);
+		return;
+	}
 	ZoneScopedN("vk beginUpdate");
 	float view[16], proj[16];
 	beginFrame();
@@ -933,6 +944,10 @@ beginUpdate(Camera *cam)
 void
 endUpdate(Camera *cam)
 {
+	if(inList()){
+		listEndUpdate();
+		return;
+	}
 	// optimisation: the frame's own pass stays open, the next update of the camera mostly goes on in it. what can't be
 	// in a pass ends it
 	if(target.fb == nil || target.fb->parent->type != Raster::CAMERA)
@@ -942,6 +957,10 @@ endUpdate(Camera *cam)
 void
 clearCamera(Camera *cam, RGBA *col, uint32 mode)
 {
+	if(inList()){
+		listClearCamera(cam, col, mode);
+		return;
+	}
 	ZoneScopedN("vk clearCamera");
 	RGBAf colf;
 
@@ -1008,6 +1027,10 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 bool32
 rasterRenderFast(Raster *raster, int32 x, int32 y)
 {
+	if(inList()){
+		listRenderFast(raster, x, y);
+		return 1;
+	}
 	beginFrame();
 	Raster *src = raster;
 	Raster *dst = Raster::getCurrentContext();

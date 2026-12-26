@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <thread>
 #include <mutex>
+#include <vector>
 #include <condition_variable>
 #include <chrono>
 
@@ -53,11 +54,19 @@ TracyVkCtx tracyCtx;
 VkCaps vkCaps;
 
 #ifdef TRACY_ENABLE
+// a list's, open where it's drawn
+static thread_local std::vector<ProfileZone*> listZones;
+
 ProfileZone::ProfileZone(const char *name)
 {
 	size_t len = strlen(name);
 	cpu = new tracy::ScopedZone(0, "", 0, name, len, name, len, 0);
 	gpu = nil;
+	if(inList()){
+		later([name] { listZones.push_back(new ProfileZone(name)); });
+		gpu = this;
+		return;
+	}
 	// queued, the frame it's in remembered: one still open at its end is ended there
 	if(tracyCtx && vkGlobals.frameStarted){
 		streamZoneBegin(name, len);
@@ -67,7 +76,9 @@ ProfileZone::ProfileZone(const char *name)
 
 ProfileZone::~ProfileZone(void)
 {
-	if(gpu && vkGlobals.frameStarted && (uintptr)gpu == vkGlobals.frameIndex+1)
+	if(gpu == this)
+		later([] { delete listZones.back(); listZones.pop_back(); });
+	else if(gpu && vkGlobals.frameStarted && (uintptr)gpu == vkGlobals.frameIndex+1)
 		streamZoneEnd();
 	delete (tracy::ScopedZone*)cpu;
 }
