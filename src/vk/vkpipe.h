@@ -43,6 +43,14 @@ enum { TESS_PATCH_SIZE = 12 };
 
 inline InstanceDataHeaderVk *getVkHeader(InstanceDataHeader *header) { return (InstanceDataHeaderVk*)header; }
 
+// the atomic as an item, with its lights and bones when there's room for them. meshes are the header's many
+void takeAtomic(DrawItem *item, ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader *header, DrawMesh *meshes,
+	LightSet *lights, Matrix *bones);
+void listAtomic(ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader *header);
+// im3d in a list, the arguments are im3d's
+void listIm3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
+void listIm3DRender(PrimitiveType primType, void *indices, int32 numIndices);
+
 // the atomic drawSwaps.materialCB is asked about, nil after it (vkrender.cpp)
 void setSwapAtomic(Atomic *atomic);
 

@@ -71,14 +71,12 @@ uploadUVMatrix(Matrix *uv)
 
 // uv is the uv animation's base transform, nil for none
 static void
-matfxDefaultRender(InstanceDataHeader *header, InstanceData *inst, int32 vsBits, uint32 flags, bool32 skinned, Matrix *uv = nil)
+matfxDefaultRender(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, int32 vsBits, uint32 flags, bool32 skinned, Matrix *uv = nil)
 {
-	Material *m;
-	m = inst->material;
-
-	RGBA color = drawColor(m);
-	Texture *texture = drawTexture(m);
-	setMaterial(flags, color, drawSurfaceProps(m));
+	const DrawMesh *mesh = drawMesh(item, header, inst);
+	RGBA color = mesh->color;
+	Texture *texture = mesh->texture;
+	setMaterial(flags, color, mesh->surfaceProps);
 
 	setTexture(0, texture);
 
@@ -125,22 +123,20 @@ uploadEnvMatrix(Frame *frame)
 }
 
 static void
-matfxEnvRender(InstanceDataHeader *header, InstanceData *inst, int32 vsBits, uint32 flags, bool32 skinned, MatFX::Env *env)
+matfxEnvRender(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, int32 vsBits, uint32 flags, bool32 skinned, MatFX::Env *env)
 {
-	Material *m;
-	m = inst->material;
-
 	if(env->tex == nil || env->coefficient == 0.0f){
-		matfxDefaultRender(header, inst, vsBits, flags, skinned);
+		matfxDefaultRender(item, header, inst, vsBits, flags, skinned);
 		return;
 	}
 
-	RGBA color = drawColor(m);
-	setTexture(0, drawTexture(m));
+	const DrawMesh *mesh = drawMesh(item, header, inst);
+	RGBA color = mesh->color;
+	setTexture(0, mesh->texture);
 	setTexture(1, env->tex);
 	uploadEnvMatrix(env->frame);
 
-	setMaterial(flags, color, drawSurfaceProps(m));
+	setMaterial(flags, color, mesh->surfaceProps);
 
 	float fxparams[4];
 	fxparams[0] = env->coefficient;
@@ -174,16 +170,16 @@ matfxEnvRender(InstanceDataHeader *header, InstanceData *inst, int32 vsBits, uin
 }
 
 static void
-matfxRender(Atomic *atomic, InstanceDataHeader *header, bool32 skinned)
+matfxRender(const DrawItem *item, InstanceDataHeader *header, bool32 skinned)
 {
-	uint32 flags = drawFlags(atomic->geometry);
-	setWorldMatrix(atomic->getFrame()->getLTM());
-	int32 vsBits = lightingCB(atomic);
+	uint32 flags = item->flags;
+	setWorldMatrix(&item->world);
+	int32 vsBits = lightingCB(item);
 
 	setupVertexInput(header);
 
 	if(skinned)
-		uploadSkinMatrices(atomic);
+		uploadSkinMatrices(item);
 
 	InstanceData *inst = header->inst;
 	int32 n = header->numMeshes;
@@ -192,18 +188,18 @@ matfxRender(Atomic *atomic, InstanceDataHeader *header, bool32 skinned)
 		MatFX *matfx = MatFX::get(inst->material);
 
 		if(matfx == nil)
-			matfxDefaultRender(header, inst, vsBits, flags, skinned);
+			matfxDefaultRender(item, header, inst, vsBits, flags, skinned);
 		else switch(matfx->type){
 		case MatFX::ENVMAP:
-			matfxEnvRender(header, inst, vsBits, flags, skinned, &matfx->fx[0].env);
+			matfxEnvRender(item, header, inst, vsBits, flags, skinned, &matfx->fx[0].env);
 			break;
 		case MatFX::UVTRANSFORM:
 		// deviation: no dual pass, a dual uv transform's base transform goes to stage 0 (as d3d9's dual pass does)
 		case MatFX::DUALUVTRANSFORM:
-			matfxDefaultRender(header, inst, vsBits, flags, skinned, matfx->fx[0].uvtransform.baseTransform);
+			matfxDefaultRender(item, header, inst, vsBits, flags, skinned, matfx->fx[0].uvtransform.baseTransform);
 			break;
 		default:
-			matfxDefaultRender(header, inst, vsBits, flags, skinned);
+			matfxDefaultRender(item, header, inst, vsBits, flags, skinned);
 			break;
 		}
 		inst++;
@@ -212,15 +208,15 @@ matfxRender(Atomic *atomic, InstanceDataHeader *header, bool32 skinned)
 }
 
 void
-matfxRenderCB(Atomic *atomic, InstanceDataHeader *header)
+matfxRenderCB(const DrawItem *item, InstanceDataHeader *header)
 {
-	matfxRender(atomic, header, false);
+	matfxRender(item, header, false);
 }
 
 void
-matfxSkinRenderCB(Atomic *atomic, InstanceDataHeader *header)
+matfxSkinRenderCB(const DrawItem *item, InstanceDataHeader *header)
 {
-	matfxRender(atomic, header, true);
+	matfxRender(item, header, true);
 }
 
 ObjPipeline*

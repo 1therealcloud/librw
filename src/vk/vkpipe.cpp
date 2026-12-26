@@ -17,6 +17,8 @@
 #include "vkstate.h"
 #include "vkpipe.h"
 #include "vkrt.h"
+#include "vkskin.h"
+#include <vector>
 #include <tracy/Tracy.hpp>
 
 namespace rw {
@@ -163,11 +165,21 @@ render(rw::ObjPipeline *rwpipe, Atomic *atomic)
 	pipe->instance(atomic);
 	assert(geo->instData != nil);
 	assert(geo->instData->platform == PLATFORM_VULKAN);
-	if(pipe->renderCB){
-		setSwapAtomic(atomic);
-		pipe->renderCB(atomic, (InstanceDataHeader*)geo->instData);
-		setSwapAtomic(nil);
+	if(pipe->renderCB == nil)
+		return;
+	InstanceDataHeader *header = (InstanceDataHeader*)geo->instData;
+	if(inList()){
+		listAtomic(pipe, atomic, header);
+		return;
 	}
+	static thread_local std::vector<DrawMesh> meshes;
+	static thread_local LightSet lights;
+	static thread_local Matrix bones[MAXBONES];
+	if(meshes.size() < header->numMeshes)
+		meshes.resize(header->numMeshes);
+	DrawItem item;
+	takeAtomic(&item, pipe, atomic, header, meshes.data(), &lights, bones);
+	pipe->renderCB(&item, header);
 }
 
 void
@@ -180,6 +192,7 @@ ObjPipeline::init(void)
 	this->instanceCB = nil;
 	this->uninstanceCB = nil;
 	this->renderCB = nil;
+	this->takeCB = nil;
 }
 
 ObjPipeline*

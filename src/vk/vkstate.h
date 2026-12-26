@@ -5,6 +5,13 @@ namespace vk {
 
 #define MAXNUMSTAGES 8
 
+struct LightSet;
+struct DrawItem;
+struct DrawMesh;
+
+// in a list another thread than the main one fills
+bool32 inWorkerList(void);
+
 // descriptor layout and uniform structs are in vkshader.h
 
 // gl3-like uniform ids, they write into UniformObject
@@ -59,6 +66,8 @@ void setupVertexInputRaw(const VertexLayout *layout, VkBuffer vbo, VkBuffer ibo,
 void warmUpShader(int shader, uint64 hash);	// makes the pipelines the keys file has for a new shader
 void bindPipeline(int shader);	// builds key from rw render states + current target formats, binds
 
+// the lights as a set, what isn't used of it is zero
+void convLights(LightSet *set, const WorldLights *lightData);
 // uniforms, the ones for render cbs are in rwvkpipe.h
 void setBoneMatrices(uint32 offset);	// from allocUniform, sizeof(UniformBones)
 void setTessParams(const float32 *params);	// u_tessParams, 4 floats

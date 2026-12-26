@@ -88,8 +88,20 @@ extern thread_local Shader *im3dOverrideShader;
 bool32 getAlphaTest(void);
 void setAlphaBlend(bool32 enable);
 bool32 getAlphaBlend(void);
-void setWorldMatrix(Matrix *mat);
+void setWorldMatrix(const Matrix *mat);
 int32 setLights(WorldLights *lightData);
+// what lights a draw, as the shaders have it
+struct LightSet
+{
+	RGBAf ambient;
+	V4d params[8];
+	V4d position[8];
+	V4d direction[8];
+	RGBAf color[8];
+	int32 num;	// how many are set, the list's end too
+	int32 bits;	// VSLIGHT_*
+};
+int32 setLights(const LightSet *lights);
 void setProjectionMatrix(float32 *mat);
 void setViewMatrix(float32 *mat);
 void setMaterial(const RGBA &color, const SurfaceProperties &surfaceprops, float extraSurfProp = 0.0f);
@@ -157,6 +169,59 @@ inline void setMaterial(uint32 flags, const RGBA &color, const SurfaceProperties
 		setMaterial(white, surfaceprops, extraSurfProp);
 }
 
+class ObjPipeline;
+// what a mesh is drawn with, its material's or drawSwaps' in place of it
+struct DrawMesh
+{
+	Texture *texture;
+	RGBA color;
+	SurfaceProperties surfaceProps;
+};
+enum { DRAW_APP_DATA = 12 };
+// an atomic as it's drawn, all that render cbs read of it: the atomic, its frame, clump and lights can change after.
+// the geometry and its textures have to stay until it's drawn
+struct DrawItem
+{
+	Geometry *geometry;
+	ObjPipeline *pipeline;
+	Matrix world;
+	Sphere sphere;	// its bounds in the world
+	const LightSet *lights;
+	const DrawMesh *meshes;	// one for each of the instance data's
+	const Matrix *bones;	// a skin's palette, nil for none
+	int32 numBones;
+	uint32 flags;	// the geometry's, with MODULATE where drawSwaps adds it
+	bool32 matfx;	// has effects
+	// the app's, its pipeline's takeCB fills them. 0 else
+	uint32 appFlags;
+	float32 appData[DRAW_APP_DATA];
+	int32 state;	// a list's own
+	struct ImDraw *im;	// a list's own, im3d's then and there's no geometry
+};
+inline const DrawMesh *drawMesh(const DrawItem *item, const InstanceDataHeader *header, const InstanceData *inst)
+{
+	return &item->meshes[inst - header->inst];
+}
+
+// what a thread draws between beginList and endList (atomics and im3d) is put in the list instead, with the render
+// states and lights it has then, and is drawn by drawList any number of times, by any thread, until the list is opened
+// again. no im2d and no render target or camera update in it
+struct DrawList;
+DrawList *createDrawList(void);
+void destroyDrawList(DrawList *list);
+// empties it. the main thread's, the list's render states start as they are here. its lights are world's, the current
+// one's without it
+void openList(DrawList *list, World *world = nil, Camera *camera = nil);
+// around what's put in it, on one thread at a time. on another than the main one what isn't instanced is left out
+void beginList(DrawList *list);
+void endList(DrawList *list);
+bool32 inList(void);
+int32 listLength(const DrawList *list);
+// draws from first up to last, the render states are left as they were
+void drawList(DrawList *list, int32 first, int32 last);
+// nil for im3d's
+const DrawItem *listItem(const DrawList *list, int32 i);
+
 // re-uploads header->vertexBuffer (fresh buffer, old one deferred), moved if the positions changed
 void uploadVertexBuffer(InstanceDataHeader *header, bool32 moved);
 void setupVertexInput(InstanceDataHeader *header);
@@ -169,7 +234,7 @@ void drawInst_simple(InstanceDataHeader *header, InstanceData *inst);
 void drawInst(InstanceDataHeader *header, InstanceData *inst);
 // curved triangles (shaders/pntess.glsl): true if the atomic is tessellated, near setTessellation's camera,
 // its patches are made and its u_tessParams set. a shader of createTess then draws it with drawInstTess
-bool32 setupTessellation(Atomic *atomic, InstanceDataHeader *header);
+bool32 setupTessellation(const DrawItem *item, InstanceDataHeader *header);
 void drawInstTess(InstanceDataHeader *header, InstanceData *inst);
 // the batched draws (batchSupported in rwvk.h): a pass's opaque meshes as records, drawn by shader, a pipe_batch
 // shader, at batchFlush or batchEnd. the state it draws them with is the pass's when batchFlush is called but the
@@ -190,11 +255,11 @@ struct BatchMesh
 	float32 envXform[4];
 	float32 specular, specularPower;
 };
-typedef int32 (*BatchMeshCB)(Atomic *atomic, InstanceDataHeader *header, InstanceData *inst, BatchMesh *mesh);
+typedef int32 (*BatchMeshCB)(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, BatchMesh *mesh);
 // an atomic's meshes with its world matrix and the lights of the last lightingCB. the header keeps what cb chose and
 // librw made of it until its buffers, the textures' slots, gen (the app's) or a material's texture, colour or
 // surface properties change. false if it isn't batched, skipped whether meshes were left out
-bool32 batchAtomic(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, bool32 *skipped);
+bool32 batchAtomic(const DrawItem *item, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, bool32 *skipped);
 // one mesh, with the lights of the last lightingCB and the material's surface properties: drawn at batchFlush, or, for a
 // blended one, only its record is made, to be drawn in its order by batchDrawRecord with the state then. false if it
 // can't. the instance header has to stay until then
@@ -204,7 +269,7 @@ struct BatchRecord
 	InstanceData *inst;
 	uint32 index;
 };
-bool32 batchMesh(Atomic *atomic, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, BatchRecord *record = nil);
+bool32 batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, BatchRecord *record = nil);
 void batchDrawRecord(Shader *shader, const BatchRecord *record);
 void batchFlush(void);
 void batchEnd(void);
@@ -317,7 +382,8 @@ void sceneDraw(int32 group, Shader *shader);
 // last dispatch's number the gpu finished, 0 if none yet. later ones' writes may be in it too
 const uint32 *sceneFeedback(uint32 *done);
 
-int32 lightingCB(Atomic *atomic);
+// the item's lights
+int32 lightingCB(const DrawItem *item);
 int32 lightingCB(void);
 
 void freeInstanceData(Geometry *geometry);
@@ -330,12 +396,14 @@ public:
 
 	void (*instanceCB)(Geometry *geo, InstanceDataHeader *header, bool32 reinstance);
 	void (*uninstanceCB)(Geometry *geo, InstanceDataHeader *header);
-	void (*renderCB)(Atomic *atomic, InstanceDataHeader *header);
+	void (*renderCB)(const DrawItem *item, InstanceDataHeader *header);
+	// fills the item's app data from the atomic, the rest of it is there. nil for none
+	void (*takeCB)(Atomic *atomic, DrawItem *item);
 };
 
 void defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance);
 void defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header);
-void defaultRenderCB(Atomic *atomic, InstanceDataHeader *header);
+void defaultRenderCB(const DrawItem *item, InstanceDataHeader *header);
 ObjPipeline *makeDefaultPipeline(void);
 
 #endif

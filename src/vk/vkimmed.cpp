@@ -254,6 +254,7 @@ im2DSetXform(void)
 static void
 im2DSetup(PrimitiveType primType)
 {
+	assert(!inList());
 	// optimisation: only a new layout is set on the command buffer
 	setVertexLayoutCached(&im2dLayout);
 	resetVertexInput();
@@ -355,15 +356,29 @@ thread_local SurfaceProperties im3dSurfaceProps = { 1.0f, 1.0f, 1.0f };
 void
 im3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
 {
+	if(inList()){
+		listIm3DTransform(vertices, numVertices, world, flags);
+		return;
+	}
 	if(world == nil){
 		static thread_local Matrix ident;
 		ident.setIdentity();
 		world = &ident;
 	}
+	if(flags & im3d::LIGHTING)
+		lightingCB();
+	im3DTransformLit(vertices, numVertices, world, flags, nil, im3dMaterialColor, im3dSurfaceProps);
+}
+
+void
+im3DTransformLit(void *vertices, int32 numVertices, const Matrix *world, uint32 flags, const LightSet *lights,
+	RGBA color, SurfaceProperties surfaceProps)
+{
 	setWorldMatrix(world);
 	if(flags & im3d::LIGHTING){
-		setMaterial(im3dMaterialColor, im3dSurfaceProps);
-		lightingCB();
+		setMaterial(color, surfaceProps);
+		if(lights)
+			setLights(lights);
 		im3DShader = SHADER_DEFAULT_FULLLIGHT;
 	}else
 		im3DShader = im3dOverrideShader ? im3dOverrideShader->id : SHADER_IM3D;
@@ -396,6 +411,10 @@ im3DSetup(PrimitiveType primType)
 void
 im3DRenderPrimitive(PrimitiveType primType)
 {
+	if(inList()){
+		listIm3DRender(primType, nil, 0);
+		return;
+	}
 #ifdef FANS_AS_LISTS
 	if(primType == PRIMTYPETRIFAN){
 		int32 numIndices = fanToList(nil, num3DVertices);
@@ -411,6 +430,10 @@ im3DRenderPrimitive(PrimitiveType primType)
 void
 im3DRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices)
 {
+	if(inList()){
+		listIm3DRender(primType, indices, numIndices);
+		return;
+	}
 #ifdef FANS_AS_LISTS
 	if(primType == PRIMTYPETRIFAN){
 		numIndices = fanToList((uint16*)indices, numIndices);

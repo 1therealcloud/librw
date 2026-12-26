@@ -2631,7 +2631,7 @@ addAtomic(Atomic *atomic, const float32 *wind)
 		}
 		inst->firstMesh = numMeshInfos;
 		setSwapAtomic(atomic);
-		bool32 modulate = (geo->flags & Geometry::MODULATE) != 0;
+		bool32 modulate = (drawFlags(geo) & Geometry::MODULATE) != 0;
 		bool32 textured = (geo->flags & (Geometry::TEXTURED | Geometry::TEXTURED2)) != 0;
 		for(uint32 i = 0; i < header->numMeshes; i++){
 			Material *m = header->inst[i].material;

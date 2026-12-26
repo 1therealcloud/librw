@@ -73,11 +73,13 @@ struct PipelineKey {
 struct StreamPart;
 struct UniformRings;
 struct TexComboEntry;
+struct DrawList;
 
 struct DrawContext
 {
 	// a part's, nil for the main thread's
 	StreamPart *stream;
+	DrawList *list;	// what's drawn goes in it
 	Camera *camera;	// the ones a part's draws see, nil for the engine's current
 	World *world;
 	VkCommandBuffer partCmd;	// stands for the one it's recorded into, that isn't known yet

@@ -19,6 +19,14 @@
 #include "vkstate.h"
 #include "vkcontext.h"
 #include "vkpipe.h"
+#include "../rwanim.h"
+#include "../rwplugins.h"
+#include "vkskin.h"
+
+#include <atomic>
+#include <thread>
+#include <vector>
+#include "vkimmed.h"
 
 namespace rw {
 namespace vk {
@@ -406,13 +414,13 @@ setTessellation(Camera *camera, float32 maxFactor, float32 errorPixels, float32 
 }
 
 bool32
-setupTessellation(Atomic *atomic, InstanceDataHeader *header)
+setupTessellation(const DrawItem *item, InstanceDataHeader *header)
 {
 	Camera *cam = currentCamera();
 	if(tessCamera == nil || cam != tessCamera || cam->frameBuffer == nil)
 		return 0;
 	// optimisation: what's further away is drawn as it is
-	Sphere *s = atomic->getWorldBoundingSphere();
+	const Sphere *s = &item->sphere;
 	V3d d = sub(s->center, cam->getFrame()->getLTM()->pos);
 	float32 dist = length(d) - s->radius;
 	float32 t = (tessFadeEnd - dist)/(tessFadeEnd - tessFadeStart);
@@ -449,12 +457,15 @@ thread_local DrawSwaps drawSwaps = { nil, 0, nil, 0, -1, nil };
 // what materialCB is asked for, and its last answer
 static thread_local Atomic *swapAtomic;
 static thread_local MaterialSwap lastSwap;
+int32 (*atomicAlphaCB)(Atomic *atomic);
+static thread_local int32 swapAlpha = -1;
 
 void
 setSwapAtomic(Atomic *atomic)
 {
 	swapAtomic = atomic;
 	lastSwap.material = nil;
+	swapAlpha = atomic && atomicAlphaCB ? atomicAlphaCB(atomic) : -1;
 }
 
 // nil for the material's own
@@ -489,6 +500,8 @@ drawColor(Material *m)
 {
 	const MaterialSwap *swap = findSwap(m);
 	RGBA c = swap ? swap->color : m->color;
+	if(swapAlpha >= 0)
+		c.alpha = swapAlpha;
 	if(drawSwaps.maxAlpha >= 0 && c.alpha > drawSwaps.maxAlpha)
 		c.alpha = drawSwaps.maxAlpha;
 	return c;
@@ -504,7 +517,7 @@ drawSurfaceProps(Material *m)
 uint32
 drawFlags(Geometry *geo)
 {
-	if(drawSwaps.maxAlpha >= 0)
+	if(drawSwaps.maxAlpha >= 0 || swapAlpha >= 0)
 		return geo->flags | Geometry::MODULATE;
 	for(int32 i = 0; i < drawSwaps.numModulated; i++)
 		if(drawSwaps.modulated[i] == geo)
@@ -512,8 +525,8 @@ drawFlags(Geometry *geo)
 	return geo->flags;
 }
 
-int32
-lightingCB(Atomic *atomic)
+static void
+takeLights(LightSet *lights, Atomic *atomic)
 {
 	WorldLights lightData;
 	Light *directionals[8];
@@ -523,11 +536,53 @@ lightingCB(Atomic *atomic)
 	lightData.locals = locals;
 	lightData.numLocals = 8;
 
-	if(atomic->geometry->flags & rw::Geometry::LIGHT)
+	// all of the world's for im3d
+	if(atomic == nil)
+		currentWorld()->enumerateLights(&lightData);
+	else if(atomic->geometry->flags & rw::Geometry::LIGHT)
 		currentWorld()->enumerateLights(atomic, &lightData);
 	else
 		memset(&lightData, 0, sizeof(lightData));
-	return setLights(&lightData);
+	convLights(lights, &lightData);
+}
+
+void
+takeAtomic(DrawItem *item, ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader *header, DrawMesh *meshes,
+	LightSet *lights, Matrix *bones)
+{
+	Geometry *geo = atomic->geometry;
+	memset(item, 0, sizeof(*item));
+	item->geometry = geo;
+	item->pipeline = pipe;
+	item->world = *atomic->getFrame()->getLTM();
+	item->sphere = *atomic->getWorldBoundingSphere();
+	item->matfx = MatFX::getEffects(atomic) != 0;
+	setSwapAtomic(atomic);
+	item->flags = drawFlags(geo);
+	for(uint32 i = 0; i < header->numMeshes; i++){
+		Material *m = header->inst[i].material;
+		meshes[i].texture = drawTexture(m);
+		meshes[i].color = drawColor(m);
+		meshes[i].surfaceProps = drawSurfaceProps(m);
+	}
+	setSwapAtomic(nil);
+	item->meshes = meshes;
+	if(lights){
+		takeLights(lights, atomic);
+		item->lights = lights;
+	}
+	if(bones && pipe->pluginID == ID_SKIN){
+		item->numBones = computeSkinMatrices(atomic, bones);
+		item->bones = bones;
+	}
+	if(pipe->takeCB)
+		pipe->takeCB(atomic, item);
+}
+
+int32
+lightingCB(const DrawItem *item)
+{
+	return setLights(item->lights);
 }
 
 int32
@@ -546,13 +601,11 @@ lightingCB(void)
 }
 
 void
-defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
+defaultRenderCB(const DrawItem *item, InstanceDataHeader *header)
 {
-	Material *m;
-
-	uint32 flags = drawFlags(atomic->geometry);
-	setWorldMatrix(atomic->getFrame()->getLTM());
-	int32 vsBits = lightingCB(atomic);
+	uint32 flags = item->flags;
+	setWorldMatrix(&item->world);
+	int32 vsBits = lightingCB(item);
 
 	setupVertexInput(header);
 
@@ -560,14 +613,12 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	int32 n = header->numMeshes;
 
 	while(n--){
-		m = inst->material;
+		const DrawMesh *mesh = drawMesh(item, header, inst);
+		setMaterial(flags, mesh->color, mesh->surfaceProps);
 
-		RGBA color = drawColor(m);
-		setMaterial(flags, color, drawSurfaceProps(m));
+		setTexture(0, mesh->texture);
 
-		setTexture(0, drawTexture(m));
-
-		rw::SetRenderState(VERTEXALPHA, inst->vertexAlpha || color.alpha != 0xFF);
+		rw::SetRenderState(VERTEXALPHA, inst->vertexAlpha || mesh->color.alpha != 0xFF);
 
 		// fog and alpha ref are state uniforms, flushUniforms picks them up
 		if((vsBits & VSLIGHT_MASK) == 0){
@@ -586,6 +637,348 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		inst++;
 	}
 	teardownVertexInput(header);
+}
+
+/*
+ * lists
+ */
+
+// the render states a list's item is drawn with. the texture stages and vertex alpha are each draw's
+struct DrawState
+{
+	uint32 srcblend, destblend;
+	uint32 zwrite, ztest;
+	uint32 cullmode;
+	uint32 fogEnable;
+	uint32 vertexAlpha;
+	uint32 alphaFunc;
+	uint32 gsalpha, gsalpharef;
+	uint32 stencil[8];
+	float32 alphaRef;
+};
+
+struct ImDraw
+{
+	void *vertices;
+	int32 numVertices;
+	uint32 flags;
+	PrimitiveType primType;
+	void *indices;
+	int32 numIndices;	// none without indices
+	Shader *shader;	// im3dOverrideShader
+	RwRasterStateCache texture;
+	RGBA color;
+	SurfaceProperties surfaceProps;
+};
+
+#define LIST_CHUNK_SIZE (256*1024)
+
+struct DrawList
+{
+	DrawContext context;
+	DrawContext *prev;
+	std::thread::id mainThread;
+	bool32 worker;	// it's filled by another thread
+	std::vector<DrawItem> items;
+	std::vector<DrawState> states;
+	const LightSet *lastLights;
+	DrawItem im;	// the last im3DTransform
+	ImDraw imDraw;
+	// what the items point to, chunks are kept
+	std::vector<uint8*> chunks;
+	int32 numChunks;	// used, the last one up to chunkPos
+	uint32 chunkPos;
+	std::vector<uint8*> big;
+};
+
+static void*
+listAlloc(DrawList *list, uint32 size)
+{
+	size = (size + 15) & ~15u;
+	if(size > LIST_CHUNK_SIZE){
+		uint8 *p = (uint8*)malloc(size);
+		list->big.push_back(p);
+		return p;
+	}
+	if(list->numChunks == 0 || list->chunkPos + size > LIST_CHUNK_SIZE){
+		if(list->numChunks == (int32)list->chunks.size())
+			list->chunks.push_back((uint8*)malloc(LIST_CHUNK_SIZE));
+		list->numChunks++;
+		list->chunkPos = 0;
+	}
+	void *p = list->chunks[list->numChunks-1] + list->chunkPos;
+	list->chunkPos += size;
+	return p;
+}
+
+static void
+clearList(DrawList *list)
+{
+	for(uint8 *p : list->big)
+		free(p);
+	list->big.clear();
+	list->items.clear();
+	list->states.clear();
+	list->lastLights = nil;
+	list->numChunks = 0;
+	list->chunkPos = 0;
+}
+
+DrawList*
+createDrawList(void)
+{
+	return new DrawList();
+}
+
+void
+destroyDrawList(DrawList *list)
+{
+	if(list == nil)
+		return;
+	clearList(list);
+	for(uint8 *p : list->chunks)
+		free(p);
+	delete list;
+}
+
+void
+openList(DrawList *list, World *world, Camera *camera)
+{
+	assert(!inPart() && !inList());
+	clearList(list);
+	list->context = *dc;
+	list->context.list = list;
+	list->context.batch = nil;
+	list->context.camera = camera ? camera : engine->currentCamera;
+	list->context.world = world ? world : (World*)engine->currentWorld;
+	list->mainThread = std::this_thread::get_id();
+}
+
+void
+beginList(DrawList *list)
+{
+	assert(!inList());
+	list->prev = dc;
+	list->worker = std::this_thread::get_id() != list->mainThread;
+	dc = &list->context;
+}
+
+void
+endList(DrawList *list)
+{
+	assert(dc == &list->context);
+	dc = list->prev;
+}
+
+bool32
+inList(void)
+{
+	return dc->list != nil;
+}
+
+bool32
+inWorkerList(void)
+{
+	return dc->list && dc->list->worker;
+}
+
+int32
+listLength(const DrawList *list)
+{
+	return (int32)list->items.size();
+}
+
+const DrawItem*
+listItem(const DrawList *list, int32 i)
+{
+	const DrawItem *item = &list->items[i];
+	return item->geometry ? item : nil;
+}
+
+static void
+getState(DrawState *s)
+{
+	const RwStateCache *c = &dc->rwStateCache;
+	s->srcblend = c->srcblend;
+	s->destblend = c->destblend;
+	s->zwrite = c->zwrite;
+	s->ztest = c->ztest;
+	s->cullmode = c->cullmode;
+	s->fogEnable = c->fogEnable;
+	s->vertexAlpha = c->vertexAlpha;
+	s->alphaFunc = c->alphaFunc;
+	s->gsalpha = c->gsalpha;
+	s->gsalpharef = c->gsalpharef;
+	s->stencil[0] = c->stencilenable;
+	s->stencil[1] = c->stencilfail;
+	s->stencil[2] = c->stencilzfail;
+	s->stencil[3] = c->stencilpass;
+	s->stencil[4] = c->stencilfunc;
+	s->stencil[5] = c->stencilref;
+	s->stencil[6] = c->stencilmask;
+	s->stencil[7] = c->stencilwritemask;
+	s->alphaRef = dc->alphaRef;
+}
+
+static void
+setState(const DrawState *s)
+{
+	static const int32 stencil[8] = { STENCILENABLE, STENCILFAIL, STENCILZFAIL, STENCILPASS, STENCILFUNCTION,
+		STENCILFUNCTIONREF, STENCILFUNCTIONMASK, STENCILFUNCTIONWRITEMASK };
+	DrawState cur;
+	getState(&cur);
+	// most of them do nothing when it's the same
+	SetRenderState(SRCBLEND, s->srcblend);
+	SetRenderState(DESTBLEND, s->destblend);
+	SetRenderState(ZWRITEENABLE, s->zwrite);
+	SetRenderState(ZTESTENABLE, s->ztest);
+	SetRenderState(CULLMODE, s->cullmode);
+	SetRenderState(FOGENABLE, s->fogEnable);
+	SetRenderState(VERTEXALPHA, s->vertexAlpha);
+	SetRenderState(ALPHATESTFUNC, s->alphaFunc);
+	SetRenderState(GSALPHATEST, s->gsalpha);
+	SetRenderState(GSALPHATESTREF, s->gsalpharef);
+	for(int32 i = 0; i < 8; i++)
+		if(cur.stencil[i] != s->stencil[i])
+			SetRenderState(stencil[i], s->stencil[i]);
+	if(dc->alphaRef != s->alphaRef){
+		dc->alphaRef = s->alphaRef;
+		dc->stateDirty = 1;
+	}
+}
+
+static int32
+listState(DrawList *list)
+{
+	DrawState s;
+	getState(&s);
+	if(list->states.empty() || memcmp(&s, &list->states.back(), sizeof(s)) != 0)
+		list->states.push_back(s);
+	return (int32)list->states.size()-1;
+}
+
+// the last draw's when they're the same
+static const LightSet*
+listLights(DrawList *list, const LightSet *l)
+{
+	const LightSet *last = list->lastLights;
+	if(last && last->num == l->num && last->bits == l->bits &&
+	   memcmp(&last->ambient, &l->ambient, sizeof(RGBAf)) == 0 &&
+	   memcmp(last->params, l->params, l->num*sizeof(V4d)) == 0 &&
+	   memcmp(last->position, l->position, l->num*sizeof(V4d)) == 0 &&
+	   memcmp(last->direction, l->direction, l->num*sizeof(V4d)) == 0 &&
+	   memcmp(last->color, l->color, l->num*sizeof(RGBAf)) == 0)
+		return last;
+	LightSet *set = (LightSet*)listAlloc(list, sizeof(LightSet));
+	*set = *l;
+	list->lastLights = set;
+	return set;
+}
+
+void
+listAtomic(ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader *header)
+{
+	DrawList *list = dc->list;
+	DrawMesh *meshes = (DrawMesh*)listAlloc(list, header->numMeshes*sizeof(DrawMesh));
+	Matrix *bones = nil;
+	if(pipe->pluginID == ID_SKIN)
+		bones = (Matrix*)listAlloc(list, MAXBONES*sizeof(Matrix));
+	LightSet lights;
+	list->items.emplace_back();
+	DrawItem *item = &list->items.back();
+	takeAtomic(item, pipe, atomic, header, meshes, &lights, bones);
+	// what the skin doesn't have of the palette goes back
+	if(bones)
+		list->chunkPos -= (MAXBONES - item->numBones)*sizeof(Matrix);
+	item->lights = listLights(list, &lights);
+	item->state = listState(list);
+}
+
+void
+listIm3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
+{
+	DrawList *list = dc->list;
+	memset(&list->im, 0, sizeof(list->im));
+	if(world)
+		list->im.world = *world;
+	else
+		list->im.world.setIdentity();
+	if(flags & im3d::LIGHTING){
+		LightSet lights;
+		takeLights(&lights, nil);
+		list->im.lights = listLights(list, &lights);
+	}
+	ImDraw *im = &list->imDraw;
+	memset((void*)im, 0, sizeof(*im));
+	im->vertices = listAlloc(list, numVertices*sizeof(Im3DVertex));
+	memcpy(im->vertices, vertices, numVertices*sizeof(Im3DVertex));
+	im->numVertices = numVertices;
+	im->flags = flags;
+	im->shader = im3dOverrideShader;
+	im->color = im3dMaterialColor;
+	im->surfaceProps = im3dSurfaceProps;
+}
+
+void
+listIm3DRender(PrimitiveType primType, void *indices, int32 numIndices)
+{
+	DrawList *list = dc->list;
+	ImDraw *im = (ImDraw*)listAlloc(list, sizeof(ImDraw));
+	*im = list->imDraw;
+	im->primType = primType;
+	im->texture = dc->rwStateCache.texstage[0];
+	if(indices){
+		im->indices = listAlloc(list, numIndices*sizeof(uint16));
+		memcpy(im->indices, indices, numIndices*sizeof(uint16));
+		im->numIndices = numIndices;
+	}
+	DrawItem item = list->im;
+	item.im = im;
+	item.state = listState(list);
+	list->items.push_back(item);
+}
+
+static void
+drawIm3D(const DrawItem *item)
+{
+	const ImDraw *im = item->im;
+	Shader *shader = im3dOverrideShader;
+	im3dOverrideShader = im->shader;
+	SetRenderStatePtr(TEXTURERASTER, im->texture.raster);
+	SetRenderState(TEXTUREFILTER, im->texture.filter);
+	SetRenderState(TEXTUREADDRESSU, im->texture.addressingU);
+	SetRenderState(TEXTUREADDRESSV, im->texture.addressingV);
+	im3DTransformLit(im->vertices, im->numVertices, &item->world, im->flags, item->lights, im->color, im->surfaceProps);
+	if(im->indices)
+		im3DRenderIndexedPrimitive(im->primType, im->indices, im->numIndices);
+	else
+		im3DRenderPrimitive(im->primType);
+	im3DEnd();
+	im3dOverrideShader = shader;
+}
+
+void
+drawList(DrawList *list, int32 first, int32 last)
+{
+	if(first >= last)
+		return;
+	assert(!inList() && last <= listLength(list));
+	DrawState saved;
+	getState(&saved);
+	int32 state = -1;
+	for(int32 i = first; i < last; i++){
+		const DrawItem *item = &list->items[i];
+		// the im3d and the env maps' draws leave some changed
+		if(item->state != state){
+			state = item->state;
+			setState(&list->states[state]);
+		}
+		if(item->geometry)
+			item->pipeline->renderCB(item, (InstanceDataHeader*)item->geometry->instData);
+		else
+			drawIm3D(item);
+	}
+	setState(&saved);
 }
 
 }

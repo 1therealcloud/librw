@@ -114,6 +114,8 @@ struct DrawSwaps
 	void (*materialCB)(Atomic *atomic, MaterialSwap *swap);
 };
 extern thread_local DrawSwaps drawSwaps;
+// an atomic's own alpha in place of all its materials', with MODULATE, negative for none. nil when the app has none
+extern int32 (*atomicAlphaCB)(Atomic *atomic);
 Texture *drawTexture(Material *m);
 RGBA drawColor(Material *m);
 SurfaceProperties drawSurfaceProps(Material *m);

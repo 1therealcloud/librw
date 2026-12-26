@@ -250,47 +250,43 @@ computeSkinMatrices(Atomic *a, Matrix *m)
 }
 
 void
-uploadSkinMatrices(Atomic *a)
+uploadSkinMatrices(const DrawItem *item)
 {
 	uint32 offset;
-	computeSkinMatrices(a, (Matrix*)allocUniform(MAXBONES*16*sizeof(float), &offset));
+	memcpy(allocUniform(MAXBONES*16*sizeof(float), &offset), item->bones, item->numBones*sizeof(Matrix));
 	setBoneMatrices(offset);
 }
 
 void
-skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
+skinRenderCB(const DrawItem *item, InstanceDataHeader *header)
 {
-	Material *m;
-
 	// the skin pipeline wins over matfx's, so render the effects from here
-	if(MatFX::getEffects(atomic)){
-		matfxSkinRenderCB(atomic, header);
+	if(item->matfx){
+		matfxSkinRenderCB(item, header);
 		return;
 	}
 
-	uint32 flags = drawFlags(atomic->geometry);
-	setWorldMatrix(atomic->getFrame()->getLTM());
-	int32 vsBits = lightingCB(atomic);
+	uint32 flags = item->flags;
+	setWorldMatrix(&item->world);
+	int32 vsBits = lightingCB(item);
 
 	setupVertexInput(header);
 
 	InstanceData *inst = header->inst;
 	int32 n = header->numMeshes;
 
-	uploadSkinMatrices(atomic);
+	uploadSkinMatrices(item);
 
 	// curved triangles near the camera
-	bool32 tess = setupTessellation(atomic, header);
+	bool32 tess = setupTessellation(item, header);
 
 	while(n--){
-		m = inst->material;
+		const DrawMesh *mesh = drawMesh(item, header, inst);
+		setMaterial(flags, mesh->color, mesh->surfaceProps);
 
-		RGBA color = drawColor(m);
-		setMaterial(flags, color, drawSurfaceProps(m));
+		setTexture(0, mesh->texture);
 
-		setTexture(0, drawTexture(m));
-
-		rw::SetRenderState(VERTEXALPHA, inst->vertexAlpha || color.alpha != 0xFF);
+		rw::SetRenderState(VERTEXALPHA, inst->vertexAlpha || mesh->color.alpha != 0xFF);
 
 		if((vsBits & VSLIGHT_MASK) == 0){
 			if(getAlphaTest())

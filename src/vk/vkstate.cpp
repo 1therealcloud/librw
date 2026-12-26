@@ -31,6 +31,7 @@
 #include "vkrt.h"
 #include "vkprofile.h"
 #include <mutex>
+#include <vector>
 #include <tracy/Tracy.hpp>
 
 #define PLUGIN_ID 0
@@ -1619,9 +1620,9 @@ setTessParams(const float32 *params)
 }
 
 void
-setWorldMatrix(Matrix *mat)
+setWorldMatrix(const Matrix *mat)
 {
-	convMatrix(&dc->uniformPush.world, mat);
+	convMatrix(&dc->uniformPush.world, (Matrix*)mat);
 	dc->pushDirty = 1;
 }
 
@@ -1648,76 +1649,78 @@ lightsDiffer(int32 n)
 		differs(dc->uniformObject.lightColor, dc->lastObject.lightColor, n*sizeof(RGBAf));
 }
 
-int32
-setLights(WorldLights *lightData)
+void
+convLights(LightSet *set, const WorldLights *lightData)
 {
-	int i, n;
-	Light *l;
-	int32 bits;
+	int32 i, n;
 
-	dc->uniformObject.ambLight = lightData->ambient;
-
-	bits = 0;
-
+	memset(set, 0, sizeof(*set));
+	set->ambient = lightData->ambient;
 	if(lightData->numAmbients)
-		bits |= VSLIGHT_AMBIENT;
+		set->bits |= VSLIGHT_AMBIENT;
 
 	n = 0;
-	for(i = 0; i < lightData->numDirectionals && i < 8; i++){
-		l = lightData->directionals[i];
-		dc->uniformObject.lightParams[n].x = 1.0f;
-		dc->uniformObject.lightColor[n] = l->color;
-		memcpy(&dc->uniformObject.lightDirection[n], &l->getFrame()->getLTM()->at, sizeof(V3d));
-		bits |= VSLIGHT_DIRECT;
-		n++;
-		if(n >= MAX_LIGHTS)
-			goto full;
+	for(i = 0; i < lightData->numDirectionals && n < MAX_LIGHTS; i++, n++){
+		Light *l = lightData->directionals[i];
+		set->params[n].x = 1.0f;
+		set->color[n] = l->color;
+		memcpy(&set->direction[n], &l->getFrame()->getLTM()->at, sizeof(V3d));
+		set->bits |= VSLIGHT_DIRECT;
 	}
 
-	for(i = 0; i < lightData->numLocals; i++){
+	for(i = 0; i < lightData->numLocals && n < MAX_LIGHTS; i++){
 		Light *l = lightData->locals[i];
 
 		switch(l->getType()){
 		case Light::POINT:
-			dc->uniformObject.lightParams[n].x = 2.0f;
-			dc->uniformObject.lightParams[n].y = l->radius;
-			dc->uniformObject.lightColor[n] = l->color;
-			memcpy(&dc->uniformObject.lightPosition[n], &l->getFrame()->getLTM()->pos, sizeof(V3d));
-			bits |= VSLIGHT_POINT;
-			n++;
-			if(n >= MAX_LIGHTS)
-				goto full;
+			set->params[n].x = 2.0f;
+			set->bits |= VSLIGHT_POINT;
 			break;
 		case Light::SPOT:
 		case Light::SOFTSPOT:
-			dc->uniformObject.lightParams[n].x = 3.0f;
-			dc->uniformObject.lightParams[n].z = l->minusCosAngle;
-			dc->uniformObject.lightParams[n].y = l->radius;
-			dc->uniformObject.lightColor[n] = l->color;
-			memcpy(&dc->uniformObject.lightPosition[n], &l->getFrame()->getLTM()->pos, sizeof(V3d));
-			memcpy(&dc->uniformObject.lightDirection[n], &l->getFrame()->getLTM()->at, sizeof(V3d));
+			set->params[n].x = 3.0f;
+			set->params[n].z = l->minusCosAngle;
 			// lower bound of falloff
-			if(l->getType() == Light::SOFTSPOT)
-				dc->uniformObject.lightParams[n].w = 0.0f;
-			else
-				dc->uniformObject.lightParams[n].w = 1.0f;
-			bits |= VSLIGHT_SPOT;
-			n++;
-			if(n >= MAX_LIGHTS)
-				goto full;
+			set->params[n].w = l->getType() == Light::SOFTSPOT ? 0.0f : 1.0f;
+			memcpy(&set->direction[n], &l->getFrame()->getLTM()->at, sizeof(V3d));
+			set->bits |= VSLIGHT_SPOT;
 			break;
+		default:
+			continue;
 		}
+		set->params[n].y = l->radius;
+		set->color[n] = l->color;
+		memcpy(&set->position[n], &l->getFrame()->getLTM()->pos, sizeof(V3d));
+		n++;
 	}
 
 	// the list ends at the first type 0, a full list has none
-	dc->uniformObject.lightParams[n].x = 0.0f;
-	n++;
-full:
+	set->num = n < MAX_LIGHTS ? n+1 : n;
+}
+
+int32
+setLights(const LightSet *l)
+{
+	static_assert(sizeof(l->params) == sizeof(dc->uniformObject.lightParams), "MAX_LIGHTS");
+	int32 n = l->num;
+	dc->uniformObject.ambLight = l->ambient;
+	memcpy(dc->uniformObject.lightParams, l->params, n*sizeof(V4d));
+	memcpy(dc->uniformObject.lightPosition, l->position, n*sizeof(V4d));
+	memcpy(dc->uniformObject.lightDirection, l->direction, n*sizeof(V4d));
+	memcpy(dc->uniformObject.lightColor, l->color, n*sizeof(RGBAf));
 	dc->numLights = n;
 	// mostly the same lights as last time, only look at the ones in use
 	if(!dc->objectDirty && lightsDiffer(n))
 		dc->objectDirty = 1;
-	return bits;
+	return l->bits;
+}
+
+int32
+setLights(WorldLights *lightData)
+{
+	LightSet set;
+	convLights(&set, lightData);
+	return setLights(&set);
 }
 
 void
@@ -2625,7 +2628,7 @@ batchTexture(Texture *tex, uint32 *slot, uint32 *sampler)
 
 // the meshes' records and draws from the materials and cb, nil if it can't now
 static BatchCache*
-buildCache(BatchCache **cache, Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen)
+buildCache(BatchCache **cache, const DrawItem *item, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen)
 {
 	ZoneScopedN("vk batch cache");
 	InstanceDataHeaderVk *h = getVkHeader(header);
@@ -2654,22 +2657,21 @@ buildCache(BatchCache **cache, Atomic *atomic, InstanceDataHeader *header, Batch
 	c->numDraws = 0;
 	c->none = 0;
 	c->skipped = 0;
-	c->lit = (atomic->geometry->flags & Geometry::LIGHT) != 0;
+	c->lit = (item->geometry->flags & Geometry::LIGHT) != 0;
 	uint32 stride = h->layout.bindings[0].stride;
 	for(int32 i = 0; i < n; i++){
 		InstanceData *inst = &header->inst[i];
-		Material *m = inst->material;
 		BatchCacheMesh *cm = &c->meshes[i];
-		cm->texture = drawTexture(m);
-		cm->color = drawColor(m);
-		cm->surfProps = drawSurfaceProps(m);
+		cm->texture = item->meshes[i].texture;
+		cm->color = item->meshes[i].color;
+		cm->surfProps = item->meshes[i].surfaceProps;
 		BatchMesh bm;
 		bm.color = cm->color;
 		bm.texture = nil;
 		bm.envTexture = nil;
 		memset(bm.envFactor, 0, sizeof(bm.envFactor));
 		bm.flags = 0;
-		cm->kind = cb(atomic, header, inst, &bm);
+		cm->kind = cb(item, header, inst, &bm);
 		if(cm->kind == BATCH_MESH_SKIP){
 			c->skipped = 1;
 			continue;
@@ -2705,7 +2707,7 @@ buildCache(BatchCache **cache, Atomic *atomic, InstanceDataHeader *header, Batch
 
 // made from the same buffers, textures, materials and gen
 static bool32
-cacheValid(BatchCache *c, InstanceDataHeader *header, uint32 gen)
+cacheValid(BatchCache *c, const DrawItem *item, InstanceDataHeader *header, uint32 gen)
 {
 	InstanceDataHeaderVk *h = getVkHeader(header);
 	if(c == nil || !c->valid || c->gen != gen || c->texSerial != rtTextureSerial() ||
@@ -2713,12 +2715,10 @@ cacheValid(BatchCache *c, InstanceDataHeader *header, uint32 gen)
 	   c->iboOffset != h->ibo.offset || c->numMeshes != (int32)header->numMeshes)
 		return 0;
 	for(int32 i = 0; i < c->numMeshes; i++){
-		Material *m = header->inst[i].material;
+		const DrawMesh *m = &item->meshes[i];
 		BatchCacheMesh *cm = &c->meshes[i];
-		RGBA color = drawColor(m);
-		SurfaceProperties surfProps = drawSurfaceProps(m);
-		if(drawTexture(m) != cm->texture || memcmp(&color, &cm->color, sizeof(RGBA)) != 0 ||
-		   memcmp(&surfProps, &cm->surfProps, sizeof(SurfaceProperties)) != 0)
+		if(m->texture != cm->texture || memcmp(&m->color, &cm->color, sizeof(RGBA)) != 0 ||
+		   memcmp(&m->surfaceProps, &cm->surfProps, sizeof(SurfaceProperties)) != 0)
 			return 0;
 	}
 	return 1;
@@ -2761,14 +2761,14 @@ batchCurLights(void)
 }
 
 bool32
-batchAtomic(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, bool32 *skipped)
+batchAtomic(const DrawItem *item, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, bool32 *skipped)
 {
 	BatchPass *bp = dc->batch;
 	if(bp == nil || bp->shader < 0)
 		return 0;
 	BatchCache *c = getVkHeader(header)->batch;
-	if(!cacheValid(c, header, gen)){
-		c = buildCache(&getVkHeader(header)->batch, atomic, header, cb, gen);
+	if(!cacheValid(c, item, header, gen)){
+		c = buildCache(&getVkHeader(header)->batch, item, header, cb, gen);
 		if(c == nil)
 			return 0;
 	}
@@ -2791,7 +2791,7 @@ batchAtomic(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 g
 	// the rasters aren't marked used: they're destroyed after the frames in flight anyway, and a static texture's
 	// upload mid frame is all that would go out before its draws
 	RawMatrix world;
-	convMatrix(&world, atomic->getFrame()->getLTM());
+	convMatrix(&world, (Matrix*)&item->world);
 	for(int32 i = 0; i < c->numMeshes; i++){
 		BatchCacheMesh *cm = &c->meshes[i];
 		if(cm->kind != BATCH_MESH_DRAW)
@@ -2820,7 +2820,7 @@ batchAtomic(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 g
 }
 
 bool32
-batchMesh(Atomic *atomic, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, BatchRecord *record)
+batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, BatchRecord *record)
 {
 	BatchPass *bp = dc->batch;
 	InstanceDataHeaderVk *h = getVkHeader(header);
@@ -2841,7 +2841,7 @@ batchMesh(Atomic *atomic, InstanceDataHeader *header, InstanceData *inst, const 
 
 	BatchDraw *d = (BatchDraw*)(batchData + (VkDeviceSize)index*sizeof(BatchDraw));
 	RawMatrix world;
-	convMatrix(&world, atomic->getFrame()->getLTM());
+	convMatrix(&world, (Matrix*)&item->world);
 	world.rightw = mesh->envXform[0];
 	world.upw = mesh->envXform[1];
 	world.atw = mesh->envXform[2];
@@ -2850,7 +2850,7 @@ batchMesh(Atomic *atomic, InstanceDataHeader *header, InstanceData *inst, const 
 	RGBAf color;
 	convColor(&color, &mesh->color);
 	d->matColor = color;
-	SurfaceProperties surfProps = drawSurfaceProps(inst->material);
+	SurfaceProperties surfProps = drawMesh(item, header, inst)->surfaceProps;
 	d->surfProps[0] = surfProps.ambient;
 	d->surfProps[1] = mesh->specular;
 	d->surfProps[2] = surfProps.diffuse;
@@ -3487,8 +3487,13 @@ sceneModel(Atomic *atomic, InstanceDataHeader *header, BatchMeshCB cb, uint32 ge
 	// optimisation: once a dispatch
 	if(c && c->sceneModel >= 0 && sceneModels[c->sceneModel].stamp == sceneFrame)
 		return sceneModels[c->sceneModel].ok ? sceneHandle(c->sceneModel) : -1;
-	if(!cacheValid(c, header, gen)){
-		c = buildCache(cache, atomic, header, cb, gen);
+	static std::vector<DrawMesh> meshes;
+	if(meshes.size() < header->numMeshes)
+		meshes.resize(header->numMeshes);
+	DrawItem item;
+	takeAtomic(&item, (ObjPipeline*)atomic->getPipeline(), atomic, header, meshes.data(), nil, nil);
+	if(!cacheValid(c, &item, header, gen)){
+		c = buildCache(cache, &item, header, cb, gen);
 		if(c == nil){
 			c = *cache;
 			if(c && c->sceneModel >= 0){
@@ -4183,6 +4188,9 @@ openPart(void)
 	c->lastCmd = VK_NULL_HANDLE;
 	c->uniforms = &part->uniforms;
 	c->texCombos = part->texCombos;
+	// not the textures: one the main thread draws to later in the frame may be bound still, and nobody prepared it
+	for(int32 i = 0; i < MAXNUMSTAGES; i++)
+		c->rwStateCache.texstage[i].raster = nil;
 	if(part->batch == nil)
 		part->batch = new BatchPass();
 	c->batch = part->batch;
@@ -4237,19 +4245,19 @@ setPartWorld(DrawPart *part, World *world)
 bool32
 inPart(void)
 {
-	return dc->stream != nil;
+	return dc->stream != nil || inWorkerList();
 }
 
 Camera*
 currentCamera(void)
 {
-	return dc->stream ? dc->camera : engine->currentCamera;
+	return dc->camera ? dc->camera : engine->currentCamera;
 }
 
 World*
 currentWorld(void)
 {
-	return dc->stream ? dc->world : (World*)engine->currentWorld;
+	return dc->world ? dc->world : (World*)engine->currentWorld;
 }
 
 void
