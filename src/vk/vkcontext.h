@@ -152,6 +152,8 @@ struct DrawContext
 };
 
 extern thread_local DrawContext *dc;
+// what it's filled over
+DrawContext *listPrev(const DrawList *list);
 
 }
 }

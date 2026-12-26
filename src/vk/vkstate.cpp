@@ -1044,6 +1044,19 @@ evictRaster(Raster *raster)
 }
 
 void
+forgetRaster(Raster *raster)
+{
+	DrawContext *cur = dc;
+	// the lists are filled over the thread's own
+	while(dc->list)
+		dc = listPrev(dc->list);
+	for(int i = 0; i < MAXNUMSTAGES; i++)
+		if(dc->rwStateCache.texstage[i].raster == raster)
+			setRasterStage(i, nil);
+	dc = cur;
+}
+
+void
 rasterReplaced(Raster *raster)
 {
 	for(int i = 0; i < MAXNUMSTAGES; i++)
@@ -3598,6 +3611,7 @@ sceneBeginFrame(void)
 {
 	if(scenePipeline == VK_NULL_HANDLE)
 		return 0;
+	flushGpuWork();
 	beginFrame();
 	if(!vkGlobals.frameStarted)
 		return 0;

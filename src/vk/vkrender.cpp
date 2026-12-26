@@ -24,6 +24,7 @@
 #include "vkskin.h"
 
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include "vkimmed.h"
@@ -50,7 +51,10 @@ struct ArenaChunk
 	VmaVirtualBlock block;
 	VkDeviceAddress address;	// with ray queries
 };
-static ArenaChunk *arenaChunks;
+// a fixed place for each, others read theirs while one is added
+#define MAX_ARENA_CHUNKS 256
+static ArenaChunk arenaChunks[MAX_ARENA_CHUNKS];
+static std::mutex arenaLock;
 static int32 numArenaChunks;
 
 static bool32
@@ -78,10 +82,13 @@ allocArena(VkBuf *buf, uint32 size, uint32 stride)
 	info.alignment = 4;
 	VkDeviceSize offset;
 	int32 i;
+	std::lock_guard<std::mutex> l(arenaLock);
 	for(i = numArenaChunks-1; i >= 0; i--)
 		if(vmaVirtualAllocate(arenaChunks[i].block, &info, &buf->range, &offset) == VK_SUCCESS)
 			break;
 	if(i < 0){
+		if(numArenaChunks >= MAX_ARENA_CHUNKS)
+			return 0;
 		ArenaChunk c;
 		if(!createOwnBuffer(&c.buffer, &c.alloc, ARENA_CHUNK_SIZE,
 		                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
@@ -95,7 +102,6 @@ allocArena(VkBuf *buf, uint32 size, uint32 stride)
 			ainfo.buffer = c.buffer;
 			c.address = vkGetBufferDeviceAddress(vkGlobals.device, &ainfo);
 		}
-		arenaChunks = rwResizeT(ArenaChunk, arenaChunks, numArenaChunks+1, MEMDUR_EVENT | ID_DRIVER);
 		i = numArenaChunks++;
 		arenaChunks[i] = c;
 		if(vmaVirtualAllocate(c.block, &info, &buf->range, &offset) != VK_SUCCESS)
@@ -123,8 +129,6 @@ destroyBufferArena(void)
 	}
 	if(n)
 		fprintf(stderr, "vk: %d buffer chunks still in use at shutdown, geometry not destroyed\n", n);
-	rwFree(arenaChunks);
-	arenaChunks = nil;
 	numArenaChunks = 0;
 }
 
@@ -169,20 +173,25 @@ uploadBuffer(VkBuf *buf, void *data, uint32 size)
 	VkBuffer staging;
 	VkDeviceSize offset;
 	VmaAllocation alloc;
-	uint8 *dst = allocStaging(size, 4, 0, &staging, &offset, &alloc);
+	uint64 hold;
+	uint8 *dst = allocStaging(size, 4, &hold, &staging, &offset, &alloc);
 	if(dst == nil)
 		return;
 	memcpy(dst, data, size);
-	queueBufferUpload(buf->buffer, buf->offset, staging, alloc, offset, size);
+	gpuUpload([buffer = buf->buffer, at = buf->offset, staging, alloc, offset, size, hold] {
+		queueBufferUpload(buffer, at, staging, alloc, offset, size);
+		releaseStaging(hold);
+	});
 }
 
 static void
 destroyBufferCB(void *arg)
 {
 	VkBuf *buf = (VkBuf*)arg;
-	if(buf->chunk >= 0)
+	if(buf->chunk >= 0){
+		std::lock_guard<std::mutex> l(arenaLock);
 		vmaVirtualFree(arenaChunks[buf->chunk].block, buf->range);
-	else
+	}else
 		vmaDestroyBuffer(vkGlobals.allocator, buf->buffer, buf->alloc);
 	rwFree(buf);
 }
@@ -553,6 +562,7 @@ takeAtomic(DrawItem *item, ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader
 	Geometry *geo = atomic->geometry;
 	memset(item, 0, sizeof(*item));
 	item->geometry = geo;
+	item->header = header;
 	item->pipeline = pipe;
 	item->world = *atomic->getFrame()->getLTM();
 	item->sphere = *atomic->getWorldBoundingSphere();
@@ -781,6 +791,12 @@ beginList(DrawList *list)
 }
 
 static void flushList2D(DrawList *list);
+
+DrawContext*
+listPrev(const DrawList *list)
+{
+	return list->prev;
+}
 
 void
 endList(DrawList *list)
@@ -1303,7 +1319,7 @@ drawList(DrawList *list, int32 first, int32 last)
 			setState(&list->states[state]);
 		}
 		if(item->geometry)
-			item->pipeline->renderCB(item, (InstanceDataHeader*)item->geometry->instData);
+			item->pipeline->renderCB(item, item->header);
 		else if(item->im->call){
 			setImTextures(item->im);
 			item->im->call(item->im->data);

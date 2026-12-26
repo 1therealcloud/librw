@@ -297,7 +297,7 @@ Texture::destroy(void)
 		if(this->raster)
 			this->raster->destroy();
 		this->inGlobalList.remove();
-		rwFree(this);
+		freeDrawn(this);
 		numAllocated--;
 	}
 }

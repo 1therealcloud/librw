@@ -97,8 +97,6 @@ struct VkGlobals
 	uint64 stagingSize;
 	uint64 stagingHead;	// next free position
 	uint64 stagingTail;	// everything before is retired
-	int32 numStagingHolds;	// locked rasters writing into the ring
-	uint64 stagingHoldPos;	// where the oldest hold starts
 	VkFilter mipFilter;
 
 	VkPhysicalDeviceProperties props;
@@ -154,9 +152,10 @@ void endOneTimeCmd(VkCommandBuffer cmd);
 // staging memory, written by the cpu and copied by the next submit.
 // alloc is nil for the ring, else a buffer of its own that the upload frees.
 // a hold keeps the ring memory across submits until releaseStaging
-uint8 *allocStaging(uint32 size, uint32 align, bool32 hold,
+static const uint64 NO_STAGING_HOLD = ~(uint64)0;
+uint8 *allocStaging(uint32 size, uint32 align, uint64 *hold,
 	VkBuffer *buf, VkDeviceSize *offset, VmaAllocation *alloc);
-void releaseStaging(void);
+void releaseStaging(uint64 hold);
 // queued uploads, recorded into the command buffer that goes before the frame's.
 // layouts of the destination are those after all queued uploads
 void queueImageUpload(VkImage image, VkImageAspectFlags aspect, int32 numMips, VkImageLayout oldLayout,

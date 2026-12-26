@@ -38,6 +38,7 @@ struct VkRaster
 	VkBuffer lockBuf;
 	VkDeviceSize lockOffset;
 	VmaAllocation lockAlloc;
+	uint64 lockHold;	// releaseStaging's
 	// texture set with only this raster bound, valid while texSetEpoch matches
 	// and the filter, addressing and anisotropy it was made for
 	VkDescriptorSet texSet;

@@ -872,6 +872,7 @@ beginUpdate(Camera *cam)
 		listBeginUpdate(cam);
 		return;
 	}
+	flushGpuWork();
 	ZoneScopedN("vk beginUpdate");
 	float view[16], proj[16];
 	beginFrame();
@@ -961,6 +962,7 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 		listClearCamera(cam, col, mode);
 		return;
 	}
+	flushGpuWork();
 	ZoneScopedN("vk clearCamera");
 	RGBAf colf;
 

@@ -5,6 +5,8 @@
 #include <thread>
 #include <mutex>
 #include <vector>
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <chrono>
 
@@ -139,6 +141,183 @@ runDeferred(VkFrame *f, int32 max)
 }
 
 /*
+ * The gpu's work of other threads than the one that draws: uploads and deletions. they wait for the next list of a frame,
+ * and are done before it's drawn. deletions while a list is filled are done after it, it may have what they delete
+ */
+
+struct GpuWork
+{
+	void (*fn)(const void*);
+	uint32 size;	// of the data after it, padded
+};
+typedef std::vector<uint64> WorkQueue;
+
+struct DeadObject
+{
+	void (*fn)(void*);
+	void *object;
+	uint32 list;	// the last one that may have it
+};
+
+static std::mutex workLock;
+static WorkQueue workNow, workAfter;
+static bool32 workQueued;
+static bool32 listOpen;		// a frame's list is being filled
+static thread_local bool32 drawsLists;	// this thread's work is done at once, it draws
+static uint32 lastList;
+static std::atomic<uint32> lastDrawn;
+static std::vector<DeadObject> deadObjects;
+
+static void
+runWork(WorkQueue *queue)
+{
+	// what it does may queue again
+	WorkQueue q;
+	q.swap(*queue);
+	for(size_t i = 0; i < q.size();){
+		const GpuWork *w = (const GpuWork*)&q[i];
+		i += sizeof(GpuWork)/sizeof(uint64);
+		w->fn(&q[i]);
+		i += w->size;
+	}
+}
+
+void
+gpuWork(void (*fn)(const void*), const void *data, uint32 size, bool32 deletes)
+{
+	if(!workQueued || drawsLists){
+		fn(data);
+		return;
+	}
+	std::lock_guard<std::mutex> l(workLock);
+	WorkQueue *q = deletes && listOpen ? &workAfter : &workNow;
+	const size_t at = q->size();
+	const uint32 n = (size + sizeof(uint64)-1)/sizeof(uint64);
+	q->resize(at + sizeof(GpuWork)/sizeof(uint64) + n);
+	GpuWork *w = (GpuWork*)&(*q)[at];
+	w->fn = fn;
+	w->size = n;
+	memcpy(w+1, data, size);
+}
+
+bool32
+deleteLater(void (*fn)(void*), void *object)
+{
+	if(!workQueued || drawsLists)
+		return 0;
+	std::lock_guard<std::mutex> l(workLock);
+	deadObjects.push_back({ fn, object, lastList });
+	return 1;
+}
+
+void
+deleteDrawn(void)
+{
+	std::vector<DeadObject> drawn;
+	{
+		std::lock_guard<std::mutex> l(workLock);
+		const uint32 last = lastDrawn.load(std::memory_order_acquire);
+		auto it = std::stable_partition(deadObjects.begin(), deadObjects.end(),
+			[last](const DeadObject &d) { return (int32)(d.list - last) > 0; });
+		drawn.assign(it, deadObjects.end());
+		deadObjects.erase(it, deadObjects.end());
+	}
+	// they're called again for what they hold, that's in no list either
+	for(const DeadObject &d : drawn)
+		d.fn(d.object);
+}
+
+void
+flushGpuWork(void)
+{
+	if(drawsLists || !workQueued)
+		return;
+	WorkQueue q;
+	{
+		std::lock_guard<std::mutex> l(workLock);
+		q.swap(workNow);
+	}
+	drawsLists = 1;
+	runWork(&q);
+	drawsLists = 0;
+}
+
+void
+queueGpuWork(bool32 on)
+{
+	if(on == workQueued)
+		return;
+	assert(!listOpen);
+	if(!on){
+		lastDrawn = lastList;
+		// a geometry's may have more to delete
+		do{
+			deleteDrawn();
+			flushGpuWork();
+		}while(!deadObjects.empty());
+	}
+	workQueued = on;
+}
+
+struct FrameList
+{
+	DrawList *draws;
+	WorkQueue work;
+	uint32 number;
+};
+
+FrameList*
+createFrameList(void)
+{
+	FrameList *list = new FrameList;
+	list->draws = createDrawList();
+	list->number = 0;
+	return list;
+}
+
+void
+destroyFrameList(FrameList *list)
+{
+	assert(list->work.empty());
+	destroyDrawList(list->draws);
+	delete list;
+}
+
+void
+beginFrameList(FrameList *list)
+{
+	assert(list->work.empty());
+	{
+		std::lock_guard<std::mutex> l(workLock);
+		listOpen = 1;
+		list->number = ++lastList;
+	}
+	openList(list->draws);
+	beginList(list->draws);
+}
+
+void
+endFrameList(FrameList *list)
+{
+	endList(list->draws);
+	std::lock_guard<std::mutex> l(workLock);
+	listOpen = 0;
+	list->work.swap(workNow);
+	workNow.swap(workAfter);
+}
+
+void
+drawFrameList(FrameList *list)
+{
+	const bool32 draws = drawsLists;
+	drawsLists = 1;
+	runWork(&list->work);
+	drawList(list->draws, 0, listLength(list->draws));
+	drawsLists = draws;
+	lastDrawn.store(list->number, std::memory_order_release);
+}
+
+/*
  * Uploads
  */
 
@@ -174,6 +353,11 @@ struct OwnStaging
 	VmaAllocation alloc;
 };
 
+// written to the ring and not queued yet: locked rasters, and what waits in the gpu's work. where they start
+static std::vector<uint64> stagingHolds;
+// the ring's, any thread may write to it
+static std::mutex stagingLock;
+
 static ImageUpload *imageUploads;
 static int32 numImageUploads, maxImageUploads;
 static BufferUpload *bufferUploads;
@@ -202,7 +386,7 @@ createStagingRing(void)
 	vkGlobals.stagingSize = stagingRingSize;
 	vkGlobals.stagingHead = 0;
 	vkGlobals.stagingTail = 0;
-	vkGlobals.numStagingHolds = 0;
+	stagingHolds.clear();
 	return 1;
 }
 
@@ -215,9 +399,12 @@ destroyOwnStagingCB(void *arg)
 }
 
 uint8*
-allocStaging(uint32 size, uint32 align, bool32 hold,
+allocStaging(uint32 size, uint32 align, uint64 *hold,
 	VkBuffer *buf, VkDeviceSize *offset, VmaAllocation *alloc)
 {
+	if(hold)
+		*hold = NO_STAGING_HOLD;
+	std::unique_lock<std::mutex> l(stagingLock);
 	uint64 ringSize = vkGlobals.stagingSize;
 	uint64 a = vkGlobals.props.limits.optimalBufferCopyOffsetAlignment;
 	if(a < align)
@@ -227,14 +414,18 @@ allocStaging(uint32 size, uint32 align, bool32 hold,
 	if(pos%ringSize + size > ringSize)
 		pos = (pos/ringSize + 1)*ringSize;
 	if(size <= ringSize/4 && pos+size - vkGlobals.stagingTail <= ringSize){
-		if(hold && vkGlobals.numStagingHolds++ == 0)
-			vkGlobals.stagingHoldPos = pos;
+		if(hold){
+			*hold = pos;
+			stagingHolds.push_back(pos);
+		}
 		vkGlobals.stagingHead = pos+size;
 		*buf = vkGlobals.stagingBuf;
 		*offset = pos%ringSize;
 		*alloc = nil;
 		return vkGlobals.stagingData + *offset;
 	}
+
+	l.unlock();
 
 	// ring is full or this is too big, never wait for the gpu
 	VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -247,29 +438,34 @@ allocStaging(uint32 size, uint32 align, bool32 hold,
 	VmaAllocationInfo info;
 	if(!VKCHECK(vmaCreateBuffer(vkGlobals.allocator, &bci, &aci, buf, alloc, &info)))
 		return nil;
-	if(hold && vkGlobals.numStagingHolds++ == 0)
-		vkGlobals.stagingHoldPos = vkGlobals.stagingHead;
 	*offset = 0;
 	return (uint8*)info.pMappedData;
 }
 
 void
-releaseStaging(void)
+releaseStaging(uint64 hold)
 {
-	assert(vkGlobals.numStagingHolds > 0);
-	vkGlobals.numStagingHolds--;
+	if(hold == NO_STAGING_HOLD)
+		return;
+	std::lock_guard<std::mutex> l(stagingLock);
+	// mostly the oldest
+	auto it = std::find(stagingHolds.begin(), stagingHolds.end(), hold);
+	assert(it != stagingHolds.end());
+	stagingHolds.erase(it);
 }
 
 // ring memory up to here is used by what is submitted now
 static uint64
 stagingLimit(void)
 {
-	return vkGlobals.numStagingHolds ? vkGlobals.stagingHoldPos : vkGlobals.stagingHead;
+	std::lock_guard<std::mutex> l(stagingLock);
+	return stagingHolds.empty() ? vkGlobals.stagingHead : *std::min_element(stagingHolds.begin(), stagingHolds.end());
 }
 
 static void
 retireStaging(uint64 end)
 {
+	std::lock_guard<std::mutex> l(stagingLock);
 	if(end > vkGlobals.stagingTail)
 		vkGlobals.stagingTail = end;
 }

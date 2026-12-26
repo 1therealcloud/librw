@@ -86,22 +86,29 @@ Geometry::create(int32 numVerts, int32 numTris, uint32 flags)
 	return geo;
 }
 
+static void
+destroyGeometry(PluginList *plugins, Geometry *geo)
+{
+	plugins->destruct(geo);
+	// Also frees colors and tex coords
+	rwFree(geo->triangles);
+	// Also frees their data
+	rwFree(geo->morphTargets);
+	// Also frees indices
+	rwFree(geo->meshHeader);
+	geo->matList.deinit();
+	rwFree(geo);
+	Geometry::numAllocated--;
+}
+
 void
 Geometry::destroy(void)
 {
 	this->refCount--;
-	if(this->refCount <= 0){
-		s_plglist.destruct(this);
-		// Also frees colors and tex coords
-		rwFree(this->triangles);
-		// Also frees their data
-		rwFree(this->morphTargets);
-		// Also frees indices
-		rwFree(this->meshHeader);
-		this->matList.deinit();
-		rwFree(this);
-		numAllocated--;
-	}
+	if(this->refCount > 0)
+		return;
+	if(!destroyDrawn([](void *geo) { destroyGeometry(&s_plglist, (Geometry*)geo); }, this))
+		destroyGeometry(&s_plglist, this);
 }
 
 void

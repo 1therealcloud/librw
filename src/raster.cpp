@@ -107,7 +107,7 @@ Raster::destroy(void)
 	if(--this->refCount > 0)
 		return;
 	s_plglist.destruct(this);
-	rwFree(this);
+	freeDrawn(this);
 	numAllocated--;
 }
 

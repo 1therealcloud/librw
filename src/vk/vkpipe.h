@@ -51,6 +51,20 @@ void listAtomic(ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader *header);
 void listIm3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
 void listIm3DRender(PrimitiveType primType, void *indices, int32 numIndices);
 void listIm2DRender(PrimitiveType primType, void *vertices, int32 numVertices, void *indices, int32 numIndices);
+// what a raster or a geometry does to the gpu, now or with the next list of a frame
+void gpuWork(void (*fn)(const void*), const void *data, uint32 size, bool32 deletes);
+template<typename F> inline void
+gpuUpload(const F &f)
+{
+	static_assert(__is_trivially_copyable(F), "it's copied as bytes");
+	gpuWork([](const void *data) { (*(const F*)data)(); }, &f, sizeof(F), 0);
+}
+template<typename F> inline void
+gpuDelete(const F &f)
+{
+	static_assert(__is_trivially_copyable(F), "it's copied as bytes");
+	gpuWork([](const void *data) { (*(const F*)data)(); }, &f, sizeof(F), 1);
+}
 void listTexture1(Texture *tex);
 void listBeginUpdate(Camera *cam);
 void listEndUpdate(void);

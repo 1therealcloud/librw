@@ -28,14 +28,9 @@ namespace vk {
 
 #ifdef RW_VULKAN
 
-void
-freeInstanceData(Geometry *geometry)
+static void
+freeHeader(InstanceDataHeader *header)
 {
-	if(geometry->instData == nil ||
-	   geometry->instData->platform != PLATFORM_VULKAN)
-		return;
-	InstanceDataHeader *header = (InstanceDataHeader*)geometry->instData;
-	geometry->instData = nil;
 	rtReleaseHeader(header, 1);
 	deleteBuffer(&getVkHeader(header)->ibo);
 	deleteBuffer(&getVkHeader(header)->vbo);
@@ -47,6 +42,17 @@ freeInstanceData(Geometry *geometry)
 	rwFree(header->attribDesc);
 	rwFree(header->inst);
 	rwFree(header);
+}
+
+void
+freeInstanceData(Geometry *geometry)
+{
+	if(geometry->instData == nil ||
+	   geometry->instData->platform != PLATFORM_VULKAN)
+		return;
+	InstanceDataHeader *header = (InstanceDataHeader*)geometry->instData;
+	geometry->instData = nil;
+	gpuDelete([header] { freeHeader(header); });
 }
 
 void*
@@ -339,18 +345,22 @@ void
 uploadVertexBuffer(InstanceDataHeader *header, bool32 moved)
 {
 	uint32 size = header->totalNumVertex*header->attribDesc[0].stride;
-	rtReleaseHeader(header, moved);
-	deleteBuffer(&getVkHeader(header)->vbo);
-	createBuffer(&getVkHeader(header)->vbo, size, header->attribDesc[0].stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-	uploadBuffer(&getVkHeader(header)->vbo, header->vertexBuffer, size);
-	// the patches' neighbours go by the positions
-	if(moved){
+	VkBuf vbo;
+	createBuffer(&vbo, size, header->attribDesc[0].stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+	uploadBuffer(&vbo, header->vertexBuffer, size);
+	gpuUpload([header, vbo, moved] {
 		InstanceDataHeaderVk *h = getVkHeader(header);
-		deleteBuffer(&h->pnIbo);
-		rwFree(h->pnOffsets);
-		h->pnOffsets = nil;
-		h->pnState = 0;
-	}
+		rtReleaseHeader(header, moved);
+		deleteBuffer(&h->vbo);
+		h->vbo = vbo;
+		// the patches' neighbours go by the positions
+		if(moved){
+			deleteBuffer(&h->pnIbo);
+			rwFree(h->pnOffsets);
+			h->pnOffsets = nil;
+			h->pnState = 0;
+		}
+	});
 }
 
 /*

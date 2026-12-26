@@ -17,6 +17,8 @@
 #include "vkraster.h"
 #include "vkstate.h"
 #include "vktarget.h"
+#include "vkshader.h"
+#include "vkpipe.h"
 #include "vkrt.h"
 
 #define PLUGIN_ID ID_DRIVER
@@ -268,11 +270,23 @@ levelCopy(Raster *raster, VkRaster *natras, int32 level)
 	return r;
 }
 
+// a level that's written waits to be copied
+struct LevelUpload
+{
+	Raster *raster;
+	VkBuffer buf;
+	VmaAllocation alloc;
+	uint64 hold;
+	VkBufferImageCopy region;
+};
+
 // queues the copy of a written level, it goes out before the frame's commands
 static void
-uploadLevel(Raster *raster, int32 level, VkBuffer buf, VkDeviceSize offset, VmaAllocation alloc)
+uploadLevel(const LevelUpload *up)
 {
+	Raster *raster = up->raster;
 	VkRaster *natras = GETVKRASTEREXT(raster);
+	const int32 level = up->region.imageSubresource.mipLevel;
 	VkImage keepFrom = VK_NULL_HANDLE;
 	VkImageLayout keepLayout = natras->layout;
 	bool genMips = level == 0 && natras->autogenMipmap && natras->numMips > 1;
@@ -286,22 +300,35 @@ uploadLevel(Raster *raster, int32 level, VkBuffer buf, VkDeviceSize offset, VmaA
 		rtReleaseRaster(raster);
 		if(!createImage(raster, VK_IMAGE_USAGE_SAMPLED_BIT |
 		                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)){
-			if(alloc)
-				vmaDestroyBuffer(vkGlobals.allocator, buf, alloc);
+			if(up->alloc)
+				vmaDestroyBuffer(vkGlobals.allocator, up->buf, up->alloc);
+			releaseStaging(up->hold);
 			return;
 		}
 		// the old one lives until the frame retires
 		if(!all && keepLayout != VK_IMAGE_LAYOUT_UNDEFINED)
 			keepFrom = old;
 	}
-	VkBufferImageCopy r = levelCopy(raster, natras, level);
-	r.bufferOffset = offset;
-	queueImageUpload(natras->image, natras->aspect, natras->numMips, natras->layout, buf, alloc, &r);
+	queueImageUpload(natras->image, natras->aspect, natras->numMips, natras->layout, up->buf, up->alloc, &up->region);
 	if(keepFrom)
 		queueImageKeep(natras->image, keepFrom, keepLayout, raster->originalWidth, raster->originalHeight);
 	if(genMips)
 		queueImageMips(natras->image, raster->originalWidth, raster->originalHeight);
 	natras->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	releaseStaging(up->hold);
+}
+
+static void
+queueLevel(Raster *raster, int32 level, VkBuffer buf, VkDeviceSize offset, VmaAllocation alloc, uint64 hold)
+{
+	LevelUpload up;
+	up.raster = raster;
+	up.buf = buf;
+	up.alloc = alloc;
+	up.hold = hold;
+	up.region = levelCopy(raster, GETVKRASTEREXT(raster), level);
+	up.region.bufferOffset = offset;
+	gpuUpload([up] { uploadLevel(&up); });
 }
 
 #endif
@@ -637,6 +664,9 @@ rasterLock(Raster *raster, int32 level, int32 lockMode)
 	int i;
 
 	assert(raster->privateFlags == 0);
+	// what's read is what was written before
+	if(lockMode & Raster::LOCKREAD || !(lockMode & Raster::LOCKNOFETCH))
+		flushGpuWork();
 
 	switch(raster->type){
 	case Raster::NORMAL:
@@ -662,7 +692,7 @@ rasterLock(Raster *raster, int32 level, int32 lockMode)
 		else if(lockMode & Raster::LOCKWRITE && raster->type != Raster::CAMERATEXTURE &&
 		        natras->image != VK_NULL_HANDLE)
 			// nothing to fetch, write straight into staging memory
-			px = allocStaging(allocSz, 16, 1, &natras->lockBuf, &natras->lockOffset, &natras->lockAlloc);
+			px = allocStaging(allocSz, 16, &natras->lockHold, &natras->lockBuf, &natras->lockOffset, &natras->lockAlloc);
 		else
 			px = nil;
 		if(px){
@@ -758,9 +788,8 @@ rasterUnlock(Raster *raster, int32 level)
 	case Raster::NORMAL:
 	case Raster::TEXTURE:
 		if(natras->lockBuf){
-			uploadLevel(raster, level, natras->lockBuf, natras->lockOffset, natras->lockAlloc);
+			queueLevel(raster, level, natras->lockBuf, natras->lockOffset, natras->lockAlloc, natras->lockHold);
 			natras->lockBuf = VK_NULL_HANDLE;
-			releaseStaging();
 			// not ours to free
 			raster->pixels = nil;
 		}else if(raster->privateFlags & Raster::LOCKWRITE && natras->image != VK_NULL_HANDLE){
@@ -768,10 +797,11 @@ rasterUnlock(Raster *raster, int32 level)
 			VkBuffer buf;
 			VkDeviceSize offset;
 			VmaAllocation alloc;
-			uint8 *data = allocStaging(size, 16, 0, &buf, &offset, &alloc);
+			uint64 hold;
+			uint8 *data = allocStaging(size, 16, &hold, &buf, &offset, &alloc);
 			if(data){
 				memcpy(data, raster->pixels, size);
-				uploadLevel(raster, level, buf, offset, alloc);
+				queueLevel(raster, level, buf, offset, alloc, hold);
 			}
 		}
 		break;
@@ -779,6 +809,7 @@ rasterUnlock(Raster *raster, int32 level)
 	case Raster::CAMERATEXTURE:
 		// a render target, the blocking way
 		if(raster->privateFlags & Raster::LOCKWRITE && natras->image != VK_NULL_HANDLE){
+			flushGpuWork();
 			uint32 size = getLevelSize(raster, level);
 			Staging s;
 			if(!createStaging(&s, size, false))
@@ -1108,21 +1139,12 @@ createNativeRaster(void *object, int32 offset, int32)
 	return object;
 }
 
-static void*
-destroyNativeRaster(void *object, int32 offset, int32)
-{
-	Raster *raster = (Raster*)object;
-	VkRaster *natras = PLUGINOFFSET(VkRaster, object, offset);
 #ifdef RW_VULKAN
+static void
+deleteNativeRaster(Raster *raster)
+{
+	VkRaster *natras = GETVKRASTEREXT(raster);
 	evictRaster(raster);
-	// destroyed while locked for writing into staging memory, the gpu never saw it
-	if(natras->lockBuf){
-		if(natras->lockAlloc)
-			vmaDestroyBuffer(vkGlobals.allocator, natras->lockBuf, natras->lockAlloc);
-		natras->lockBuf = VK_NULL_HANDLE;
-		releaseStaging();
-	}else if(raster->privateFlags && raster->pixels)
-		rwFree(raster->pixels);
 	switch(raster->type){
 	case Raster::CAMERATEXTURE:
 	case Raster::ZBUFFER:
@@ -1138,6 +1160,26 @@ destroyNativeRaster(void *object, int32 offset, int32)
 	rtReleaseRaster(raster);
 	if(raster->type != Raster::CAMERA)
 		destroyImage(natras);
+}
+#endif
+
+// Raster::destroy frees the raster after it
+static void*
+destroyNativeRaster(void *object, int32 offset, int32)
+{
+#ifdef RW_VULKAN
+	Raster *raster = (Raster*)object;
+	VkRaster *natras = PLUGINOFFSET(VkRaster, object, offset);
+	forgetRaster(raster);
+	// destroyed while locked for writing into staging memory, the gpu never saw it
+	if(natras->lockBuf){
+		if(natras->lockAlloc)
+			vmaDestroyBuffer(vkGlobals.allocator, natras->lockBuf, natras->lockAlloc);
+		natras->lockBuf = VK_NULL_HANDLE;
+		releaseStaging(natras->lockHold);
+	}else if(raster->privateFlags && raster->pixels)
+		rwFree(raster->pixels);
+	gpuDelete([raster] { deleteNativeRaster(raster); });
 #endif
 	return object;
 }

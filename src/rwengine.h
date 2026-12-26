@@ -225,6 +225,11 @@ char *strdup_LOC(const char *s, uint32 hint, const char *here);
 #define rwRealloc(p, s, h) rw::realloc_LOC(p,s,h,RWHERE)
 #define rwReallocT(t, p, s, h) (t*)rw::realloc_LOC(p,(s)*sizeof(t),h,RWHERE)
 #define rwFree(p) rw::Engine::memfuncs.rwfree(p)
+
+// what's drawn later than it's built still reads what it was built with: a raster's or a texture's memory is freed after it,
+// and a geometry destroyed, that's by destroy(object). false when it can be now
+void freeDrawn(void *p);
+bool32 destroyDrawn(void (*destroy)(void*), void *object);
 #define rwNew(s, h) rw::mustmalloc_LOC(s,h,RWHERE)
 #define rwNewT(t, s, h) (t*)rw::mustmalloc_LOC((s)*sizeof(t),h,RWHERE)
 #define rwResize(p, s, h) rw::mustrealloc_LOC(p,s,h,RWHERE)

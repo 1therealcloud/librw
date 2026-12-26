@@ -183,6 +183,7 @@ enum { DRAW_APP_DATA = 12 };
 struct DrawItem
 {
 	Geometry *geometry;
+	struct InstanceDataHeader *header;	// its as the item was made, the geometry may have another by the draw
 	ObjPipeline *pipeline;
 	Matrix world;
 	Sphere sphere;	// its bounds in the world
@@ -230,6 +231,19 @@ later(const F &f)
 	static_assert(__is_trivially_copyable(F), "a list copies it as bytes");
 	listCall([](const void *data) { (*(const F*)data)(); }, &f, sizeof(F));
 }
+// a list with all of a frame, one is filled at a time. with queueGpuWork what else touches the gpu, the uploads and the
+// deletions of rasters and geometry, waits to be done with it: by the thread that draws, before its draws. what's deleted
+// lives until the lists that may have it are drawn, and goes in deleteDrawn on the thread that calls it, the game's
+struct FrameList;
+FrameList *createFrameList(void);
+void destroyFrameList(FrameList *list);
+void beginFrameList(FrameList *list);
+void endFrameList(FrameList *list);
+void drawFrameList(FrameList *list);
+void queueGpuWork(bool32 on);
+void deleteDrawn(void);
+// all that waits is done now, by this thread. nothing may be drawn meanwhile
+void flushGpuWork(void);
 // nil for im2d's and im3d's
 const DrawItem *listItem(const DrawList *list, int32 i);
 

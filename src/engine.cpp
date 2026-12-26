@@ -583,4 +583,31 @@ Device renderdevice = {
 };
 
 }
+#ifdef RW_VULKAN
+namespace vk {
+void gpuWork(void (*fn)(const void*), const void *data, uint32 size, bool32 deletes);
+bool32 deleteLater(void (*fn)(void*), void *object);
+}
+#endif
+
+void
+freeDrawn(void *p)
+{
+#ifdef RW_VULKAN
+	vk::gpuWork([](const void *data) { rwFree(*(void*const*)data); }, &p, sizeof(p), 1);
+#else
+	rwFree(p);
+#endif
+}
+
+bool32
+destroyDrawn(void (*destroy)(void*), void *object)
+{
+#ifdef RW_VULKAN
+	return vk::deleteLater(destroy, object);
+#else
+	return 0;
+#endif
+}
+
 }

@@ -78,6 +78,8 @@ void bindBatchSet(void);
 
 // textures
 void evictRaster(Raster *raster);
+// out of the states of this thread, those of a list stay
+void forgetRaster(Raster *raster);
 void rasterReplaced(Raster *raster);	// image or view changed, rebind if bound
 
 // counts recordings of the frame command buffer: bumped by every frame and

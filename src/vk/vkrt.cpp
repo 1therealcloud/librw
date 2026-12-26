@@ -620,7 +620,7 @@ static int32 skinOffset;	// RtSkin* of an atomic
 static uint32 frameSerial;	// bumped by every frame
 static uint32 builtSerial;	// frame of the last build
 static uint32 addSerial;	// bumped by rtBeginFrame
-static uint32 headerSerial;
+static std::atomic<uint32> headerSerial;
 static float32 sunDir[4];	// as rtSetSun gave it
 static float32 sunRange;
 static float32 aoParams[4];	// as rtSetAo gave them
@@ -960,8 +960,7 @@ void
 rtInitHeader(InstanceDataHeader *header)
 {
 	getVkHeader(header)->blas = nil;
-	getVkHeader(header)->rtSerial = ++headerSerial;
-	getVkHeader(header)->rtId = headerSerial;
+	getVkHeader(header)->rtSerial = getVkHeader(header)->rtId = ++headerSerial;
 }
 
 void
@@ -2524,6 +2523,7 @@ rtSetReflections(const RtReflectParams *params)
 void
 rtBeginFrame(void)
 {
+	flushGpuWork();
 	numInstances = 0;
 	numSkins = 0;
 	numBones = 0;
