@@ -67,6 +67,8 @@ void setOverlayPrepareCallback(void (*cb)(VkCommandBuffer cmd));
 // wait until unlockQueue
 void lockQueue(void);
 void unlockQueue(void);
+// until all that was drawn is done
+void deviceWaitIdle(void);
 // the device's own memory, in bytes: what the game has of it and what the driver lets it have
 void getVideoMemory(uint64 *used, uint64 *budget);
 // the device the engine runs on
@@ -118,8 +120,8 @@ SurfaceProperties drawSurfaceProps(Material *m);
 uint32 drawFlags(Geometry *geo);
 
 // a part of the frame's draws that another thread builds while the main one goes on after it. the main thread puts it
-// where its draws belong, with the render states set there. it's in the camera's rendering then: no camera update,
-// render target or im2d and im3d in it, only what render cbs do. its textures are given to preparePartRaster and its
+// where its draws belong, with the render states set there. it's in the camera's rendering then: no camera update or
+// render target in it, only what render cbs do and im2d and im3d. its textures are given to preparePartRaster and its
 // geometry is instanced before, and nothing of it is destroyed or changed until endPart
 struct DrawPart;
 // nil when there can't be one, the draws are done at once then. each has to be built, showing the frame waits for it
