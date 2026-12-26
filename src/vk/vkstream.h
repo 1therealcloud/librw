@@ -18,6 +18,12 @@ VkCommandBuffer recordCmd(void);
 void streamBeginCmd(VkCommandBuffer cmd);
 // waits for everything, returns the frame's last command buffer. the ones before it are ended, it isn't
 VkCommandBuffer streamFinishCmd(void);
+// the frame's last command buffer, the main thread's own, when the worker still has some to record: it isn't waited for
+// then. nil when there's nothing to gain or no buffer left, streamFinishCmd is for that
+VkCommandBuffer streamTailCmd(void);
+// ends it, returns what streamWaitRecorded waits for before the submit
+uint64 streamEndTail(void);
+void streamWaitRecorded(uint64 pos);
 // the frame's command buffers for the submit, returns how many
 uint32 streamGetCmds(VkCommandBufferSubmitInfo *cbi);
 void streamDestroyCmds(void);

@@ -680,6 +680,7 @@ struct PresentJob
 	VkFence nextFence;
 	VkSemaphore nextSem;
 	uint64 presentId;	// reflex's frame, 0 for none
+	uint64 recorded;	// what the stream's worker has to have recorded, 0 when it has
 };
 
 static std::mutex queueLock;
@@ -729,6 +730,10 @@ presentMain(void)
 			return;
 		PresentJob job = presentJob;
 		l.unlock();
+		if(job.recorded){
+			ZoneScopedN("vk record wait");
+			streamWaitRecorded(job.recorded);
+		}
 
 		VkSemaphoreSubmitInfo wait = { VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
 		wait.semaphore = job.waitSem;
@@ -1456,6 +1461,7 @@ beginFrame(void)
 		ZoneScopedN("vk reset cmd");
 		vkResetFences(vkGlobals.device, 1, &f->fence);
 		vkResetCommandPool(vkGlobals.device, f->pool, 0);
+		vkResetCommandPool(vkGlobals.device, f->uploadPool, 0);
 	}
 	streamBeginCmd(f->cmd);
 	if(f->timestamps){
@@ -1528,6 +1534,7 @@ submitAndWait(void)
 	retireStaging(f->stagingEnd);
 
 	vkResetCommandPool(vkGlobals.device, f->pool, 0);
+	vkResetCommandPool(vkGlobals.device, f->uploadPool, 0);
 	streamBeginCmd(f->cmd);
 	// nothing is bound in the new recording
 	invalidateCmdState();
@@ -2148,12 +2155,16 @@ showRaster(Raster *raster, uint32 flags)
 		return;
 	endRendering();
 	resolveColor();
-	// everything queued goes in before the frame ends
-	recordCmd();
+	// everything queued goes in before the frame ends. optimisation: the present thread waits for it, the next frame doesn't
+	VkCommandBuffer cmd = vkGlobals.minimized ? VK_NULL_HANDLE : streamTailCmd();
+	const bool32 tail = cmd != VK_NULL_HANDLE;
+	if(!tail){
+		recordCmd();
 #ifdef TRACY_ENABLE
-	streamCloseZones();
+		streamCloseZones();
 #endif
-	VkCommandBuffer cmd = streamFinishCmd();
+		cmd = streamFinishCmd();
+	}
 	if(!vkGlobals.minimized){
 		applyGamma(cmd);
 		drawOverlay(cmd);
@@ -2184,10 +2195,14 @@ showRaster(Raster *raster, uint32 flags)
 	transitionImage(cmd, vkGlobals.images[vkGlobals.imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
 		vkGlobals.imageLayouts[vkGlobals.imageIndex], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 	vkGlobals.imageLayouts[vkGlobals.imageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	uint64 recorded = 0;
 	{
 		ZoneScopedN("vk end cmd");
 		endFrameTime(f, cmd);
-		vkEndCommandBuffer(cmd);
+		if(tail)
+			recorded = streamEndTail();
+		else
+			vkEndCommandBuffer(cmd);
 	}
 
 	// one job at a time, the last present is normally done by now
@@ -2211,6 +2226,7 @@ showRaster(Raster *raster, uint32 flags)
 	j->nextFence = vkGlobals.frames[next].fence;
 	j->nextSem = vkGlobals.frames[next].acquireSem;
 	j->presentId = takeLatencyPresentId();
+	j->recorded = recorded;
 	{
 		std::lock_guard<std::mutex> l(presentLock);
 		presentBusy = 1;
@@ -2641,11 +2657,13 @@ startVulkan(void)
 	for(int i = 0; i < vkGlobals.numFrames; i++){
 		VkFrame *f = &vkGlobals.frames[i];
 		vkCreateCommandPool(vkGlobals.device, &pci, nil, &f->pool);
+		vkCreateCommandPool(vkGlobals.device, &pci, nil, &f->uploadPool);
 		VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 		ai.commandPool = f->pool;
 		ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 		ai.commandBufferCount = 1;
 		vkAllocateCommandBuffers(vkGlobals.device, &ai, &f->cmd);
+		ai.commandPool = f->uploadPool;
 		vkAllocateCommandBuffers(vkGlobals.device, &ai, &f->uploadCmd);
 		vkCreateFence(vkGlobals.device, &fci, nil, &f->fence);
 		vkCreateSemaphore(vkGlobals.device, &sci, nil, &f->acquireSem);
@@ -2721,6 +2739,7 @@ stopVulkan(void)
 		if(f->timestamps)
 			vkDestroyQueryPool(vkGlobals.device, f->timestamps, nil);
 		vkDestroyCommandPool(vkGlobals.device, f->pool, nil);
+		vkDestroyCommandPool(vkGlobals.device, f->uploadPool, nil);
 	}
 	streamDestroyCmds();
 	destroyBufferArena();

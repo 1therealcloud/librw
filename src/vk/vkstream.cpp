@@ -64,7 +64,8 @@ enum {
 	OP_ZONE_END,
 	OP_CALL,
 	OP_PART,
-	OP_NEXT_CMD
+	OP_NEXT_CMD,
+	OP_END_CMD
 };
 
 struct Packet
@@ -448,6 +449,9 @@ workerMain(void)
 					vkEndCommandBuffer(cmd);
 					cmd = ((const NextCmdPacket*)p)->cmd;
 					beginCmd(cmd);
+				}else if(p->op == OP_END_CMD){
+					vkEndCommandBuffer(cmd);
+					cmd = VK_NULL_HANDLE;
 				}else
 					execute(cmd, p);
 				pos += p->size;
@@ -673,6 +677,41 @@ streamFinishCmd(void)
 	closeDirectCmd();
 	directPos = 0;
 	return vkGlobals.cmd = workerCmd;
+}
+
+VkCommandBuffer
+streamTailCmd(void)
+{
+	assert(dc->stream == nil);
+	if(!streaming)
+		return VK_NULL_HANDLE;
+	if(directPos && directPos == writePos)
+		return vkGlobals.cmd;
+	if(donePos.load(std::memory_order_acquire) == writePos)
+		return VK_NULL_HANDLE;
+	VkCommandBuffer cmd = splitCmd();
+	if(cmd)
+		vkGlobals.cmd = cmd;
+	return cmd;
+}
+
+uint64
+streamEndTail(void)
+{
+	closeDirectCmd();
+	directPos = 0;
+	// the worker's after it
+	Packet *p = (Packet*)allocPacket(OP_END_CMD, ALIGN8(sizeof(Packet)));
+	commit(p);
+	publish();
+	return writePos;
+}
+
+void
+streamWaitRecorded(uint64 pos)
+{
+	while(donePos.load(std::memory_order_acquire) < pos)
+		cpuRelax();
 }
 
 uint32

@@ -24,7 +24,9 @@ struct VkFrame
 {
 	VkCommandPool pool;
 	VkCommandBuffer cmd;
-	VkCommandBuffer uploadCmd;	// submitted before cmd when there are uploads
+	// submitted before cmd when there are uploads. from its own pool, the stream's worker may still record cmd
+	VkCommandPool uploadPool;
+	VkCommandBuffer uploadCmd;
 	VkFence fence;
 	uint64 stagingEnd;	// staging ring position the frame's submits used up to
 	VkSemaphore acquireSem;
