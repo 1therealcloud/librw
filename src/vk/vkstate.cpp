@@ -2339,6 +2339,9 @@ flushUniforms(void)
 					continue;
 				// a part can't leave the rendering it's in
 				if(natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
+					if(natras->image != VK_NULL_HANDLE)
+						fprintf(stderr, "a part's texture isn't readable: stage %d, type %d, format %X, %dx%d, layout %d, used %u, now %u\n",
+							i, r->type, r->format, r->width, r->height, natras->layout, natras->useSerial, recordSerial);
 					assert(natras->image == VK_NULL_HANDLE);
 					dc->rwStateCache.texstage[i].raster = nil;
 				}else
