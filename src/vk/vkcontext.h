@@ -80,6 +80,7 @@ struct DrawContext
 	// a part's, nil for the main thread's
 	StreamPart *stream;
 	DrawList *list;	// what's drawn goes in it
+	bool32 motion;	// taa needs where what's drawn was the last frame
 	Camera *camera;	// the ones a part's draws see, nil for the engine's current
 	World *world;
 	VkCommandBuffer partCmd;	// stands for the one it's recorded into, that isn't known yet

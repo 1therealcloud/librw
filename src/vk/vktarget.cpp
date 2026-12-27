@@ -21,6 +21,7 @@
 #include "vkpipe.h"
 #include "vkcontext.h"
 #ifdef RW_VULKAN
+#include "vktaa.h"
 #include "vkprofile.h"
 #include <tracy/Tracy.hpp>
 #endif
@@ -52,6 +53,9 @@ static bool rendering;
 // the multisampled images have what their single sampled ones don't yet
 static bool colorDirty, depthDirty;
 static bool32 farDepth;
+static float32 plainProj[16];
+
+const float32 *currentProjection(void) { return plainProj; }
 
 void
 layoutMasks(VkImageLayout layout, VkPipelineStageFlags2 *stage, VkAccessFlags2 *access)
@@ -961,6 +965,8 @@ beginUpdate(Camera *cam)
 		proj[14] = -(cam->farPlane+cam->nearPlane)*invz;
 		proj[15] = 1.0f;
 	}
+	memcpy(plainProj, proj, sizeof(plainProj));
+	dc->motion = taaJitter(cam, proj);
 	memcpy(&cam->devProj, &proj, sizeof(RawMatrix));
 	setProjectionMatrix(proj);
 

@@ -563,6 +563,7 @@ static int32 histCur;	// the last frame's
 static uint32 histSerial;	// frameSerial of the last frame's
 static double histViewProj[16];	// the last frame's camera, without its position
 static float32 histCamPos[3];
+static float32 histView[16], histProj[16];	// without taa's jitter
 static uint32 histStillFrames;	// the camera's frames in the same place and view
 static int32 histRect[4];
 static bool32 histValid;
@@ -3411,8 +3412,7 @@ rtBuild(void)
  * shadow pass
  */
 
-// m and out are column major
-static bool32
+bool32
 invertMatrix4(const double *m, double *out)
 {
 	double inv[16];
@@ -3733,7 +3733,10 @@ accumulate(VkCommandBuffer cmd, RtShadowPush *push, VkExtent2D half)
 	ap.camDelta[3] = valid ? 1.0f : 0.0f;
 	ap.accum[0] = ACCUM_SHADOW;
 	ap.accum[1] = ACCUM_LIGHTS;
-	bool32 still = valid && move == 0.0f && memcmp(histViewProj, shadowViewProj, sizeof(histViewProj)) == 0;
+	const Camera *cam = (Camera*)engine->currentCamera;
+	const float32 *proj = currentProjection();
+	bool32 still = valid && move == 0.0f && memcmp(histView, &cam->devView, sizeof(histView)) == 0 &&
+		memcmp(histProj, proj, sizeof(histProj)) == 0;
 	histStillFrames = still ? histStillFrames + 1 : 0;
 	float32 ao = 1.0f/(1.0f/ACCUM_AO + histStillFrames);
 	ap.accum[2] = ao > ACCUM_AO_STILL ? ao : ACCUM_AO_STILL;
@@ -3765,6 +3768,8 @@ accumulate(VkCommandBuffer cmd, RtShadowPush *push, VkExtent2D half)
 	histSerial = frameSerial;
 	memcpy(histViewProj, shadowViewProj, sizeof(histViewProj));
 	memcpy(histCamPos, push->camPos, sizeof(histCamPos));
+	memcpy(histView, &cam->devView, sizeof(histView));
+	memcpy(histProj, proj, sizeof(histProj));
 	memcpy(histRect, push->rect, sizeof(histRect));
 	histValid = 1;
 	return 1;

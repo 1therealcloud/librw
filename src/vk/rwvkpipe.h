@@ -198,6 +198,7 @@ struct DrawItem
 	float32 appData[DRAW_APP_DATA];
 	int32 state;	// a list's own
 	struct ImDraw *im;	// a list's own, im3d's then and there's no geometry
+	const struct DrawMotion *last;	// a list's own, where it was the last frame, nil if it didn't move
 };
 inline const DrawMesh *drawMesh(const DrawItem *item, const InstanceDataHeader *header, const InstanceData *inst)
 {

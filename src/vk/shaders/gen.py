@@ -77,6 +77,13 @@ variants = [
 	("cmaa2_shapes_comp", "cmaa2_shapes.comp", []),
 	("cmaa2_vert", "cmaa2.vert", []),
 	("cmaa2_frag", "cmaa2.frag", []),
+	# taa
+	("taa_comp", "taa.comp", []),
+	("taa_frag", "taa.frag", []),
+	# where what moves by itself was the last frame
+	("motion_vert", "motion.vert", []),
+	("motion_skin_vert", "motion.vert", ["-DSKIN"]),
+	("motion_frag", "motion.frag", []),
 	# the cloud layer
 	("clouds_frag", "clouds.frag", []),
 	("clouds_msaa_frag", "clouds.frag", ["-DMSAA"]),

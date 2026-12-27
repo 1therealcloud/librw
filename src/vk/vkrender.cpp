@@ -22,6 +22,7 @@
 #include "../rwanim.h"
 #include "../rwplugins.h"
 #include "vkskin.h"
+#include "vkmotion.h"
 
 #include <atomic>
 #include <mutex>
@@ -940,6 +941,18 @@ listAtomic(ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader *header)
 		list->chunkPos -= (MAXBONES - item->numBones)*sizeof(Matrix);
 	item->lights = listLights(list, &lights);
 	item->state = listState(list);
+	static thread_local DrawMotion motion;
+	static thread_local Matrix lastBones[MAXBONES];
+	if(takeMotion(atomic, item, &motion, lastBones)){
+		DrawMotion *last = (DrawMotion*)listAlloc(list, sizeof(DrawMotion));
+		*last = motion;
+		if(motion.bones){
+			Matrix *b = (Matrix*)listAlloc(list, item->numBones*sizeof(Matrix));
+			memcpy((void*)b, motion.bones, item->numBones*sizeof(Matrix));
+			last->bones = b;
+		}
+		item->last = last;
+	}
 }
 
 void
@@ -1318,9 +1331,11 @@ drawList(DrawList *list, int32 first, int32 last)
 			state = item->state;
 			setState(&list->states[state]);
 		}
-		if(item->geometry)
+		if(item->geometry){
 			item->pipeline->renderCB(item, item->header);
-		else if(item->im->call){
+			if(item->last && dc->motion)
+				addMotion(item);
+		}else if(item->im->call){
 			setImTextures(item->im);
 			item->im->call(item->im->data);
 			// it leaves what it likes

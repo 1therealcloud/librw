@@ -1,0 +1,129 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// the finished picture mixed into the frames before it: each is drawn a part of a pixel off, together they have many
+// samples a pixel. where a pixel was is from its depth and the last camera, or from its own motion when it moves by
+// itself. a history unlike what's round the pixel now is pulled to it, so what moved doesn't trail
+
+#include "taa.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_color;
+layout(set = 0, binding = 1) uniform sampler2D u_depth;
+layout(set = 0, binding = 2) uniform sampler2D u_history;	// a: how many frames are in it
+layout(set = 0, binding = 5) uniform sampler2D u_motion;	// what moves by itself, vkmotion.h
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D u_out;
+
+// how many spreads from the mean of what's round it the history may be
+const float CLIP = 1.25;
+const float MAX_FRAMES = 64.0;
+
+vec3
+ToYCoCg(vec3 c)
+{
+	return vec3(dot(c, vec3(0.25, 0.5, 0.25)), dot(c, vec3(0.5, 0.0, -0.5)), dot(c, vec3(-0.25, 0.5, -0.25)));
+}
+
+vec3
+FromYCoCg(vec3 c)
+{
+	return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+// catmull-rom in 5 bilinear samples, its corners left out. bilinear alone blurs a bit more every frame
+vec4
+SampleHistory(vec2 pos)
+{
+	vec2 texel = 1.0/vec2(textureSize(u_history, 0));
+	vec2 centre = floor(pos - 0.5) + 0.5;
+	vec2 f = pos - centre;
+	vec2 w0 = f*(-0.5 + f*(1.0 - 0.5*f));
+	vec2 w1 = 1.0 + f*f*(-2.5 + 1.5*f);
+	vec2 w2 = f*(0.5 + f*(2.0 - 1.5*f));
+	vec2 w3 = f*f*(-0.5 + 0.5*f);
+	vec2 w12 = w1 + w2;
+	vec2 size = vec2(u_rect.zw);
+	vec2 p0 = clamp(centre - 1.0, vec2(0.5), size - 0.5)*texel;
+	vec2 p12 = clamp(centre + w2/w12, vec2(0.5), size - 0.5)*texel;
+	vec2 p3 = clamp(centre + 2.0, vec2(0.5), size - 0.5)*texel;
+	vec4 mid = textureLod(u_history, p12, 0.0);
+	vec4 sum = vec4(mid.rgb, 1.0)*w12.x*w12.y;
+	sum += vec4(textureLod(u_history, vec2(p12.x, p0.y), 0.0).rgb, 1.0)*w12.x*w0.y;
+	sum += vec4(textureLod(u_history, vec2(p0.x, p12.y), 0.0).rgb, 1.0)*w0.x*w12.y;
+	sum += vec4(textureLod(u_history, vec2(p3.x, p12.y), 0.0).rgb, 1.0)*w3.x*w12.y;
+	sum += vec4(textureLod(u_history, vec2(p12.x, p3.y), 0.0).rgb, 1.0)*w12.x*w3.y;
+	return vec4(max(sum.rgb/sum.a, 0.0), mid.a);
+}
+
+void
+main(void)
+{
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if(any(greaterThanEqual(p, u_rect.zw)))
+		return;
+	vec3 cur = vec3(0.0), total = vec3(0.0), sq = vec3(0.0);
+	vec3 lo = vec3(1e9), hi = vec3(-1e9);
+	float sum = 0.0;
+	float depth = 2.0;
+	ivec2 nearest = p;
+	for(int y = -1; y <= 1; y++)
+		for(int x = -1; x <= 1; x++){
+			ivec2 t = clamp(p + ivec2(x, y), ivec2(0), u_rect.zw - 1);
+			vec3 c = ToYCoCg(texelFetch(u_color, u_rect.xy + t, 0).rgb);
+			// how far from the pixel's centre what's there would be without the jitter
+			vec2 d = vec2(x, y) - u_frame.xy;
+			float w = exp(-3.5*dot(d, d));
+			cur += c*w;
+			sum += w;
+			total += c;
+			sq += c*c;
+			lo = min(lo, c);
+			hi = max(hi, c);
+			// an edge goes with what's in front
+			float z = texelFetch(u_depth, u_rect.xy + t, 0).r;
+			if(z < depth){
+				depth = z;
+				nearest = t;
+			}
+		}
+	cur /= sum;
+
+	float frames = 0.0;
+	vec3 hist = vec3(0.0);
+	if(u_frame.w != 0.0){
+		vec2 size = vec2(u_rect.zw);
+		vec2 at = vec2(nearest) + 0.5;
+		vec4 prev = u_reproject * vec4((at/size*2.0 - 1.0)*vec2(1.0, -1.0), depth*2.0 - 1.0, 1.0);
+		if(depth >= 1.0)
+			prev -= u_behind;
+		// moved as much as the nearest one
+		vec2 pos = (prev.xy/prev.w*vec2(0.5, -0.5) + 0.5)*size + u_frame.xy + vec2(p - nearest);
+		vec2 motion = texelFetch(u_motion, nearest, 0).xy;
+		if(motion.x < 32768.0){
+			pos = vec2(p) + 0.5 + motion;
+			prev.w = 1.0;
+		}
+		if(prev.w > 0.0 && all(greaterThanEqual(pos, vec2(0.0))) && all(lessThanEqual(pos, size))){
+			vec4 h = SampleHistory(pos);
+			hist = ToYCoCg(h.rgb);
+			frames = h.a;
+		}
+	}
+	if(frames > 0.0){
+		vec3 mean = total/9.0;
+		vec3 spread = CLIP*sqrt(max(sq/9.0 - mean*mean, 0.0));
+		// towards the mean until it's in the box, clamping each channel would change its hue
+		vec3 boxLo = max(mean - spread, lo), boxHi = min(mean + spread, hi);
+		vec3 centre = 0.5*(boxLo + boxHi);
+		vec3 off = hist - centre;
+		vec3 a = abs(off)/max(0.5*(boxHi - boxLo), vec3(1.0/1024.0));
+		hist = centre + off/max(max(a.x, max(a.y, a.z)), 1.0);
+		// the mean of all its frames at first. brighter ones count less, a single bright one would flicker
+		float k = max(1.0/(frames + 1.0), u_frame.z);
+		float wc = k/(1.0 + cur.x);
+		float wh = (1.0 - k)/(1.0 + hist.x);
+		cur = (cur*wc + hist*wh)/(wc + wh);
+	}
+	imageStore(u_out, p, vec4(max(FromYCoCg(cur), 0.0), min(frames + 1.0, MAX_FRAMES)));
+}

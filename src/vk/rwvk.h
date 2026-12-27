@@ -331,6 +331,23 @@ enum CmaaQuality
 };
 bool32 cmaaSupported(void);	// once the device is open
 void cmaa(int32 quality);
+
+// temporal antialiasing: from taaBegin to taa the cameras on the screen see a part of a pixel to the side, another one
+// each frame, and taa mixes the picture into the frames before it. smooths what's thinner than a pixel too, which
+// flickers otherwise. not with multisampling. once a frame each, taaBegin before the scene, taa after it with its camera
+// current and before the 2d. the better, the more frames there are in the picture
+enum TaaQuality
+{
+	TAA_LOW,
+	TAA_MEDIUM,
+	TAA_HIGH,
+	NUM_TAA_QUALITIES
+};
+bool32 taaSupported(void);	// once the device is open
+void taaBegin(int32 quality);
+void taa(void);
+// before a frame's lists are filled: with it on what moves by itself takes where it was the last frame
+void trackMotion(bool32 on);
 // each pixel's depth along the camera's view (no colour), 10000 where there's nothing, in its only channel, red, of the
 // current camera as it is now, for soft particles: made by the frame's first call, after the opaque scene, the later
 // ones of the frame return it. nil if it can't

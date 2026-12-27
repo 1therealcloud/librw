@@ -19,6 +19,7 @@
 #include "vkstate.h"
 #include "vkpipe.h"
 #include "vkrt.h"
+#include "vkmotion.h"
 #endif
 
 namespace rw {
@@ -55,6 +56,7 @@ registerPlatformPlugins(void)
 #ifdef RW_VULKAN
 	registerNativeRaster();
 	registerRtPlugin();
+	registerMotionPlugin();
 #endif
 }
 

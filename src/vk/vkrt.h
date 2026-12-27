@@ -36,6 +36,8 @@ void rtNewFrame(void);	// by beginFrame
 // for other passes too
 bool32 createComputePipeline(const uint32 *code, size_t size, uint32 pushSize, VkDescriptorSetLayout set,
 	VkPipelineLayout *layout, VkPipeline *pipeline);
+// m and out are column major
+bool32 invertMatrix4(const double *m, double *out);
 bool32 createModule(const uint32 *code, size_t size, VkShaderModule *module);
 void memoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
 	VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess);

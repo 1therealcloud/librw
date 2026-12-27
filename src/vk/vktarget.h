@@ -51,6 +51,8 @@ bool32 blitTargetColorImage(VkImage dst, uint32 width, uint32 height);
 // camera isn't on the screen or is multisampled, or nothing was drawn yet
 bool32 beginColorReadPass(VkPipelineStageFlags2 readers);
 void endColorReadPass(VkPipelineStageFlags2 readers);
+// the current camera's projection without taa's jitter, devProj has it
+const float32 *currentProjection(void);
 void closeTarget(void);
 
 void layoutMasks(VkImageLayout layout, VkPipelineStageFlags2 *stage, VkAccessFlags2 *access);

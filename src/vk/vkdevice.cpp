@@ -30,6 +30,7 @@
 #include "vkpipe.h"
 #include "vkrt.h"
 #include "vkcmaa.h"
+#include "vktaa.h"
 #include "vkprofile.h"
 #include "vkstream.h"
 #include <tracy/Tracy.hpp>
@@ -3058,6 +3059,7 @@ termVulkan(void)
 	closeIm2D();
 	closeGamma();
 	closeCmaa();
+	closeTaa();
 	closeState();
 	closeRt();
 	closeTarget();
