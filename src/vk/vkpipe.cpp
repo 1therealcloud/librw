@@ -498,11 +498,294 @@ findEdge(PnEdge *table, uint32 size, uint32 a, uint32 b)
 	}
 }
 
+static V3d*
+vertexVec(InstanceDataHeader *header, AttribDesc *a, uint32 i)
+{
+	return (V3d*)(header->vertexBuffer + a->offset + i*a->stride);
+}
+
+// what says where the mesh is an arc and where a panel meets a bevel: the vertex normals alone are
+// the same for both, halfway between the two faces
+struct PnShape
+{
+	V3d *normals;	// of the faces around a vertex on its side of a crease, by their areas
+	uint32 *sharpStart;	// where a position's begin in sharp, one more at the end
+	uint16 *sharp;	// the positions next to it along the mesh's borders and creases
+	uint8 *layered;	// triangles close over or under others, a decal and its panel
+};
+
+// a face is on a vertex' side with its normal nearer than this to the vertex' (cos 66)
+#define PN_SMOOTH_COS 0.4f
+// a bend has to have at least this much of it with the faces' own normals
+#define PN_MIN_SHAPE 0.5f
+// borders and creases are an arc where it turns by these angles at both ends (cos 12 and 60)
+#define PN_ARC_MAX_COS 0.978f
+#define PN_ARC_MIN_COS 0.5f
+// and bends by no more than this of its triangles' heights over it
+#define PN_ARC_WIDTH 0.5f
+// two faces with their normals further apart make a crease (cos 25)
+#define PN_CREASE_COS 0.906f
+// a layer is this near to the one below, with the normals nearer than this (cos 18)
+#define PN_LAYER_DIST 0.02f
+#define PN_LAYER_COS 0.95f
+// layers overlap by more than this, triangles next to each other don't
+#define PN_LAYER_OVERLAP 0.002f
+
+static bool32
+isSharp(PnEdge *edge, V3d *faces)
+{
+	if(edge->num != 2)
+		return edge->num == 1;
+	V3d a = faces[edge->first/3];
+	V3d b = faces[edge->second/3];
+	return dot(a, b) < PN_CREASE_COS*length(a)*length(b);
+}
+
+// how far v is along n from p
+static float32
+planeDist(V3d n, V3d p, V3d v)
+{
+	return dot(n, sub(v, p));
+}
+
+// true if b lies along a, n is a's normal
+static bool32
+isAlong(V3d *a, V3d n, V3d *b)
+{
+	for(int32 i = 0; i < 3; i++)
+		if(fabsf(planeDist(n, a[0], b[i])) > PN_LAYER_DIST)
+			return 0;
+	return 1;
+}
+
+// true if a and b overlap as seen along n, by the separating axes of a's sides
+static bool32
+overlapsAlong(V3d *a, V3d n, V3d *b)
+{
+	for(int32 i = 0; i < 3; i++){
+		V3d axis = cross(sub(a[(i+1)%3], a[i]), n);
+		float32 l = length(axis);
+		if(l <= 0.0f)
+			return 0;
+		axis = scale(axis, 1.0f/l);
+		float32 side = planeDist(axis, a[i], a[(i+2)%3]);
+		float32 most = -INFINITY;
+		for(int32 j = 0; j < 3; j++){
+			float32 d = planeDist(axis, a[i], b[j]);
+			most = fmaxf(most, side < 0.0f ? -d : d);
+		}
+		if(most < PN_LAYER_OVERLAP)
+			return 0;
+	}
+	return 1;
+}
+
+struct PnBox
+{
+	V3d inf, sup;
+	V3d v[3];
+	V3d normal;
+	uint32 tri;
+};
+
+static int
+compareBoxes(const void *a, const void *b)
+{
+	float32 xa = ((PnBox*)a)->inf.x;
+	float32 xb = ((PnBox*)b)->inf.x;
+	return xa < xb ? -1 : xa > xb;
+}
+
+static void
+findLayers(InstanceDataHeader *header, AttribDesc *posDesc, uint16 *tris, uint32 numTris, V3d *faces, uint8 *layered)
+{
+	memset(layered, 0, numTris*sizeof(uint8));
+	PnBox *boxes = rwNewT(PnBox, numTris, MEMDUR_FUNCTION | ID_DRIVER);
+	uint32 num = 0;
+	for(uint32 t = 0; t < numTris; t++){
+		float32 l = length(faces[t]);
+		if(l <= 0.0f)
+			continue;
+		PnBox *b = &boxes[num++];
+		for(int32 i = 0; i < 3; i++)
+			b->v[i] = *vertexVec(header, posDesc, tris[t*3+i]);
+		b->inf.x = fminf(fminf(b->v[0].x, b->v[1].x), b->v[2].x);
+		b->inf.y = fminf(fminf(b->v[0].y, b->v[1].y), b->v[2].y) - PN_LAYER_DIST;
+		b->inf.z = fminf(fminf(b->v[0].z, b->v[1].z), b->v[2].z) - PN_LAYER_DIST;
+		b->sup.x = fmaxf(fmaxf(b->v[0].x, b->v[1].x), b->v[2].x) + PN_LAYER_DIST;
+		b->sup.y = fmaxf(fmaxf(b->v[0].y, b->v[1].y), b->v[2].y);
+		b->sup.z = fmaxf(fmaxf(b->v[0].z, b->v[1].z), b->v[2].z);
+		b->normal = scale(faces[t], 1.0f/l);
+		b->tri = t;
+	}
+	qsort(boxes, num, sizeof(PnBox), compareBoxes);
+	for(uint32 i = 0; i < num; i++){
+		PnBox *a = &boxes[i];
+		for(uint32 j = i+1; j < num && boxes[j].inf.x <= a->sup.x; j++){
+			PnBox *b = &boxes[j];
+			if(b->inf.y > a->sup.y || a->inf.y > b->sup.y || b->inf.z > a->sup.z || a->inf.z > b->sup.z ||
+			   dot(a->normal, b->normal) < PN_LAYER_COS || layered[a->tri] && layered[b->tri])
+				continue;
+			if((isAlong(a->v, a->normal, b->v) || isAlong(b->v, b->normal, a->v)) &&
+			   overlapsAlong(a->v, a->normal, b->v) && overlapsAlong(b->v, a->normal, a->v))
+				layered[a->tri] = layered[b->tri] = 1;
+		}
+	}
+	rwFree(boxes);
+}
+
+static void
+findShape(InstanceDataHeader *header, AttribDesc *posDesc, AttribDesc *normDesc, uint16 *pos, uint16 *tris, uint32 numTris,
+	PnEdge *edges, uint32 numEdges, PnShape *shape)
+{
+	uint32 n = header->totalNumVertex;
+	shape->normals = rwNewT(V3d, n, MEMDUR_FUNCTION | ID_DRIVER);
+	shape->sharpStart = rwNewT(uint32, n+1, MEMDUR_FUNCTION | ID_DRIVER);
+	shape->sharp = rwNewT(uint16, numTris*6, MEMDUR_FUNCTION | ID_DRIVER);
+	shape->layered = rwNewT(uint8, numTris, MEMDUR_FUNCTION | ID_DRIVER);
+
+	// the faces at every position, their normals as long as the areas and the way their vertices' point
+	V3d *faces = rwNewT(V3d, numTris, MEMDUR_FUNCTION | ID_DRIVER);
+	uint32 *start = rwNewT(uint32, n+1, MEMDUR_FUNCTION | ID_DRIVER);
+	uint32 *list = rwNewT(uint32, numTris*3, MEMDUR_FUNCTION | ID_DRIVER);
+	memset(start, 0, (n+1)*sizeof(uint32));
+	for(uint32 t = 0; t < numTris; t++){
+		uint16 *v = &tris[t*3];
+		V3d a = *vertexVec(header, posDesc, v[0]);
+		V3d f = cross(sub(*vertexVec(header, posDesc, v[1]), a), sub(*vertexVec(header, posDesc, v[2]), a));
+		V3d sum = add(add(*vertexVec(header, normDesc, v[0]), *vertexVec(header, normDesc, v[1])), *vertexVec(header, normDesc, v[2]));
+		faces[t] = dot(f, sum) < 0.0f ? scale(f, -1.0f) : f;
+		for(int32 i = 0; i < 3; i++)
+			start[pos[v[i]]+1]++;
+	}
+	for(uint32 i = 0; i < n; i++)
+		start[i+1] += start[i];
+	for(uint32 i = 0; i < numTris*3; i++)
+		list[start[pos[tris[i]]]++] = i/3;
+	for(uint32 i = n; i > 0; i--)
+		start[i] = start[i-1];
+	start[0] = 0;
+
+	for(uint32 i = 0; i < n; i++){
+		V3d vn = *vertexVec(header, normDesc, i);
+		V3d sum = { 0.0f, 0.0f, 0.0f };
+		for(uint32 j = start[pos[i]]; j < start[pos[i]+1]; j++){
+			V3d f = faces[list[j]];
+			if(dot(f, vn) > PN_SMOOTH_COS*length(f)*length(vn))
+				sum = add(sum, f);
+		}
+		float32 l = length(sum);
+		shape->normals[i] = l > 0.0f ? scale(sum, 1.0f/l) : vn;
+	}
+
+	memset(shape->sharpStart, 0, (n+1)*sizeof(uint32));
+	for(uint32 i = 0; i < numEdges; i++)
+		if(isSharp(&edges[i], faces)){
+			shape->sharpStart[edges[i].a]++;
+			shape->sharpStart[edges[i].b]++;
+		}
+	for(uint32 i = 0; i < n; i++)
+		shape->sharpStart[i+1] += shape->sharpStart[i];
+	for(uint32 i = 0; i < numEdges; i++)
+		if(isSharp(&edges[i], faces)){
+			shape->sharp[--shape->sharpStart[edges[i].a]] = edges[i].b;
+			shape->sharp[--shape->sharpStart[edges[i].b]] = edges[i].a;
+		}
+	findLayers(header, posDesc, tris, numTris, faces, shape->layered);
+	rwFree(faces);
+	rwFree(start);
+	rwFree(list);
+}
+
+// pntess.glsl's PnSideBend, without its trust
+static float32
+sideBend(V3d e, V3d na, V3d nb)
+{
+	float32 ta = -dot(e, na);
+	float32 tb = dot(e, nb);
+	float32 s = ta + tb;
+	float32 sym = fmaxf(fabsf(s) - fabsf(ta - tb), 0.0f);
+	return s < 0.0f ? -sym : sym;
+}
+
+// true if the faces around the edge's ends turn as the vertex normals say, va vb and vc vd the two sides'
+static bool32
+isEdgeCurved(InstanceDataHeader *header, AttribDesc *posDesc, AttribDesc *normDesc, PnShape *shape, uint16 va, uint16 vb, uint16 vc, uint16 vd)
+{
+	V3d e = sub(*vertexVec(header, posDesc, vb), *vertexVec(header, posDesc, va));
+	float32 normals = sideBend(e, *vertexVec(header, normDesc, va), *vertexVec(header, normDesc, vb)) +
+		sideBend(e, *vertexVec(header, normDesc, vc), *vertexVec(header, normDesc, vd));
+	float32 faces = sideBend(e, shape->normals[va], shape->normals[vb]) + sideBend(e, shape->normals[vc], shape->normals[vd]);
+	return normals*faces > 0.0f && fabsf(faces) >= fabsf(normals)*PN_MIN_SHAPE;
+}
+
+static float32
+heightOver(V3d a, V3d b, V3d c)
+{
+	return length(cross(sub(b, a), sub(c, a)))/length(sub(b, a));
+}
+
+// the position after b along the border or crease from a: the one it turns the least to. false if it
+// doesn't turn as much as an arc or more
+static bool32
+findArcNext(InstanceDataHeader *header, AttribDesc *posDesc, PnShape *shape, uint16 a, uint16 b, uint16 *next)
+{
+	V3d p = *vertexVec(header, posDesc, b);
+	V3d e = sub(p, *vertexVec(header, posDesc, a));
+	float32 most = -1.0f;
+	bool32 found = 0;
+	for(uint32 i = shape->sharpStart[b]; i < shape->sharpStart[b+1]; i++){
+		if(shape->sharp[i] == a){
+			found = 1;
+			continue;
+		}
+		V3d f = sub(*vertexVec(header, posDesc, shape->sharp[i]), p);
+		float32 c = dot(e, f)/(length(e)*length(f));
+		if(c > most){
+			most = c;
+			*next = shape->sharp[i];
+		}
+	}
+	// without the edge itself among them it's neither
+	return found && most > PN_ARC_MIN_COS && most < PN_ARC_MAX_COS;
+}
+
+// the positions before a and after b on an arc of borders and creases, false if the edge isn't of one.
+// c and d are the third vertices of its triangles
+static bool32
+findArc(InstanceDataHeader *header, AttribDesc *posDesc, PnShape *shape, uint16 a, uint16 b, uint16 c, uint16 d,
+	uint16 *prev, uint16 *next)
+{
+	// the same for both of the edge's patches
+	if(a > b)
+		return findArc(header, posDesc, shape, b, a, c, d, next, prev);
+	uint16 pa, pb;
+	if(!findArcNext(header, posDesc, shape, b, a, &pa) || !findArcNext(header, posDesc, shape, a, b, &pb))
+		return 0;
+	V3d p[4] = { *vertexVec(header, posDesc, pa), *vertexVec(header, posDesc, a), *vertexVec(header, posDesc, b),
+		*vertexVec(header, posDesc, pb) };
+	V3d e = sub(p[2], p[1]);
+	// both ends the same way round
+	if(dot(cross(sub(p[1], p[0]), e), cross(e, sub(p[3], p[2]))) <= 0.0f)
+		return 0;
+	// pntess.glsl's PnArcBend
+	V3d ta = sub(p[2], p[0]);
+	V3d tb = sub(p[3], p[1]);
+	float32 bend = length(sub(scale(ta, 1.0f/length(ta)), scale(tb, 1.0f/length(tb))))*length(e)/8.0f;
+	float32 height = fminf(heightOver(p[1], p[2], *vertexVec(header, posDesc, c)), heightOver(p[1], p[2], *vertexVec(header, posDesc, d)));
+	if(bend > height*PN_ARC_WIDTH)
+		return 0;
+	*prev = pa;
+	*next = pb;
+	return 1;
+}
+
 // the patches' index buffer, pn-aen's layout (mcdonald and kilgard 2010) and the third vertices: the neighbour
 // across an edge is the triangle with an edge between the same two positions, its vertices there may have other normals.
-// only an edge of exactly two triangles has one, the rest (the borders, where other atomics may
-// go on, and edges of three and more) get the triangle's own two vertices the other way round,
-// which pntess.glsl keeps straight
+// only an edge of exactly two triangles has one, the rest get the triangle's own two vertices the
+// other way round, which pntess.glsl keeps straight, and so do the edges that aren't curved by the
+// faces around them and those of layers, a panel would come through its decal. an arc of the mesh's
+// border or of a crease gets the vertices before and after it, and its first vertex once more as the third
 static void
 buildPatches(InstanceDataHeader *header)
 {
@@ -516,6 +799,12 @@ buildPatches(InstanceDataHeader *header)
 		if(a->index == ATTRIB_POS)
 			break;
 	if(a == &header->attribDesc[header->numAttribs] || a->format != VK_FORMAT_R32G32B32_SFLOAT)
+		return;
+	AttribDesc *norm;
+	for(norm = header->attribDesc; norm != &header->attribDesc[header->numAttribs]; norm++)
+		if(norm->index == ATTRIB_NORMAL)
+			break;
+	if(norm == &header->attribDesc[header->numAttribs] || norm->format != VK_FORMAT_R32G32B32_SFLOAT)
 		return;
 
 	uint32 maxTris = 0;
@@ -549,6 +838,9 @@ buildPatches(InstanceDataHeader *header)
 		edge->num++;
 	}
 
+	PnShape shape;
+	findShape(header, a, norm, pos, tris, numTris, edges, size, &shape);
+
 	uint16 *patches = rwNewT(uint16, numTris*TESS_PATCH_SIZE, MEMDUR_FUNCTION | ID_DRIVER);
 	for(uint32 t = 0; t < numTris; t++){
 		uint16 *p = &patches[t*TESS_PATCH_SIZE];
@@ -559,22 +851,37 @@ buildPatches(InstanceDataHeader *header)
 			uint16 va = tris[t*3+e];
 			uint16 vb = tris[t*3 + (e+1)%3];
 			PnEdge *edge = findEdge(edges, size, pos[va], pos[vb]);
+			uint16 third = tris[t*3 + (e+2)%3];
 			p[3+e*2] = vb;
 			p[4+e*2] = va;
-			p[9+e] = tris[t*3 + (e+2)%3];
-			if(edge->num != 2)
+			p[9+e] = third;
+			if(edge->num > 2 || shape.layered[t])
 				continue;
 			int32 other = edge->first == (int32)(t*3+e) ? edge->second : edge->first;
+			uint16 vf = third;
+			if(edge->num == 2){
+				if(shape.layered[other/3])
+					continue;
+				vf = tris[other/3*3 + (other%3+2)%3];
+			}
+			if(findArc(header, a, &shape, pos[va], pos[vb], third, vf, &p[3+e*2], &p[4+e*2])){
+				p[9+e] = va;
+				continue;
+			}
+			if(edge->num == 1)
+				continue;
 			uint16 vc = tris[other];
 			uint16 vd = tris[other/3*3 + (other%3+1)%3];
-			p[9+e] = tris[other/3*3 + (other%3+2)%3];
-			if(pos[vc] == pos[va]){
-				p[3+e*2] = vc;
-				p[4+e*2] = vd;
-			}else{
-				p[3+e*2] = vd;
-				p[4+e*2] = vc;
+			if(pos[vc] != pos[va]){
+				uint16 v = vc;
+				vc = vd;
+				vd = v;
 			}
+			if(!isEdgeCurved(header, a, norm, &shape, va, vb, vc, vd))
+				continue;
+			p[9+e] = vf;
+			p[3+e*2] = vc;
+			p[4+e*2] = vd;
 		}
 	}
 
@@ -589,6 +896,10 @@ buildPatches(InstanceDataHeader *header)
 	}else
 		rwFree(first);
 	rwFree(patches);
+	rwFree(shape.normals);
+	rwFree(shape.sharpStart);
+	rwFree(shape.sharp);
+	rwFree(shape.layered);
 	rwFree(edges);
 	rwFree(tris);
 	rwFree(pos);

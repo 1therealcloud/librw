@@ -30,6 +30,9 @@ variants = [
 	("matfx_env_fullLight_vert", "matfx_env.vert", FULLLIGHT),
 	("simple_frag", "simple.frag", []),
 	("simple_noAT_frag", "simple.frag", ["-DNO_ALPHATEST"]),
+	# lit by pixel, skin_tese's
+	("simple_pixel_frag", "simple.frag", ["-DPIXEL_LIGHT"] + FULLLIGHT),
+	("simple_pixel_noAT_frag", "simple.frag", ["-DPIXEL_LIGHT", "-DNO_ALPHATEST"] + FULLLIGHT),
 	("matfx_env_frag", "matfx_env.frag", []),
 	("matfx_env_noAT_frag", "matfx_env.frag", ["-DNO_ALPHATEST"]),
 	("gamma_vert", "gamma.vert", []),

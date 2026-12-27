@@ -2,7 +2,8 @@
 // triangle (phong tessellation's kind) whose edges bend by the vertex normals of both their sides
 // a patch is PN_PATCH_SIZE (TESS_PATCH_SIZE of vkpipe.h) vertex shader outputs: the triangle's 0 1 2,
 // for edge i (i to i+1) the neighbour's vertex at i and at i+1, then for edge i the neighbour's third.
-// without exactly one neighbour vkpipe.cpp puts the own vertices there the other way round
+// where the edge stays straight vkpipe.cpp puts the own vertices there the other way round, and on an
+// arc of the mesh's border or of a crease its vertices before i and after i+1, with i again as the third
 // after header_ubo.glsl. u_tessParams: x the most segments an edge, y the screen scale over the error
 // in pixels, z how much of the curve (0 the flat triangle)
 
@@ -108,9 +109,28 @@ PnEdgeBend(vec3 a, vec3 b, vec3 c, vec3 d, vec3 na, vec3 nb, vec3 ma, vec3 mb)
 	return h;
 }
 
-// the bends of the edges 0 to 1, 1 to 2 and 2 to 0, by u_tessParams.z. an edge without exactly one
-// neighbour (the mesh's border, where another atomic may go on, or one of three triangles and more)
-// stays straight, so does one whose neighbour isn't at the same points (other skin weights)
+// as PnEdgeBend, of an arc's edge between a and b: its tangents at them go by the points before and
+// after, p and q
+vec3
+PnArcBend(vec3 a, vec3 b, vec3 p, vec3 q)
+{
+	if(PnBefore(b, a)){
+		vec3 t = a; a = b; b = t;
+		t = p; p = q; q = t;
+	}
+	precise vec3 ta = PnNormal(b - p);
+	precise vec3 tb = PnNormal(q - a);
+	precise float len = length(b - a);
+	precise vec3 h = (ta - tb)*len/8.0;
+	precise float l = length(h);
+	precise float lmax = len*PN_MAX_SAG;
+	if(l > lmax)
+		h *= lmax/l;
+	return h;
+}
+
+// the bends of the edges 0 to 1, 1 to 2 and 2 to 0, by u_tessParams.z. an edge whose neighbour isn't
+// at the same points (other skin weights) stays straight
 void
 PnEdgeBends(vec3 p[PN_PATCH_SIZE], vec3 n[PN_PATCH_SIZE], out vec3 h[3])
 {
@@ -121,6 +141,9 @@ PnEdgeBends(vec3 p[PN_PATCH_SIZE], vec3 n[PN_PATCH_SIZE], out vec3 h[3])
 		h[i] = vec3(0.0);
 		if(p[3+i*2] == p[i] && p[4+i*2] == p[j]){
 			precise vec3 r = PnEdgeBend(p[i], p[j], p[3-i-j], p[9+i], n[i], n[j], n[3+i*2], n[4+i*2])*u_tessParams.z;
+			h[i] = r;
+		}else if(p[9+i] == p[i]){
+			precise vec3 r = PnArcBend(p[i], p[j], p[3+i*2], p[4+i*2])*u_tessParams.z;
 			h[i] = r;
 		}
 	}
@@ -153,6 +176,16 @@ PnPosition(vec3 p0, vec3 p1, vec3 p2, vec3 h[3], vec3 w)
 	precise vec3 lin = p0*w.x + p1*w.y + p2*w.z;
 	precise vec3 bend = h[0]*(w.x*w.y) + h[1]*(w.y*w.z) + h[2]*(w.z*w.x);
 	precise vec3 r = lin + bend*4.0;
+	return r;
+}
+
+// the camera's space first: far from the origin z and w would round apart from each other, by more
+// than a decal is over its panel
+vec4
+PnClip(vec3 pos)
+{
+	precise vec4 v = u_view * vec4(pos, 1.0);
+	precise vec4 r = u_proj * v;
 	return r;
 }
 

@@ -45,6 +45,8 @@ namespace vk {
 #include "shaders/spv/skin_tess_fullLight_vert.spv.inc"
 #include "shaders/spv/skin_tesc.spv.inc"
 #include "shaders/spv/skin_tese.spv.inc"
+#include "shaders/spv/simple_pixel_frag.spv.inc"
+#include "shaders/spv/simple_pixel_noAT_frag.spv.inc"
 
 enum {
 	VS_IM2D, VS_IM3D,
@@ -59,6 +61,7 @@ enum {
 	// the curved triangles', only made with the device's tessellation
 	VS_SKIN_TESS, VS_SKIN_TESS_FULLLIGHT,
 	TCS_SKIN, TES_SKIN,
+	FS_SIMPLE_PIXEL, FS_SIMPLE_PIXEL_NOAT,
 	NUM_MODULES
 };
 
@@ -75,6 +78,7 @@ static struct { const uint32 *code; size_t size; } moduleCode[NUM_MODULES] = {
 	CODE(matfx_env_frag_spv), CODE(matfx_env_noAT_frag_spv),
 	CODE(skin_tess_vert_spv), CODE(skin_tess_fullLight_vert_spv),
 	CODE(skin_tesc_spv), CODE(skin_tese_spv),
+	CODE(simple_pixel_frag_spv), CODE(simple_pixel_noAT_frag_spv),
 };
 #undef CODE
 
@@ -108,10 +112,10 @@ static int shaderModules[NUM_SHADERS][2] = {
 	{ VS_SKIN_UV_FULLLIGHT, FS_SIMPLE },
 	{ VS_SKIN_UV_FULLLIGHT, FS_SIMPLE_NOAT },
 	// skin as curved triangles, with TCS_SKIN and TES_SKIN
-	{ VS_SKIN_TESS, FS_SIMPLE },
-	{ VS_SKIN_TESS, FS_SIMPLE_NOAT },
-	{ VS_SKIN_TESS_FULLLIGHT, FS_SIMPLE },
-	{ VS_SKIN_TESS_FULLLIGHT, FS_SIMPLE_NOAT },
+	{ VS_SKIN_TESS, FS_SIMPLE_PIXEL },
+	{ VS_SKIN_TESS, FS_SIMPLE_PIXEL_NOAT },
+	{ VS_SKIN_TESS_FULLLIGHT, FS_SIMPLE_PIXEL },
+	{ VS_SKIN_TESS_FULLLIGHT, FS_SIMPLE_PIXEL_NOAT },
 };
 
 static bool32

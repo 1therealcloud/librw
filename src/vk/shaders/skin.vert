@@ -15,6 +15,7 @@ layout(location = 4) out vec2 v_tex1;
 // the curved triangles' patches, skin.tesc
 layout(location = 5) out vec3 v_worldPos;
 layout(location = 6) out vec3 v_worldNormal;
+layout(location = 7) out vec4 v_prelight;	// the colour before the lighting
 #endif
 
 void
@@ -34,6 +35,7 @@ main(void)
 #ifdef TESS
 	v_worldPos = Vertex.xyz;
 	v_worldNormal = Normal;
+	v_prelight = in_color;
 #endif
 
 #ifdef TEX0_TRANSFORM
