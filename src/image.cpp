@@ -19,7 +19,7 @@
 
 namespace rw {
 
-int32 Image::numAllocated;
+std::atomic<int32> Image::numAllocated;
 
 struct FileAssociation
 {

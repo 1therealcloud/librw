@@ -175,7 +175,7 @@ struct UVAnimDictionary
 	uint32 streamGetSize(void);
 };
 
-extern UVAnimDictionary *currentUVAnimDictionary;
+extern thread_local UVAnimDictionary *currentUVAnimDictionary;	// of the thread that reads a file
 
 // Material plugin
 struct UVAnim

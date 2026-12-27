@@ -21,7 +21,7 @@
 
 namespace rw {
 
-int32 Raster::numAllocated;
+std::atomic<int32> Raster::numAllocated;
 
 struct RasterGlobals
 {

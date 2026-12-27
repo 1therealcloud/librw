@@ -15,13 +15,13 @@
 
 namespace rw {
 
-int32 Geometry::numAllocated;
-int32 Material::numAllocated;
+std::atomic<int32> Geometry::numAllocated;
+std::atomic<int32> Material::numAllocated;
 
 PluginList Geometry::s_plglist(sizeof(Geometry));
 PluginList Material::s_plglist(sizeof(Material));
 
-static SurfaceProperties defaultSurfaceProps = { 1.0f, 1.0f, 1.0f };
+static thread_local SurfaceProperties defaultSurfaceProps = { 1.0f, 1.0f, 1.0f };
 
 // We allocate twice because we have to allocate the data separately for uninstancing
 Geometry*
@@ -947,7 +947,7 @@ struct MatStreamData
 	int32 textured;
 };
 
-static uint32 materialRights[2];
+static thread_local uint32 materialRights[2];
 
 Material*
 Material::streamRead(Stream *stream)

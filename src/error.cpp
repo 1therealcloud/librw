@@ -6,8 +6,8 @@
 
 namespace rw {
 
-static Error error;
-static char errorText[512];
+static thread_local Error error;
+static thread_local char errorText[512];
 
 void
 setError(Error *e)
@@ -49,7 +49,7 @@ char*
 dbgsprint(uint32 code, ...)
 {
 	va_list ap;
-	static char strbuf[512];
+	static thread_local char strbuf[512];
 
 	if(code & 0x80000000)
 		code &= ~0x80000000;

@@ -1,3 +1,4 @@
+#include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,8 +24,15 @@
 
 namespace rw {
 
-int32 Texture::numAllocated;
-int32 TexDictionary::numAllocated;
+// any thread makes and destroys them
+static std::mutex listLock;
+// those of the thread that reads a file
+static thread_local TexDictionary *currentTexDict;
+static thread_local bool32 mipmapping;
+static thread_local bool32 autoMipmapping;
+
+std::atomic<int32> Texture::numAllocated;
+std::atomic<int32> TexDictionary::numAllocated;
 
 PluginList TexDictionary::s_plglist(sizeof(TexDictionary));
 PluginList Texture::s_plglist(sizeof(Texture));
@@ -33,13 +41,10 @@ PluginList Raster::s_plglist(sizeof(Raster));
 struct TextureGlobals
 {
 	TexDictionary *initialTexDict;
-	TexDictionary *currentTexDict;
 	// load textures from files
 	bool32 loadTextures;
 	// create dummy textures to store just names
 	bool32 makeDummies;
-	bool32 mipmapping;
-	bool32 autoMipmapping;
 	LinkList texDicts;
 
 	LinkList textures;
@@ -60,8 +65,8 @@ textureOpen(void *object, int32 offset, int32 size)
 	TexDictionary::setCurrent(texdict);
 	TEXTUREGLOBAL(loadTextures) = 1;
 	TEXTUREGLOBAL(makeDummies) = 0;
-	TEXTUREGLOBAL(mipmapping) = 0;
-	TEXTUREGLOBAL(autoMipmapping) = 0;
+	mipmapping = 0;
+	autoMipmapping = 0;
 	return object;
 }
 static void*
@@ -70,7 +75,7 @@ textureClose(void *object, int32 offset, int32 size)
 	FORLIST(lnk, TEXTUREGLOBAL(texDicts))
 		TexDictionary::fromLink(lnk)->destroy();
 	TEXTUREGLOBAL(initialTexDict) = nil;
-	TEXTUREGLOBAL(currentTexDict) = nil;
+	currentTexDict = nil;
 
 	FORLIST(lnk, TEXTUREGLOBAL(textures)){
 		Texture *tex = LLLinkGetData(lnk, Texture, inGlobalList);
@@ -99,10 +104,10 @@ Texture::setCreateDummies(bool32 b)
 	TEXTUREGLOBAL(makeDummies) = b;
 }
 
-void Texture::setMipmapping(bool32 b) { TEXTUREGLOBAL(mipmapping) = b; }
-void Texture::setAutoMipmapping(bool32 b) { TEXTUREGLOBAL(autoMipmapping) = b; }
-bool32 Texture::getMipmapping(void) { return TEXTUREGLOBAL(mipmapping); }
-bool32 Texture::getAutoMipmapping(void) { return TEXTUREGLOBAL(autoMipmapping); }
+void Texture::setMipmapping(bool32 b) { mipmapping = b; }
+void Texture::setAutoMipmapping(bool32 b) { autoMipmapping = b; }
+bool32 Texture::getMipmapping(void) { return mipmapping; }
+bool32 Texture::getAutoMipmapping(void) { return autoMipmapping; }
 
 //
 // TexDictionary
@@ -119,7 +124,10 @@ TexDictionary::create(void)
 	numAllocated++;
 	dict->object.init(TexDictionary::ID, 0);
 	dict->textures.init();
-	TEXTUREGLOBAL(texDicts).add(&dict->inGlobalList);
+	{
+		std::lock_guard<std::mutex> l(listLock);
+		TEXTUREGLOBAL(texDicts).add(&dict->inGlobalList);
+	}
 	s_plglist.construct(dict);
 	return dict;
 }
@@ -127,15 +135,18 @@ TexDictionary::create(void)
 void
 TexDictionary::destroy(void)
 {
-	if(TEXTUREGLOBAL(currentTexDict) == this)
-		TEXTUREGLOBAL(currentTexDict) = nil;
+	if(currentTexDict == this)
+		currentTexDict = nil;
 	FORLIST(lnk, this->textures){
 		Texture *tex = Texture::fromDict(lnk);
 		this->remove(tex);
 		tex->destroy();
 	}
 	s_plglist.destruct(this);
-	this->inGlobalList.remove();
+	{
+		std::lock_guard<std::mutex> l(listLock);
+		this->inGlobalList.remove();
+	}
 	rwFree(this);
 	numAllocated--;
 }
@@ -246,13 +257,13 @@ TexDictionary::streamGetSize(void)
 void
 TexDictionary::setCurrent(TexDictionary *txd)
 {
-	PLUGINOFFSET(TextureGlobals, engine, textureModuleOffset)->currentTexDict = txd;
+	currentTexDict = txd;
 }
 
 TexDictionary*
 TexDictionary::getCurrent(void)
 {
-	return PLUGINOFFSET(TextureGlobals, engine, textureModuleOffset)->currentTexDict;
+	return currentTexDict;
 }
 
 //
@@ -281,7 +292,10 @@ Texture::create(Raster *raster)
 	tex->filterAddressing = (WRAP << 12) | (WRAP << 8) | NEAREST;
 	tex->raster = raster;
 	tex->refCount = 1;
-	TEXTUREGLOBAL(textures).add(&tex->inGlobalList);
+	{
+		std::lock_guard<std::mutex> l(listLock);
+		TEXTUREGLOBAL(textures).add(&tex->inGlobalList);
+	}
 	s_plglist.construct(tex);
 	return tex;
 }
@@ -289,14 +303,16 @@ Texture::create(Raster *raster)
 void
 Texture::destroy(void)
 {
-	this->refCount--;
-	if(this->refCount <= 0){
+	if(--this->refCount <= 0){
 		s_plglist.destruct(this);
 		if(this->dict)
 			this->inDict.remove();
 		if(this->raster)
 			this->raster->destroy();
-		this->inGlobalList.remove();
+		{
+			std::lock_guard<std::mutex> l(listLock);
+			this->inGlobalList.remove();
+		}
 		freeDrawn(this);
 		numAllocated--;
 	}
@@ -305,8 +321,8 @@ Texture::destroy(void)
 static Texture*
 defaultFindCB(const char *name)
 {
-	if(TEXTUREGLOBAL(currentTexDict))
-		return TEXTUREGLOBAL(currentTexDict)->find(name);
+	if(currentTexDict)
+		return currentTexDict->find(name);
 	// TODO: RW searches *all* TXDs otherwise
 	return nil;
 }
@@ -356,11 +372,11 @@ Texture::read(const char *name, const char *mask)
 		raster = Raster::create(0, 0, 0, Raster::DONTALLOCATE);
 		tex->raster = raster;
 	}
-	if(tex && TEXTUREGLOBAL(currentTexDict)){
+	if(tex && currentTexDict){
 		if(tex->dict)
 			tex->inDict.remove();
 		// at the head, as rw's RwTexDictionaryAddTexture
-		TEXTUREGLOBAL(currentTexDict)->addFront(tex);
+		currentTexDict->addFront(tex);
 	}
 	return tex;
 }

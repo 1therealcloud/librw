@@ -13,7 +13,7 @@
 
 namespace rw {
 
-int32 Light::numAllocated;
+std::atomic<int32> Light::numAllocated;
 
 PluginList Light::s_plglist(sizeof(Light));
 

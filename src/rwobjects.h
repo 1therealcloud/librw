@@ -1,4 +1,5 @@
 #include <stddef.h>
+#include <atomic>
 
 namespace rw {
 
@@ -58,7 +59,7 @@ struct Frame
 	Frame *next;
 	Frame *root;
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static Frame *create(void);
 	Frame *cloneHierarchy(void);
@@ -142,7 +143,7 @@ struct Image
 	uint8 *pixels;
 	uint8 *palette;
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static Image *create(int32 width, int32 height, int32 depth);
 	void destroy(void);
@@ -251,10 +252,11 @@ struct Raster
 	// subraster
 	Raster *parent;
 	int32 offsetX, offsetY;
-	// textures with the same pixels can share a raster, it's gone with the last destroy
-	int32 refCount;
+	// textures with the same pixels can share a raster, it's gone with the last destroy.
+	// a thread that reads files shares them too
+	std::atomic<int32> refCount;
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static Raster *create(int32 width, int32 height, int32 depth,
 	                      int32 format, int32 platform = 0);
@@ -383,11 +385,11 @@ struct Texture
 	char name[32];
 	char mask[32];
 	uint32 filterAddressing; // VVVVUUUU FFFFFFFF
-	int32 refCount;
+	std::atomic<int32> refCount;
 
 	LLLink inGlobalList;	// actually not in RW
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static Texture *create(Raster *raster);
 	void addRef(void) { this->refCount++; }
@@ -446,7 +448,7 @@ struct Material
 	Pipeline *pipeline;
 	int32 refCount;
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static Material *create(void);
 	void addRef(void) { this->refCount++; }
@@ -546,7 +548,7 @@ struct Geometry
 
 	int32 refCount;
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static Geometry *create(int32 numVerts, int32 numTris, uint32 flags);
 	void addRef(void) { this->refCount++; }
@@ -644,7 +646,7 @@ struct Atomic
 	World *world;
 	ObjectWithFrame::Sync originalSync;
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static Atomic *create(void);
 	Atomic *clone(void);
@@ -697,7 +699,7 @@ struct Light
 	World *world;
 	ObjectWithFrame::Sync originalSync;
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static Light *create(int32 type);
 	void destroy(void);
@@ -785,7 +787,7 @@ struct Camera
 	void (*originalBeginUpdate)(Camera*);
 	void (*originalEndUpdate)(Camera*);
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static Camera *create(void);
 	Camera *clone(void);
@@ -824,7 +826,7 @@ struct Clump
 	World *world;
 	LLLink inWorld;
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static Clump *create(void);
 	Clump *clone(void);
@@ -871,7 +873,7 @@ struct World
 	LinkList globalLights;	// these do not (type < 0x80)
 	LinkList clumps;
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static World *create(BBox *bbox = nil);	// TODO: should probably make this non-optional
 	void destroy(void);
@@ -896,7 +898,7 @@ struct TexDictionary
 	LinkList textures;
 	LLLink inGlobalList;
 
-	static int32 numAllocated;
+	static std::atomic<int32> numAllocated;
 
 	static TexDictionary *create(void);
 	static TexDictionary *fromLink(LLLink *lnk){

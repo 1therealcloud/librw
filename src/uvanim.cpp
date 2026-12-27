@@ -28,7 +28,7 @@ UVAnimCustomData::destroy(Animation *anim)
 		anim->destroy();
 }
 
-UVAnimDictionary *currentUVAnimDictionary;
+thread_local UVAnimDictionary *currentUVAnimDictionary;
 
 UVAnimDictionary*
 UVAnimDictionary::create(void)

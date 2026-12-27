@@ -14,8 +14,8 @@
 
 namespace rw {
 
-int32 Clump::numAllocated;
-int32 Atomic::numAllocated;
+std::atomic<int32> Clump::numAllocated;
+std::atomic<int32> Atomic::numAllocated;
 
 PluginList Clump::s_plglist(sizeof(Clump));
 PluginList Atomic::s_plglist(sizeof(Atomic));
@@ -528,7 +528,7 @@ Atomic::getWorldBoundingSphere(void)
 	return s;
 }
 
-static uint32 atomicRights[2];
+static thread_local uint32 atomicRights[2];
 
 Atomic*
 Atomic::streamReadClump(Stream *stream,

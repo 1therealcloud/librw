@@ -14,7 +14,7 @@
 
 namespace rw {
 
-int32 Camera::numAllocated;
+std::atomic<int32> Camera::numAllocated;
 
 PluginList Camera::s_plglist(sizeof(Camera));
 

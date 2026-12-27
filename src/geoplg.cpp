@@ -1,3 +1,4 @@
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +25,7 @@
 
 namespace rw {
 
-static uint16 nextSerialNum = 1;
+static std::atomic<uint16> nextSerialNum(1);
 
 // Mesh
 
