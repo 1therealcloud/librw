@@ -3085,6 +3085,8 @@ struct SceneModelInfo
 	uint32 firstMesh, maxMeshes, numMeshes;
 	int32 bucket;
 	bool32 lit;
+	VkBuffer vbo;	// what the meshes' offsets are in
+	VkDeviceSize vboOffset;
 };
 struct SceneRing
 {
@@ -3143,6 +3145,7 @@ static VkBufferCopy *sceneCopies;	// per frame in flight, the record worker read
 static VkBufferCopy *sceneFrameCopies;
 static uint32 sceneMaxCopies;
 static uint32 sceneFrame;	// the dispatches
+static bool32 sceneMoved;	// a vertex buffer was replaced since the last
 // the frame's buckets with draws
 static uint32 sceneCaps[SCENE_INDICES];
 static uint32 sceneBases[SCENE_INDICES];
@@ -3258,6 +3261,8 @@ sceneUpdateModel(BatchCache *c, InstanceDataHeader *header)
 	if(b < 0)
 		return;
 	m->bucket = b;
+	m->vbo = c->vbo;
+	m->vboOffset = c->vboOffset;
 	m->lit = c->lit;
 	m->numMeshes = 0;
 	for(int32 i = 0; i < c->numMeshes; i++){
@@ -3284,6 +3289,40 @@ sceneUpdateModel(BatchCache *c, InstanceDataHeader *header)
 	d->flags = m->lit ? SCENE_MODEL_LIT : 0;
 	m->ok = 1;
 	sceneDirtyModel(c->sceneModel);
+}
+
+void
+sceneMoveVertices(void)
+{
+	sceneMoved = 1;
+}
+
+// a kept model isn't checked against its header's buffer, the old one is gone by then
+static void
+sceneFollowVertices(void)
+{
+	sceneMoved = 0;
+	for(int32 i = 0; i < sceneNumModels; i++){
+		SceneModelInfo *m = &sceneModels[i];
+		if(m->header == nil || !m->ok)
+			continue;
+		InstanceDataHeaderVk *h = getVkHeader(m->header);
+		if(m->vbo == h->vbo.buffer && m->vboOffset == h->vbo.offset)
+			continue;
+		uint32 stride = h->layout.bindings[0].stride;
+		int32 b = sceneFindBucket(m->header);
+		if(b < 0)
+			m->ok = 0;
+		else{
+			m->bucket = b;
+			sceneModelData[i].bucket = b;
+			for(uint32 j = 0; j < m->numMeshes; j++)
+				sceneMeshData[m->firstMesh + j].vertexOffset = stride ? h->vbo.offset/stride : 0;
+		}
+		m->vbo = h->vbo.buffer;
+		m->vboOffset = h->vbo.offset;
+		sceneDirtyModel(i);
+	}
 }
 
 static int32
@@ -3398,6 +3437,7 @@ sceneClose(void)
 	sceneNumBuckets = 0;
 	sceneNumUsed = 0;
 	sceneDispatched = 0;
+	sceneMoved = 0;
 	sceneFailed = 0;
 }
 
@@ -3753,6 +3793,8 @@ sceneDispatch(const uint32 *candidates, int32 n, const void *params, uint32 size
 	if(!sceneBeginFrame())
 		return 0;
 	ZoneScopedN("vk sceneDispatch");
+	if(sceneMoved)
+		sceneFollowVertices();
 	// the camera's update isn't begun yet, a pass that is open ends for the copies and the dispatch
 	bool32 wasRendering = inRendering();
 	endRendering();

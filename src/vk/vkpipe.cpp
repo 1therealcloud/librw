@@ -353,6 +353,7 @@ uploadVertexBuffer(InstanceDataHeader *header, bool32 moved)
 		rtReleaseHeader(header, moved);
 		deleteBuffer(&h->vbo);
 		h->vbo = vbo;
+		sceneMoveVertices();
 		// the patches' neighbours go by the positions
 		if(moved){
 			deleteBuffer(&h->pnIbo);

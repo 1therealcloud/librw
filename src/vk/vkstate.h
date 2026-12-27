@@ -74,6 +74,8 @@ void setTessParams(const float32 *params);	// u_tessParams, 4 floats
 uint8 *allocUniform(uint32 size, uint32 *offset);	// offset into the ring buffer of this frame
 void flushUniforms(void);	// object/scene/state uniforms into ring buffer, binds descriptor sets
 void batchFreeCache(InstanceDataHeader *header);
+// a header got another vertex buffer, the models follow before the next dispatch
+void sceneMoveVertices(void);
 void bindBatchSet(void);
 
 // textures
