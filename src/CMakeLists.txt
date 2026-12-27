@@ -104,6 +104,8 @@ if(LIBRW_PLATFORM_VULKAN)
     target_sources(librw
         PRIVATE
             vk/vk.cpp
+            vk/vkcmaa.cpp
+            vk/vkcmaa.h
             vk/vkdevice.cpp
             vk/vkdevice.h
             vk/vkimmed.cpp

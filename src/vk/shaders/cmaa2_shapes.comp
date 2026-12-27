@@ -1,0 +1,237 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "cmaa2.glsl"
+
+// ProcessCandidatesCS of cmaa2.glsl's original: the simple shapes blur their pixel, the z ones blend along their
+// edge's length. the colours go into lists of 2x2 pixels, cmaa2.frag blends them
+
+layout(local_size_x = SHAPE_GROUP_SIZE) in;
+
+const float MAX_LINE_LENGTH = 86.0;
+const float SIMPLE_BLUR = 0.10;
+// found by trying
+const float SYMMETRY_CORRECTION = 0.22;
+const float DAMPENING = 0.15;
+
+// optimisation: the z shapes' pixels are shared out between the group's invocations
+const uint MAX_SHARED_ITEMS = 768;
+shared uint s_numItems;
+shared uvec2 s_items[MAX_SHARED_ITEMS];
+const uint NO_SHARED_ITEM = 0xFFFFFFFFu;
+
+uint
+LoadEdges(ivec2 p)
+{
+	if(any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, textureSize(u_color, 0))))
+		return 0;
+	return imageLoad(u_edges, p>>1).x >> ((p.y & 1)*8 + (p.x & 1)*4) & 0xFu;
+}
+
+// right, below, left, above
+vec4
+UnpackEdges(uint e)
+{
+	return vec4(uvec4(e, e>>1, e>>2, e>>3) & 1u);
+}
+
+void
+StoreColor(ivec2 p, vec3 color, bool complexShape)
+{
+	if(any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, textureSize(u_color, 0))))
+		return;
+	uint i = atomicAdd(u_numItems, 1);
+	if(i >= u_items.length())
+		return;
+	ivec2 quad = p>>1;
+	uint item = i | uint((p.y & 1)*2 + (p.x & 1))<<30 | uint(complexShape)<<26;
+	uint next = imageAtomicExchange(u_heads, quad, item);
+	u_items[i] = uvec2(next, PackColor(color));
+	if(next == NO_ITEM){
+		uint q = atomicAdd(u_numQuads, 1);
+		if(q < u_quads.length())
+			u_quads[q] = uint(quad.x)<<16 | uint(quad.y);
+	}
+}
+
+// how much of the left, above, right and below pixels
+vec4
+SimpleShape(vec4 edges, vec4 edgesLeft, vec4 edgesRight, vec4 edgesTop, vec4 edgesBottom)
+{
+	float fromRight = edges.r;
+	float fromBelow = edges.g;
+	float fromLeft = edges.b;
+	float fromAbove = edges.a;
+	float blur = SIMPLE_BLUR;
+	float numEdges = dot(edges, vec4(1.0));
+	float numEdgesAround = dot(edgesLeft.bga + edgesRight.rga + edgesTop.rba + edgesBottom.rgb, vec3(1.0));
+
+	// an L step
+	if(numEdges == 2.0){
+		blur *= 0.75;
+		const float k = 0.9;
+		fromRight += k*(edges.g*edgesTop.r*(1.0-edgesLeft.g) + edges.a*edgesBottom.r*(1.0-edgesLeft.a));
+		fromBelow += k*(edges.b*edgesRight.g*(1.0-edgesTop.b) + edges.r*edgesLeft.g*(1.0-edgesTop.r));
+		fromLeft += k*(edges.a*edgesBottom.b*(1.0-edgesRight.a) + edges.g*edgesTop.b*(1.0-edgesRight.g));
+		fromAbove += k*(edges.r*edgesLeft.a*(1.0-edgesBottom.r) + edges.b*edgesRight.a*(1.0-edgesBottom.b));
+	}
+	// less with many edges around, text and textures stay sharp
+	blur *= clamp(1.30 - numEdgesAround/10.0, 0.0, 1.0);
+	return vec4(fromLeft, fromAbove, fromRight, fromBelow)*blur;
+}
+
+// how much a z the edges look like: the inverted one and the normal one
+//   __      __
+//  X|        X|
+// --           --
+vec2
+DetectZ(vec4 edges, vec4 edgesM1, vec4 edgesP1, vec4 edgesP2)
+{
+	vec2 score;
+	score.x = edges.r*edges.g*edgesP1.a;
+	score.x *= 2.0 + (edgesM1.g + edgesP2.a) - (edges.a + edgesP1.g) - 0.7*(edgesP2.g + edgesM1.a + edges.b + edgesP1.r);
+	score.y = edges.r*edges.a*edgesP1.g;
+	score.y *= 2.0 + (edgesM1.a + edgesP2.g) - (edges.g + edgesP1.a) - 0.7*(edgesP2.a + edgesM1.g + edges.b + edgesP1.r);
+	return score;
+}
+
+// how far the z's arms go to the left and to the right
+vec2
+FindLengths(ivec2 pixel, bool horizontal, bool inverted, ivec2 stepRight)
+{
+	// above and below, or left and right
+	uvec2 masks = horizontal ? uvec2(8, 2) : uvec2(4, 1);
+	if(inverted)
+		masks = masks.yx;
+	bvec2 go = bvec2(true);
+	ivec2 len = ivec2(1);
+	for(;;){
+		uvec2 e = uvec2(LoadEdges(pixel - stepRight*len.x), LoadEdges(pixel + stepRight*(len.y+1)));
+		go.x = go.x && (e.x & masks.x) != 0;
+		go.y = go.y && (e.y & masks.y) != 0;
+		len += ivec2(go);
+		float longer = go.x || go.y ? float(max(len.x, len.y)) : MAX_LINE_LENGTH;
+		// both ended or one is much longer
+		if(longer >= min(MAX_LINE_LENGTH, 1.25*float(min(len.x, len.y)) - 0.25))
+			break;
+	}
+	return vec2(len);
+}
+
+void
+BlendPixel(ivec2 p, ivec2 from, float k)
+{
+	StoreColor(p, mix(LoadColor(p), LoadColor(from), k), true);
+}
+
+ivec2
+StepRight(bool horizontal)
+{
+	return horizontal ? ivec2(1, 0) : ivec2(0, -1);
+}
+
+ivec2
+BlendDir(bool horizontal, bool inverted)
+{
+	ivec2 dir = horizontal ? ivec2(0, -1) : ivec2(-1, 0);
+	return inverted ? -dir : dir;
+}
+
+void
+BlendZ(ivec2 pixel, bool horizontal, bool inverted, float quality, vec2 len)
+{
+	vec2 odd = SYMMETRY_CORRECTION*mod(len, 2.0);
+	float dampen = clamp((len.x + len.y - quality)*DAMPENING, 0.0, 1.0);
+	int from = 1 - int(floor((len.x + 1.0)/2.0));
+	int to = int(floor((len.y + 1.0)/2.0));
+	float lerpStep = 1.0/(float(to - from) + 1.0 - odd.x - odd.y);
+	float lerpFrom = (0.5 - odd.x - float(from))*lerpStep;
+
+	const uint n = uint(max(to - from + 1, 0));
+	uint first = atomicAdd(s_numItems, n);
+	bool fits = first + n <= MAX_SHARED_ITEMS;
+	// the ones it took stay empty
+	for(uint i = first; !fits && i < min(first + n, MAX_SHARED_ITEMS); i++)
+		s_items[i] = uvec2(NO_SHARED_ITEM);
+
+	ivec2 stepRight = StepRight(horizontal);
+	ivec2 blendDir = BlendDir(horizontal, inverted);
+	for(int i = from; i <= to; i++){
+		// the right half blends from the other side
+		bool right = i > 0;
+		float k = lerpStep*float(i) + lerpFrom;
+		k = clamp((right ? 1.0 - k : k)*dampen, 0.0, 1.0);
+		if(fits)
+			s_items[first + uint(i - from)] = uvec2(uint(pixel.x)<<16 | uint(pixel.y),
+				uint(horizontal)<<31 | uint(inverted)<<30 | uint(right)<<29 | uint(i + 256)<<16 | uint(k*65535.0 + 0.5));
+		else{
+			ivec2 p = pixel + stepRight*i;
+			BlendPixel(p, right ? p - blendDir : p + blendDir, k);
+		}
+	}
+}
+
+void
+ProcessCandidate(ivec2 pixel)
+{
+	vec4 edges = UnpackEdges(LoadEdges(pixel));
+	vec4 edgesLeft = UnpackEdges(LoadEdges(pixel + ivec2(-1, 0)));
+	vec4 edgesRight = UnpackEdges(LoadEdges(pixel + ivec2(1, 0)));
+	vec4 edgesBottom = UnpackEdges(LoadEdges(pixel + ivec2(0, 1)));
+	vec4 edgesTop = UnpackEdges(LoadEdges(pixel + ivec2(0, -1)));
+
+	vec4 blend = SimpleShape(edges, edgesLeft, edgesRight, edgesTop, edgesBottom);
+	vec3 color = LoadColor(pixel)*(1.0 - dot(blend, vec4(1.0)));
+	if(blend.x > 0.0)
+		color += blend.x*LoadColor(pixel + ivec2(-1, 0));
+	if(blend.y > 0.0)
+		color += blend.y*LoadColor(pixel + ivec2(0, -1));
+	if(blend.z > 0.0)
+		color += blend.z*LoadColor(pixel + ivec2(1, 0));
+	if(blend.w > 0.0)
+		color += blend.w*LoadColor(pixel + ivec2(0, 1));
+	StoreColor(pixel, color, false);
+
+	vec4 edgesFar = UnpackEdges(LoadEdges(pixel + ivec2(2, 0)));
+	vec2 scoreH = DetectZ(edges, edgesLeft, edgesRight, edgesFar);
+	// the same turned 90 degrees
+	edgesFar = UnpackEdges(LoadEdges(pixel + ivec2(0, -2)));
+	vec2 scoreV = DetectZ(edges.argb, edgesBottom.argb, edgesTop.argb, edgesFar.argb);
+	bool horizontal = max(scoreV.x, scoreV.y) <= max(scoreH.x, scoreH.y);
+	vec2 score = horizontal ? scoreH : scoreV;
+	float maxScore = max(score.x, score.y);
+	if(maxScore <= 0.0)
+		return;
+	bool inverted = score.x > score.y;
+	// 0 is the best one, up to 3 with edges missing
+	float quality = floor(clamp(4.0 - maxScore, 0.0, 3.0));
+	vec2 len = FindLengths(pixel, horizontal, inverted, StepRight(horizontal)) - quality;
+	if(len.x + len.y >= 5.0)
+		BlendZ(pixel, horizontal, inverted, quality, len);
+}
+
+void
+main()
+{
+	if(gl_LocalInvocationIndex == 0)
+		s_numItems = 0;
+	memoryBarrierShared();
+	barrier();
+
+	if(gl_GlobalInvocationID.x < min(u_numCandidates, u_candidates.length())){
+		uint c = u_candidates[gl_GlobalInvocationID.x];
+		ProcessCandidate(ivec2(c>>16, c & 0xFFFFu));
+	}
+
+	memoryBarrierShared();
+	barrier();
+	uint n = min(s_numItems, MAX_SHARED_ITEMS);
+	for(uint i = gl_LocalInvocationIndex; i < n; i += SHAPE_GROUP_SIZE){
+		uvec2 item = s_items[i];
+		if(item.x == NO_SHARED_ITEM)
+			continue;
+		bool horizontal = (item.y>>31 & 1u) != 0;
+		ivec2 p = ivec2(item.x>>16, item.x & 0xFFFFu) + StepRight(horizontal)*(int(item.y>>16 & 0x1FFFu) - 256);
+		ivec2 blendDir = BlendDir(horizontal, (item.y>>30 & 1u) != 0);
+		BlendPixel(p, (item.y>>29 & 1u) != 0 ? p - blendDir : p + blendDir, float(item.y & 0xFFFFu)/65535.0);
+	}
+}

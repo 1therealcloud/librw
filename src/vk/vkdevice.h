@@ -119,6 +119,8 @@ struct VkGlobals
 	// VK_KHR_dynamic_rendering_local_read, the gamma curve reads the frame where it's drawn
 	bool32 localRead;
 	bool32 swapchainLocalRead;	// its images are input attachments too
+	bool32 swapchainSampled;	// and are read by shaders, cmaa
+	bool32 largePoints;
 	// VK_NV_low_latency2 with present ids, nvidia reflex
 	bool32 lowLatency;
 

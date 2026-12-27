@@ -319,6 +319,18 @@ bool32 sceneCopySupported(void);
 Raster *sceneCopy(void);
 // the last sceneCopy's levels, nil before the first
 Raster *sceneCopyLevels(void);
+
+// intel's CMAA2: smooths the edges of what the current camera drew on the screen, instead of multisampling, it does
+// nothing with that. once a frame, after the scene and before the 2d, text would lose its shape a little
+enum CmaaQuality
+{
+	CMAA_LOW,
+	CMAA_MEDIUM,
+	CMAA_HIGH,
+	NUM_CMAA_QUALITIES
+};
+bool32 cmaaSupported(void);	// once the device is open
+void cmaa(int32 quality);
 // each pixel's depth along the camera's view (no colour), 10000 where there's nothing, in its only channel, red, of the
 // current camera as it is now, for soft particles: made by the frame's first call, after the opaque scene, the later
 // ones of the frame return it. nil if it can't

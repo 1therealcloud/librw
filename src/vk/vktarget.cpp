@@ -559,6 +559,35 @@ endDepthReadPass(bool32 colorBegun)
 	beginRendering();
 }
 
+bool32
+beginColorReadPass(VkPipelineStageFlags2 readers)
+{
+	if(!vkGlobals.frameStarted || vkGlobals.minimized || target.fb == nil ||
+	   target.fb->parent->type != Raster::CAMERA || target.samples > 1)
+		return 0;
+	VkImageLayout *l = getSwapchainLayout();
+	if(*l == VK_IMAGE_LAYOUT_UNDEFINED)
+		return 0;
+	endRendering();
+	VkPipelineStageFlags2 stage;
+	VkAccessFlags2 access;
+	layoutMasks(*l, &stage, &access);
+	queueImageBarrier(getSwapchainImage(), VK_IMAGE_ASPECT_COLOR_BIT, *l, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		stage, access, readers, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	*l = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	return 1;
+}
+
+void
+endColorReadPass(VkPipelineStageFlags2 readers)
+{
+	VkImageLayout *l = getSwapchainLayout();
+	queueImageBarrier(getSwapchainImage(), VK_IMAGE_ASPECT_COLOR_BIT, *l, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		readers, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	*l = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
 // the camera's viewport into the top left w by h of dst, a transfer destination
 static void
 blitColor(VkImage dst, int32 w, int32 h, VkFilter filter)

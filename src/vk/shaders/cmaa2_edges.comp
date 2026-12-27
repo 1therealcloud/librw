@@ -1,0 +1,130 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "cmaa2.glsl"
+
+// EdgesColor2x2CS of cmaa2.glsl's original: finds the edges, 2x2 pixels an invocation, and lists the pixels that may
+// be a corner of a shape
+
+// the group's outer ring only gives its neighbours. keep in sync with vkcmaa.cpp
+const int GROUP_SIZE = 16;
+layout(local_size_x = GROUP_SIZE, local_size_y = GROUP_SIZE) in;
+
+const float LOCAL_CONTRAST = 0.10;
+
+layout(push_constant) uniform Push {
+	float u_threshold;	// the least difference of an edge
+};
+
+// the differences to the pixels on the right and below, of 2x2 pixels
+shared vec4 s_edgesV[GROUP_SIZE*GROUP_SIZE];
+shared vec4 s_edgesH[GROUP_SIZE*GROUP_SIZE];
+
+float
+Luma(ivec2 p)
+{
+	return dot(LoadColor(p), vec3(0.299, 0.587, 0.114));
+}
+
+// x across, y down, from the pixel before the 2x2
+vec2 n[4][4];
+
+float
+ContrastV(int x, int y)
+{
+	return max(max(n[x+1][y].y, n[x+1][y+1].y), max(n[x+2][y].y, n[x+2][y+1].y))*LOCAL_CONTRAST;
+}
+
+float
+ContrastH(int x, int y)
+{
+	return max(max(n[x][y+1].x, n[x+1][y+1].x), max(n[x][y+2].x, n[x+1][y+2].x))*LOCAL_CONTRAST;
+}
+
+float
+IsEdge(float diff, float contrast)
+{
+	return diff - contrast > u_threshold ? 1.0 : 0.0;
+}
+
+void
+main()
+{
+	const int center = int(gl_LocalInvocationIndex);
+	const ivec2 local = ivec2(gl_LocalInvocationID.xy);
+	const ivec2 quad = ivec2(gl_WorkGroupID.xy)*(GROUP_SIZE-2) + local - 1;
+	const ivec2 pixel = quad*2;
+
+	float l00 = Luma(pixel);
+	float l10 = Luma(pixel + ivec2(1, 0));
+	float l20 = Luma(pixel + ivec2(2, 0));
+	float l01 = Luma(pixel + ivec2(0, 1));
+	float l11 = Luma(pixel + ivec2(1, 1));
+	float l21 = Luma(pixel + ivec2(2, 1));
+	float l02 = Luma(pixel + ivec2(0, 2));
+	float l12 = Luma(pixel + ivec2(1, 2));
+	vec4 v = abs(vec4(l00, l10, l01, l11) - vec4(l10, l20, l11, l21));
+	vec4 h = abs(vec4(l00, l10, l01, l11) - vec4(l01, l11, l02, l12));
+	s_edgesV[center] = v;
+	s_edgesH[center] = h;
+	memoryBarrierShared();
+	barrier();
+
+	if(any(equal(local, ivec2(0))) || any(equal(local, ivec2(GROUP_SIZE-1))))
+		return;
+
+	vec2 top = s_edgesH[center - GROUP_SIZE].zw;
+	vec2 left = s_edgesV[center - 1].yw;
+	uint packed = 0;
+	if(any(greaterThan(v + h + vec4(top, left), vec4(0.0)))){
+		// optimisation: only the quads that may get an item
+		imageStore(u_heads, quad, uvec4(NO_ITEM));
+
+		// what the contrasts read
+		n[1][0] = vec2(s_edgesV[center - GROUP_SIZE].z, top.x);
+		n[2][0] = vec2(s_edgesV[center - GROUP_SIZE].w, top.y);
+		n[0][0] = vec2(s_edgesV[center - GROUP_SIZE - 1].w, s_edgesH[center - GROUP_SIZE - 1].w);
+		n[3][0] = vec2(s_edgesV[center - GROUP_SIZE + 1].z, s_edgesH[center - GROUP_SIZE + 1].z);
+		n[0][1] = vec2(left.x, s_edgesH[center - 1].y);
+		n[0][2] = vec2(left.y, s_edgesH[center - 1].w);
+		n[3][1] = vec2(s_edgesV[center + 1].x, s_edgesH[center + 1].x);
+		n[3][2] = vec2(s_edgesV[center + 1].z, s_edgesH[center + 1].z);
+		n[0][3] = vec2(s_edgesV[center + GROUP_SIZE - 1].y, s_edgesH[center + GROUP_SIZE - 1].y);
+		n[1][3] = vec2(s_edgesV[center + GROUP_SIZE].x, s_edgesH[center + GROUP_SIZE].x);
+		n[2][3] = vec2(s_edgesV[center + GROUP_SIZE].y, s_edgesH[center + GROUP_SIZE].y);
+		n[3][3] = vec2(0.0);
+		n[1][1] = vec2(v.x, h.x);
+		n[2][1] = vec2(v.y, h.y);
+		n[1][2] = vec2(v.z, h.z);
+		n[2][2] = vec2(v.w, h.w);
+
+		top.x = IsEdge(top.x, ContrastH(0, -1));
+		top.y = IsEdge(top.y, ContrastH(1, -1));
+		left.x = IsEdge(left.x, ContrastV(-1, 0));
+		left.y = IsEdge(left.y, ContrastV(-1, 1));
+		// right, below, left, above
+		vec4 e[4];
+		e[0].xy = vec2(IsEdge(v.x, ContrastV(0, 0)), IsEdge(h.x, ContrastH(0, 0)));
+		e[1].xy = vec2(IsEdge(v.y, ContrastV(1, 0)), IsEdge(h.y, ContrastH(1, 0)));
+		e[2].xy = vec2(IsEdge(v.z, ContrastV(0, 1)), IsEdge(h.z, ContrastH(0, 1)));
+		e[3].xy = vec2(IsEdge(v.w, ContrastV(1, 1)), IsEdge(h.w, ContrastH(1, 1)));
+		e[0].zw = vec2(left.x, top.x);
+		e[1].zw = vec2(e[0].x, top.y);
+		e[2].zw = vec2(left.y, e[0].y);
+		e[3].zw = vec2(e[2].x, e[1].y);
+
+		for(int i = 0; i < 4; i++){
+			// two edges with a corner
+			if(dot(e[i], e[i].yzwx) != 0.0){
+				uint c = atomicAdd(u_numCandidates, 1);
+				if(c < u_candidates.length()){
+					u_candidates[c] = uint(pixel.x + (i & 1))<<16 | uint(pixel.y + (i>>1));
+					if(c % SHAPE_GROUP_SIZE == 0)
+						atomicAdd(u_groups[0], 1);
+				}
+			}
+			packed |= uint(dot(e[i], vec4(1.0, 2.0, 4.0, 8.0)))<<(i*4);
+		}
+	}
+	// the empty ones too, over the last frame's
+	imageStore(u_edges, quad, uvec4(packed));
+}

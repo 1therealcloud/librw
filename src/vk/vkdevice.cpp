@@ -29,6 +29,7 @@
 #include "vkimmed.h"
 #include "vkpipe.h"
 #include "vkrt.h"
+#include "vkcmaa.h"
 #include "vkprofile.h"
 #include "vkstream.h"
 #include <tracy/Tracy.hpp>
@@ -1255,11 +1256,15 @@ createSwapchain(void)
 		VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	// the gamma curve's input
 	VkSurfaceCapabilitiesKHR caps;
-	bool32 localRead = vkGlobals.localRead &&
-		vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGlobals.physDevice, vkGlobals.surface, &caps) == VK_SUCCESS &&
-		(caps.supportedUsageFlags & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+	if(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGlobals.physDevice, vkGlobals.surface, &caps) != VK_SUCCESS)
+		caps.supportedUsageFlags = 0;
+	bool32 localRead = vkGlobals.localRead && (caps.supportedUsageFlags & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
 	if(localRead)
 		usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+	// cmaa's
+	bool32 sampled = (caps.supportedUsageFlags & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+	if(sampled)
+		usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
 	const VkSurfaceFormatKHR rgba = { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
 	const VkSurfaceFormatKHR bgra = { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
 	builder.set_desired_format(preferRgba8 ? rgba : bgra)
@@ -1296,6 +1301,7 @@ createSwapchain(void)
 	if(vkGlobals.swapchain)
 		vkDestroySwapchainKHR(vkGlobals.device, vkGlobals.swapchain, nil);
 	vkGlobals.swapchainLocalRead = localRead;
+	vkGlobals.swapchainSampled = sampled;
 
 	vkGlobals.swapchain = sc.swapchain;
 	vkGlobals.presentMode = sc.present_mode;
@@ -2752,6 +2758,13 @@ startVulkan(void)
 		bf.depthBounds = VK_TRUE;
 		vkGlobals.depthBounds = phys.enable_features_if_present(bf);
 	}
+	// cmaa's points of 2x2 pixels where we have it
+	vkGlobals.largePoints = 0;
+	if(avail.largePoints){
+		VkPhysicalDeviceFeatures pf = {};
+		pf.largePoints = VK_TRUE;
+		vkGlobals.largePoints = phys.enable_features_if_present(pf);
+	}
 	// the batched draws where we have it
 	vkGlobals.multiDrawIndirect = 0;
 	if(avail.multiDrawIndirect && avail.drawIndirectFirstInstance){
@@ -3044,6 +3057,7 @@ termVulkan(void)
 	closeIm3D();
 	closeIm2D();
 	closeGamma();
+	closeCmaa();
 	closeState();
 	closeRt();
 	closeTarget();

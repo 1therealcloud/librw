@@ -72,6 +72,11 @@ variants = [
 	# occlusion culling
 	("occldepth_comp", "occldepth.comp", []),
 	("occldepth_msaa_comp", "occldepth.comp", ["-DMSAA"]),
+	# cmaa2
+	("cmaa2_edges_comp", "cmaa2_edges.comp", []),
+	("cmaa2_shapes_comp", "cmaa2_shapes.comp", []),
+	("cmaa2_vert", "cmaa2.vert", []),
+	("cmaa2_frag", "cmaa2.frag", []),
 	# the cloud layer
 	("clouds_frag", "clouds.frag", []),
 	("clouds_msaa_frag", "clouds.frag", ["-DMSAA"]),

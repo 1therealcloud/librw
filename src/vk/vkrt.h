@@ -33,6 +33,13 @@ void openRt(void);
 void closeRt(void);
 void rtNewFrame(void);	// by beginFrame
 
+// for other passes too
+bool32 createComputePipeline(const uint32 *code, size_t size, uint32 pushSize, VkDescriptorSetLayout set,
+	VkPipelineLayout *layout, VkPipeline *pipeline);
+bool32 createModule(const uint32 *code, size_t size, VkShaderModule *module);
+void memoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+	VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess);
+
 // a header made, or its vertex buffer replaced or going away. moved if the positions
 // changed or it goes, its blas goes with them
 void rtInitHeader(InstanceDataHeader *header);

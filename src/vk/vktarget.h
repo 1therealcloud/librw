@@ -47,6 +47,10 @@ void endDepthReadPass(bool32 colorBegun);
 bool32 blitTargetColor(Raster *dst, VkFilter filter);
 // the same into the top left of an image at least the viewport's size, already a transfer destination
 bool32 blitTargetColorImage(VkImage dst, uint32 width, uint32 height);
+// the screen's colour turns shader readable for what's queued before endColorReadPass, for readers' stages. false when the
+// camera isn't on the screen or is multisampled, or nothing was drawn yet
+bool32 beginColorReadPass(VkPipelineStageFlags2 readers);
+void endColorReadPass(VkPipelineStageFlags2 readers);
 void closeTarget(void);
 
 void layoutMasks(VkImageLayout layout, VkPipelineStageFlags2 *stage, VkAccessFlags2 *access);

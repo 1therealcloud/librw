@@ -779,7 +779,7 @@ retireAs(RtAs *a)
 	memset(a, 0, sizeof(*a));
 }
 
-static void
+void
 memoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
 	VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
 {
@@ -1896,7 +1896,7 @@ closeRt(void)
 	maxNewHeaders = 0;
 }
 
-static bool32
+bool32
 createComputePipeline(const uint32 *code, size_t size, uint32 pushSize, VkDescriptorSetLayout set,
 	VkPipelineLayout *layout, VkPipeline *pipeline)
 {
@@ -1904,7 +1904,7 @@ createComputePipeline(const uint32 *code, size_t size, uint32 pushSize, VkDescri
 	VkPipelineLayoutCreateInfo linfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 	linfo.setLayoutCount = set ? 1 : 0;
 	linfo.pSetLayouts = &set;
-	linfo.pushConstantRangeCount = 1;
+	linfo.pushConstantRangeCount = pushSize ? 1 : 0;
 	linfo.pPushConstantRanges = &push;
 	if(vkCreatePipelineLayout(vkGlobals.device, &linfo, nil, layout) != VK_SUCCESS){
 		*layout = VK_NULL_HANDLE;
@@ -1931,7 +1931,7 @@ createComputePipeline(const uint32 *code, size_t size, uint32 pushSize, VkDescri
 	return 1;
 }
 
-static bool32
+bool32
 createModule(const uint32 *code, size_t size, VkShaderModule *module)
 {
 	VkShaderModuleCreateInfo mci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
