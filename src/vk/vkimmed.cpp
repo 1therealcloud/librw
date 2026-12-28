@@ -39,12 +39,13 @@ struct ImBuffer
 	VkBuffer buffer;
 	VmaAllocation alloc;
 	uint8 *data;
+	uint32 size;
 };
 
 struct ImRing
 {
 	VkBufferUsageFlags usage;
-	uint32 size;
+	uint32 size;	// a new buffer's, the other frames' may still be smaller
 	uint32 offset;
 	int32 frame;	// frame the offset belongs to
 	ImBuffer bufs[VK_MAX_FRAMES];
@@ -85,6 +86,7 @@ imBufferCreate(ImBuffer *b, uint32 size, VkBufferUsageFlags usage)
 	assert(res == VK_SUCCESS);
 	(void)res;
 	b->data = (uint8*)info.pMappedData;
+	b->size = size;
 }
 
 static void
@@ -138,13 +140,15 @@ imRingUpload(ImRing *ring, void *data, uint32 len, uint32 align, uint32 *offset)
 	}
 	ImBuffer *b = &ring->bufs[f];
 	uint32 off = (ring->offset + align-1)/align*align;
-	if(off + len > ring->size){
+	if(off + len > b->size){
 		// the gpu may still read the old buffer this frame
 		ImBuffer *old = rwNewT(ImBuffer, 1, MEMDUR_EVENT);
 		*old = *b;
 		deferDestroy(imBufferDestroyDeferred, old);
 		// it grows, else a frame that needs more makes a new buffer each time it fills
-		ring->size = len > ring->size ? len*2 : ring->size*2;
+		// another frame's buffer that did already gives the size
+		if(ring->size == b->size || len > ring->size)
+			ring->size = len > ring->size ? len*2 : ring->size*2;
 		imBufferCreate(b, ring->size, ring->usage);
 		off = 0;
 	}
