@@ -81,7 +81,7 @@ allocArena(VkBuf *buf, uint32 size, uint32 stride)
 	// room to move the start to a multiple of the stride
 	info.size = (size ? size : 4) + stride-1;
 	info.alignment = 4;
-	VkDeviceSize offset;
+	VkDeviceSize offset = 0;
 	int32 i;
 	std::lock_guard<std::mutex> l(arenaLock);
 	for(i = numArenaChunks-1; i >= 0; i--)

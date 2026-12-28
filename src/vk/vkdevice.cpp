@@ -3151,7 +3151,6 @@ deviceSystemSDL3(DeviceReq req, void *arg, int32 n)
 		assert(0 && "not implemented");
 		return 0;
 	}
-	return 1;
 }
 
 Device renderdevice = {

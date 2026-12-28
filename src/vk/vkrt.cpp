@@ -102,7 +102,6 @@ enum {
 	NUM_LIGHT_STAGES = 3,	// keep in sync with rtshadow.frag
 	// textures of alpha tested casters, and of everything the reflections hit
 	MAX_TEXTURES = 16384,
-	NO_TEXTURE = 0xFFFFFFFF,
 	// the stage's other resources: the passes' and the render state's sets
 	TEXTURE_HEADROOM = 16,
 	// the batched draws' samplers (vkstate.cpp), next to the textures
@@ -153,6 +152,7 @@ enum {
 	// the cameras of a frame that get the bounds near them, the others get all of them
 	MAX_VIEW_BOUNDS = 4
 };
+static const uint32 NO_TEXTURE = 0xFFFFFFFF;
 
 // a skinned instance's bounds that every ray reaches
 static const float32 SKIN_BOUND_ALL = 1.0e18f;
@@ -814,30 +814,6 @@ levelsBarrier(VkCommandBuffer cmd, VkImage image, uint32 base, uint32 count, VkI
 	b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	b.subresourceRange.baseMipLevel = base;
 	b.subresourceRange.levelCount = count;
-	b.subresourceRange.layerCount = 1;
-	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-	dep.imageMemoryBarrierCount = 1;
-	dep.pImageMemoryBarriers = &b;
-	vkCmdPipelineBarrier2(cmd, &dep);
-}
-
-// a colour image's transition with explicit masks, for what transitionImage's miss
-static void
-imageBarrier(VkCommandBuffer cmd, VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout,
-	VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
-{
-	VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	b.srcStageMask = srcStage;
-	b.srcAccessMask = srcAccess;
-	b.dstStageMask = dstStage;
-	b.dstAccessMask = dstAccess;
-	b.oldLayout = oldLayout;
-	b.newLayout = newLayout;
-	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	b.image = image;
-	b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	b.subresourceRange.levelCount = 1;
 	b.subresourceRange.layerCount = 1;
 	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
 	dep.imageMemoryBarrierCount = 1;
@@ -2895,7 +2871,7 @@ static uint32
 attribOffset(InstanceDataHeader *header, uint32 index, VkFormat format)
 {
 	AttribDesc *a = findAttrib(header, index);
-	return a && a->format == format ? a->offset/4 : NO_ATTRIB;
+	return a && a->format == (uint32)format ? a->offset/4 : NO_ATTRIB;
 }
 
 // an instance's geometries in the table: the shadows test the alpha tested ones' textures, the reflections read all

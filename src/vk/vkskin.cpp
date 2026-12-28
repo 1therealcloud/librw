@@ -150,7 +150,7 @@ skinInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 	// Texture coordinates
 	for(int32 n = 0; n < geo->numTexCoordSets; n++){
 		if(!reinstance || geo->lockedSinceInst&(Geometry::LOCKTEXCOORDS<<n)){
-			for(a = attribs; a->index != ATTRIB_TEXCOORDS0+n; a++)
+			for(a = attribs; a->index != (uint32)(ATTRIB_TEXCOORDS0+n); a++)
 				;
 			instTexCoords(VERT_FLOAT2, verts + a->offset,
 				geo->texCoords[n],

@@ -676,7 +676,7 @@ enum CoreModuleID
 
 #define ECODE(c, s) c
 
-enum Errors
+enum Errors : uint32
 {
 	ERR_NONE = 0x80000000,
 #include "base.err"
