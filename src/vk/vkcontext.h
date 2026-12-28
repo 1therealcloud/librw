@@ -68,6 +68,8 @@ struct PipelineKey {
 	VkFormat depthFormat;
 	uint32 topologyClass;
 	uint32 samples;
+	uint32 dynState;	// packDynState, 0 where it's dynamic
+	uint32 pad;
 };
 
 struct StreamPart;

@@ -1507,7 +1507,7 @@ alphaTestLod(Material *m)
 static bool32
 createRtLayouts(void)
 {
-	VkPhysicalDeviceVulkan12Properties p12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
+	VkPhysicalDeviceDescriptorIndexingProperties p12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES };
 	VkPhysicalDeviceProperties2 props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
 	props.pNext = &p12;
 	vkGetPhysicalDeviceProperties2(vkGlobals.physDevice, &props);

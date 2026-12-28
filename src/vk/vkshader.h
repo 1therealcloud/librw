@@ -18,7 +18,7 @@
 //	#extension GL_GOOGLE_include_directive : require
 //	#define USER_UNIFORMS vec4 u_tint;	// optional, see below
 //	#include "header.vert"	// or header.frag, both include header_ubo.glsl
-// and compiled to spir-v for vulkan 1.3 with the shaders directory as include path:
+// and compiled to spir-v for vulkan 1.1 with the shaders directory as include path:
 //	python gen.py <glslangValidator> -o out.spv.inc -n name src.vert [-DDEFINE ...]
 // which writes a C array name_spv[] (gen.py without -o rebuilds the built-in shaders).
 // the defines of the gl3 variants work the same: DIRECTIONALS, POINTLIGHTS and

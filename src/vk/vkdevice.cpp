@@ -33,6 +33,7 @@
 #include "vktaa.h"
 #include "vkprofile.h"
 #include "vkstream.h"
+#include "vkcompat.h"
 #include <tracy/Tracy.hpp>
 #include <SDL3/SDL_vulkan.h>
 #include <VkBootstrap.h>
@@ -1320,6 +1321,7 @@ createSwapchain(void)
 	for(uint32 i = 0; i < vkGlobals.numImages; i++){
 		vkGlobals.images[i] = images[i];
 		vkGlobals.imageViews[i] = views[i];
+		compatAddView(views[i], vkGlobals.colorFormat, VK_SAMPLE_COUNT_1_BIT);
 		vkGlobals.imageLayouts[i] = VK_IMAGE_LAYOUT_UNDEFINED;
 		vkCreateSemaphore(vkGlobals.device, &sci, nil, &vkGlobals.renderSems[i]);
 	}
@@ -2167,7 +2169,7 @@ static void (*overlayPrepareCallback)(VkCommandBuffer cmd);
 void
 getOverlayInfo(OverlayInfo *info)
 {
-	info->apiVersion = VK_API_VERSION_1_3;
+	info->apiVersion = vkGlobals.apiVersion;
 	info->instance = vkGlobals.instance;
 	info->physDevice = vkGlobals.physDevice;
 	info->device = vkGlobals.device;
@@ -2660,6 +2662,119 @@ findDepthFormat(void)
 	return VK_FORMAT_UNDEFINED;
 }
 
+// LIBRW_VULKAN, to test on a new driver what old ones get: 1.1 is a 1.1 device with the extensions it has,
+// 1.1min one without them and without the features that aren't required
+static bool32 test11, testMin;
+
+static bool32
+hasExtension(const vkb::PhysicalDevice &phys, const char *name)
+{
+	return !testMin && phys.is_extension_present(name);
+}
+
+static bool32
+enableExtension(vkb::PhysicalDevice &phys, const char *name)
+{
+	return !testMin && phys.enable_extension_if_present(name);
+}
+
+// of a core version, or of an extension on devices older than it
+template <typename T> static bool32
+enableFeatures(vkb::PhysicalDevice &phys, uint32 version, const char *ext, const T &features)
+{
+	return (vkGlobals.apiVersion >= version || enableExtension(phys, ext)) &&
+		phys.enable_extension_features_if_present(features);
+}
+
+// what the batched draws and the ray queries need of 1.2, of the extensions on 1.1
+static void
+getFeatures12(const vkb::PhysicalDevice &phys, VkPhysicalDeviceVulkan12Features *f12)
+{
+	*f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+	VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+	if(vkGlobals.apiVersion >= VK_API_VERSION_1_2){
+		features.pNext = f12;
+		vkGetPhysicalDeviceFeatures2(phys.physical_device, &features);
+		f12->pNext = nil;
+		return;
+	}
+	if(!hasExtension(phys, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) ||
+	   !hasExtension(phys, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME))
+		return;
+	VkPhysicalDeviceBufferDeviceAddressFeatures bda = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES };
+	VkPhysicalDeviceDescriptorIndexingFeatures di = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
+	features.pNext = &bda;
+	bda.pNext = &di;
+	vkGetPhysicalDeviceFeatures2(phys.physical_device, &features);
+	f12->bufferDeviceAddress = bda.bufferDeviceAddress;
+	f12->runtimeDescriptorArray = di.runtimeDescriptorArray;
+	f12->descriptorBindingPartiallyBound = di.descriptorBindingPartiallyBound;
+	f12->descriptorBindingSampledImageUpdateAfterBind = di.descriptorBindingSampledImageUpdateAfterBind;
+	f12->descriptorBindingUpdateUnusedWhilePending = di.descriptorBindingUpdateUnusedWhilePending;
+	f12->shaderSampledImageArrayNonUniformIndexing = di.shaderSampledImageArrayNonUniformIndexing;
+	f12->drawIndirectCount = hasExtension(phys, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+}
+
+static bool32
+enableBindless(vkb::PhysicalDevice &phys, bool32 drawIndirectCount)
+{
+	if(vkGlobals.apiVersion >= VK_API_VERSION_1_2){
+		VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+		f12.bufferDeviceAddress = VK_TRUE;
+		f12.runtimeDescriptorArray = VK_TRUE;
+		f12.descriptorBindingPartiallyBound = VK_TRUE;
+		f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+		f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+		f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+		f12.drawIndirectCount = drawIndirectCount;
+		return phys.enable_extension_features_if_present(f12);
+	}
+	VkPhysicalDeviceBufferDeviceAddressFeatures bda = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES };
+	bda.bufferDeviceAddress = VK_TRUE;
+	VkPhysicalDeviceDescriptorIndexingFeatures di = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
+	di.runtimeDescriptorArray = VK_TRUE;
+	di.descriptorBindingPartiallyBound = VK_TRUE;
+	di.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+	di.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+	di.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+	return enableFeatures(phys, VK_API_VERSION_1_2, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, bda) &&
+		enableFeatures(phys, VK_API_VERSION_1_2, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME, di) &&
+		(!drawIndirectCount || enableExtension(phys, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME));
+}
+
+// what's core in 1.3
+static void
+enableFeatures13(vkb::PhysicalDevice &phys)
+{
+	VkPhysicalDeviceDynamicRenderingFeatures dr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
+	dr.dynamicRendering = VK_TRUE;
+	// on 1.1 it needs these two
+	vkGlobals.dynamicRendering = (vkGlobals.apiVersion >= VK_API_VERSION_1_2 ||
+			(enableExtension(phys, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) &&
+			 enableExtension(phys, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME))) &&
+		enableFeatures(phys, VK_API_VERSION_1_3, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, dr);
+	VkPhysicalDeviceSynchronization2Features s2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES };
+	s2.synchronization2 = VK_TRUE;
+	vkGlobals.synchronization2 =
+		enableFeatures(phys, VK_API_VERSION_1_3, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, s2);
+	VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures dh = {
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES };
+	dh.shaderDemoteToHelperInvocation = VK_TRUE;
+	vkGlobals.demote =
+		enableFeatures(phys, VK_API_VERSION_1_3, VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME, dh);
+	VkPhysicalDevicePipelineCreationCacheControlFeatures cc = {
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES };
+	cc.pipelineCreationCacheControl = VK_TRUE;
+	vkGlobals.cacheControl =
+		enableFeatures(phys, VK_API_VERSION_1_3, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME, cc);
+	// 1.3 has no feature for it
+	VkPhysicalDeviceExtendedDynamicStateFeaturesEXT ds = {
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+	ds.extendedDynamicState = VK_TRUE;
+	vkGlobals.extendedDynamicState = vkGlobals.apiVersion >= VK_API_VERSION_1_3 ||
+		enableFeatures(phys, VK_API_VERSION_1_3, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, ds);
+}
+
 static int
 startVulkan(void)
 {
@@ -2676,11 +2791,23 @@ startVulkan(void)
 		return 0;
 #endif
 
+	const char *test = getenv("LIBRW_VULKAN");
+	testMin = test && strcmp(test, "1.1min") == 0;
+	test11 = testMin || (test && strcmp(test, "1.1") == 0);
+
 	// instance
+	uint32 loader = volkGetInstanceVersion();
+	uint32 version = test11 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_3;
+	if(version > loader)
+		version = VK_MAKE_API_VERSION(0, VK_API_VERSION_MAJOR(loader), VK_API_VERSION_MINOR(loader), 0);
+	if(version < VK_API_VERSION_1_1){
+		RWERROR((ERR_GENERAL, "vulkan 1.1 is needed, the loader is older"));
+		return 0;
+	}
 	vkb::InstanceBuilder ib(vkGetInstanceProcAddr);
 	ib.set_app_name(vkGlobals.winTitle ? vkGlobals.winTitle : "librw")
 	  .set_engine_name("librw")
-	  .require_api_version(1, 3, 0);
+	  .require_api_version(version);
 #ifdef DEBUG
 	// only if the layers are installed
 	ib.request_validation_layers(true)
@@ -2718,17 +2845,11 @@ startVulkan(void)
 	}
 
 	// physical device and device
-	VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
-	f13.dynamicRendering = VK_TRUE;
-	f13.synchronization2 = VK_TRUE;
-	f13.shaderDemoteToHelperInvocation = VK_TRUE;
-	f13.pipelineCreationCacheControl = VK_TRUE;
 	VkPhysicalDeviceFeatures f10 = {};
 	f10.samplerAnisotropy = VK_TRUE;
 	vkb::PhysicalDeviceSelector sel(inst);
 	auto physRet = sel.set_surface(vkGlobals.surface)
-	                  .set_minimum_version(1, 3)
-	                  .set_required_features_13(f13)
+	                  .set_minimum_version(1, 1)
 	                  .set_required_features(f10)
 	                  .prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
 	                  .select();
@@ -2740,6 +2861,13 @@ startVulkan(void)
 	// dxt where we have it, it isn't required
 	VkPhysicalDeviceFeatures avail;
 	vkGetPhysicalDeviceFeatures(phys.physical_device, &avail);
+	if(testMin)
+		avail = {};
+	vkGlobals.apiVersion = VK_MAKE_API_VERSION(0, VK_API_VERSION_MAJOR(phys.properties.apiVersion),
+		VK_API_VERSION_MINOR(phys.properties.apiVersion), 0);
+	if(vkGlobals.apiVersion > version)
+		vkGlobals.apiVersion = version;
+	enableFeatures13(phys);
 	if(avail.textureCompressionBC){
 		f10.textureCompressionBC = VK_TRUE;
 		phys.enable_features_if_present(f10);
@@ -2777,16 +2905,18 @@ startVulkan(void)
 	// coarser shading of what's smooth where we have it
 	VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR };
 	fsr.pipelineFragmentShadingRate = VK_TRUE;
-	vkGlobals.shadingRate = phys.enable_extension_if_present(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) &&
+	vkGlobals.shadingRate = vkGlobals.apiVersion >= VK_API_VERSION_1_2 &&
+		enableExtension(phys, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) &&
 		phys.enable_extension_features_if_present(fsr);
 	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR lr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR };
 	lr.dynamicRenderingLocalRead = VK_TRUE;
-	vkGlobals.localRead = phys.enable_extension_if_present(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) &&
+	vkGlobals.localRead = vkGlobals.dynamicRendering &&
+		enableExtension(phys, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) &&
 		phys.enable_extension_features_if_present(lr);
 	// vertex layouts out of the pipeline key where we have it
 	VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT };
 	vi.vertexInputDynamicState = VK_TRUE;
-	vkGlobals.vertexInputDynamic = phys.enable_extension_if_present(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME) &&
+	vkGlobals.vertexInputDynamic = enableExtension(phys, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME) &&
 		phys.enable_extension_features_if_present(vi);
 	// ray traced shadows where we have it
 	static const char *rtExts[] = {
@@ -2794,36 +2924,27 @@ startVulkan(void)
 		VK_KHR_RAY_QUERY_EXTENSION_NAME,
 		VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
 	};
-	VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+	VkPhysicalDeviceVulkan12Features f12;
+	getFeatures12(phys, &f12);
 	VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
 	VkPhysicalDeviceRayQueryFeaturesKHR rqf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
-	bool32 haveRtExts = phys.is_extension_present(rtExts[0]) && phys.is_extension_present(rtExts[1]) &&
-		phys.is_extension_present(rtExts[2]);
-	VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-	features.pNext = &f12;
+	bool32 haveRtExts = vkGlobals.apiVersion >= VK_API_VERSION_1_2 && hasExtension(phys, rtExts[0]) &&
+		hasExtension(phys, rtExts[1]) && hasExtension(phys, rtExts[2]);
 	if(haveRtExts){
-		f12.pNext = &asf;
+		VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+		features.pNext = &asf;
 		asf.pNext = &rqf;
+		vkGetPhysicalDeviceFeatures2(phys.physical_device, &features);
 	}
-	vkGetPhysicalDeviceFeatures2(phys.physical_device, &features);
 	vkGlobals.drawIndirectCount = f12.drawIndirectCount;
 	vkGlobals.bindless = f12.bufferDeviceAddress && f12.runtimeDescriptorArray &&
 		f12.descriptorBindingPartiallyBound && f12.descriptorBindingSampledImageUpdateAfterBind &&
 		f12.descriptorBindingUpdateUnusedWhilePending && f12.shaderSampledImageArrayNonUniformIndexing;
 	// alpha tested casters sample their textures from the array
 	vkGlobals.rayQuery = vkGlobals.bindless && haveRtExts && asf.accelerationStructure && rqf.rayQuery;
-	if(vkGlobals.bindless){
+	if(vkGlobals.bindless)
 		// only what is used
-		f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-		f12.bufferDeviceAddress = VK_TRUE;
-		f12.runtimeDescriptorArray = VK_TRUE;
-		f12.descriptorBindingPartiallyBound = VK_TRUE;
-		f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
-		f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
-		f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-		f12.drawIndirectCount = vkGlobals.drawIndirectCount;
-		vkGlobals.bindless = phys.enable_extension_features_if_present(f12);
-	}
+		vkGlobals.bindless = enableBindless(phys, vkGlobals.drawIndirectCount);
 	if(!vkGlobals.bindless)
 		vkGlobals.drawIndirectCount = vkGlobals.rayQuery = 0;
 	if(vkGlobals.rayQuery){
@@ -2836,10 +2957,10 @@ startVulkan(void)
 			phys.enable_extension_features_if_present(rqf);
 	}
 	// the driver's numbers for getVideoMemory, vma's own estimate without it
-	vkGlobals.memoryBudget = phys.enable_extension_if_present(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+	vkGlobals.memoryBudget = enableExtension(phys, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 #ifdef _WIN32
 	fullScreenExclusiveControl = surfaceCaps2 &&
-		phys.enable_extension_if_present(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+		enableExtension(phys, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 #endif
 	// nvidia reflex where we have it: its sleep signals a timeline semaphore, its markers go with present ids
 	static const char *llExts[] = {
@@ -2847,7 +2968,8 @@ startVulkan(void)
 		VK_KHR_PRESENT_ID_EXTENSION_NAME
 	};
 	vkGlobals.lowLatency = 0;
-	if(phys.is_extension_present(llExts[0]) && phys.is_extension_present(llExts[1])){
+	if(vkGlobals.apiVersion >= VK_API_VERSION_1_2 && vkGlobals.synchronization2 &&
+	   hasExtension(phys, llExts[0]) && hasExtension(phys, llExts[1])){
 		VkPhysicalDeviceVulkan12Features tl = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
 		VkPhysicalDevicePresentIdFeaturesKHR pid = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
 		VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
@@ -2875,15 +2997,19 @@ startVulkan(void)
 	vkGlobals.physDevice = phys.physical_device;
 	vkGlobals.device = dev.device;
 	volkLoadDevice(vkGlobals.device);
+	openCompat();
 	vkGlobals.queue = dev.get_queue(vkb::QueueType::graphics).value();
 	vkGlobals.queueFamily = dev.get_queue_index(vkb::QueueType::graphics).value();
 	vkGetPhysicalDeviceProperties(vkGlobals.physDevice, &vkGlobals.props);
 	vkCaps.maxAnisotropy = vkGlobals.props.limits.maxSamplerAnisotropy;
 	VkPhysicalDeviceDepthStencilResolveProperties resolveProps = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES };
-	VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-	props2.pNext = &resolveProps;
-	vkGetPhysicalDeviceProperties2(vkGlobals.physDevice, &props2);
+	// only dynamic rendering has it here, and that has the extension on 1.1
+	if(vkGlobals.dynamicRendering){
+		VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+		props2.pNext = &resolveProps;
+		vkGetPhysicalDeviceProperties2(vkGlobals.physDevice, &props2);
+	}
 	vkGlobals.depthResolveMax = (resolveProps.supportedDepthResolveModes & VK_RESOLVE_MODE_MAX_BIT) != 0;
 
 	// memory
@@ -2891,7 +3017,7 @@ startVulkan(void)
 	vf.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
 	vf.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
 	VmaAllocatorCreateInfo aci = {};
-	aci.vulkanApiVersion = VK_API_VERSION_1_3;
+	aci.vulkanApiVersion = vkGlobals.apiVersion;
 	aci.physicalDevice = vkGlobals.physDevice;
 	aci.device = vkGlobals.device;
 	aci.instance = vkGlobals.instance;
@@ -3025,6 +3151,7 @@ stopVulkan(void)
 		fprintf(stderr, "vk: %u allocations still alive at shutdown, rasters or geometry not destroyed\n",
 			stats.total.statistics.allocationCount);
 	vkGlobals.allocator = nil;
+	closeCompat();
 	vkDestroyDevice(vkGlobals.device, nil);
 	vkDestroySurfaceKHR(vkGlobals.instance, vkGlobals.surface, nil);
 	if(vkGlobals.messenger)

@@ -100,6 +100,13 @@ struct VkGlobals
 	VkFilter mipFilter;
 
 	VkPhysicalDeviceProperties props;
+	uint32 apiVersion;	// major and minor, what both the loader and the device have
+	// what's core in 1.3, vkcompat.cpp does without
+	bool32 dynamicRendering;
+	bool32 synchronization2;
+	bool32 extendedDynamicState;	// else they are in the pipeline key
+	bool32 demote;
+	bool32 cacheControl;
 	bool32 vertexInputDynamic;	// VK_EXT_vertex_input_dynamic_state
 	// one array of all textures and buffer device addresses, for the batched draws and the ray queries
 	bool32 bindless;

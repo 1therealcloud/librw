@@ -48,7 +48,7 @@ static const float32 ALPHA_HALF_STEP = 0.5f/255.0f;
 #define PIPELINE_KEYS_FILE "vkpipeline.keys"
 #define PIPELINE_KEYS_TMP "vkpipeline.keys.tmp"
 #define PIPELINE_KEYS_MAGIC 0x53504B56	// "VKPS"
-#define PIPELINE_KEYS_VERSION 5
+#define PIPELINE_KEYS_VERSION 6
 #define PIPELINE_SAVE_FRAMES 600	// save a changed cache at most this often
 #define UNIFORM_RING_SIZE (16*1024*1024)	// initial size per frame, grows
 #define PART_UNIFORM_RING_SIZE (512*1024)
@@ -207,6 +207,7 @@ struct PipelineKeysHeader {
 	uint32 vendorID;
 	uint32 deviceID;
 	uint32 vertexInputDynamic;
+	uint32 extendedDynamicState;
 	uint32 recordSize;
 };
 static FILE *keysFile;	// new pipelines are appended
@@ -316,6 +317,19 @@ growPipelineMap(void)
  * pipeline creation
  */
 
+// the state that is set with commands, for the key where the driver doesn't have them. what a disabled test has doesn't
+// split it
+static uint32
+packDynState(const VkDynState *s)
+{
+	uint32 k = s->topology | s->cullMode<<4 | s->frontFace<<6;
+	if(s->depthTest)
+		k |= 1<<7 | (s->depthWrite ? 1<<8 : 0) | s->depthCompare<<9;
+	if(s->stencilTest)
+		k |= 1<<12 | s->stencilFail<<13 | s->stencilPass<<16 | s->stencilZFail<<19 | s->stencilCompare<<22;
+	return k;
+}
+
 static VkResult
 createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipeline *pipeline)
 {
@@ -406,9 +420,13 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	blend.attachmentCount = key->colorFormat != VK_FORMAT_UNDEFINED ? 1 : 0;
 	blend.pAttachments = &blendAttach;
 
+	// the first five were always dynamic
 	static VkDynamicState dynStates[] = {
 		VK_DYNAMIC_STATE_VIEWPORT,
 		VK_DYNAMIC_STATE_SCISSOR,
+		VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+		VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+		VK_DYNAMIC_STATE_STENCIL_REFERENCE,
 		VK_DYNAMIC_STATE_CULL_MODE,
 		VK_DYNAMIC_STATE_FRONT_FACE,
 		VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
@@ -417,13 +435,25 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 		VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
 		VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
 		VK_DYNAMIC_STATE_STENCIL_OP,
-		VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
-		VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-		VK_DYNAMIC_STATE_STENCIL_REFERENCE,
 	};
 	VkDynamicState dyn[nelem(dynStates) + 2];
-	uint32 numDyn = nelem(dynStates);
-	memcpy(dyn, dynStates, sizeof(dynStates));
+	uint32 numDyn = vkGlobals.extendedDynamicState ? nelem(dynStates) : 5;
+	memcpy(dyn, dynStates, numDyn*sizeof(*dynStates));
+	if(!vkGlobals.extendedDynamicState){
+		uint32 k = key->dynState;
+		inputAssembly.topology = (VkPrimitiveTopology)(k & 0xF);
+		raster.cullMode = k>>4 & 3;
+		raster.frontFace = (VkFrontFace)(k>>6 & 1);
+		depthStencil.depthTestEnable = k>>7 & 1;
+		depthStencil.depthWriteEnable = k>>8 & 1;
+		depthStencil.depthCompareOp = (VkCompareOp)(k>>9 & 7);
+		depthStencil.stencilTestEnable = k>>12 & 1;
+		depthStencil.front.failOp = (VkStencilOp)(k>>13 & 7);
+		depthStencil.front.passOp = (VkStencilOp)(k>>16 & 7);
+		depthStencil.front.depthFailOp = (VkStencilOp)(k>>19 & 7);
+		depthStencil.front.compareOp = (VkCompareOp)(k>>22 & 7);
+		depthStencil.back = depthStencil.front;
+	}
 	if(vkGlobals.vertexInputDynamic)
 		dyn[numDyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
 	if(vkGlobals.shadingRate)
@@ -583,6 +613,7 @@ validRecord(const PipelineRecord *rec)
 {
 	const PipelineKey *k = &rec->key;
 	if(!isShaderValid(k->shader) || k->topologyClass > 3 ||
+	   (k->dynState & 0xF) > VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ||
 	   ((k->blend>>1) & 0xF) >= nelem(blendMap) || ((k->blend>>5) & 0xF) >= nelem(blendMap))
 		return 0;
 	if(vkGlobals.vertexInputDynamic)
@@ -642,7 +673,9 @@ warmUpPipelines(PipelineRecord *recs, int32 numRecs, bool32 writeKeys)
 	int32 numMisses = 0;
 	for(int32 i = 0; i < numTodo; i++){
 		int32 r = todo[i];
-		VkResult res = createPipeline(&recs[r], VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, &pipelines[r]);
+		VkResult res = vkGlobals.cacheControl ?
+			createPipeline(&recs[r], VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, &pipelines[r]) :
+			VK_PIPELINE_COMPILE_REQUIRED;
 		if(res != VK_SUCCESS){
 			pipelines[r] = VK_NULL_HANDLE;
 			todo[numMisses++] = r;
@@ -682,6 +715,7 @@ openPipelineKeys(void)
 	want.vendorID = vkGlobals.props.vendorID;
 	want.deviceID = vkGlobals.props.deviceID;
 	want.vertexInputDynamic = !!vkGlobals.vertexInputDynamic;
+	want.extendedDynamicState = !!vkGlobals.extendedDynamicState;
 	want.recordSize = sizeof(PipelineRecord);
 
 	PipelineRecord *recs = nil;
@@ -1542,6 +1576,9 @@ flushDynamicState(void)
 		mask |= DYN_STENCIL_MASK;
 	if(o->stencilWriteMask != c->stencilWriteMask)
 		mask |= DYN_STENCIL_WRITE_MASK;
+	// the rest is the pipeline's
+	if(!vkGlobals.extendedDynamicState)
+		mask &= DYN_SHADING_RATE | DYN_STENCIL_REF | DYN_STENCIL_MASK | DYN_STENCIL_WRITE_MASK;
 	if(mask == 0)
 		return;
 	*o = *c;
@@ -1603,6 +1640,7 @@ bindPipeline(int shader)
 	if(dc->rwStateCache.blendEnable)
 		blend = 1 | dc->rwStateCache.srcblend<<1 | dc->rwStateCache.destblend<<5;
 	uint32 topo = topologyClass(dc->curDynState.topology);
+	uint32 dynState = vkGlobals.extendedDynamicState ? 0 : packDynState(&dc->curDynState);
 	// a dynamic vertex layout is set on the command buffer, not part of the pipeline
 	uint64 layoutHash = dc->curLayoutHash;
 	if(vkGlobals.vertexInputDynamic){
@@ -1615,7 +1653,7 @@ bindPipeline(int shader)
 	if(dc->boundPipeline != VK_NULL_HANDLE &&
 	   key.layoutHash == layoutHash && key.shader == shader && key.blend == blend &&
 	   key.colorFormat == dc->curColorFormat && key.depthFormat == dc->curDepthFormat &&
-	   key.samples == dc->curSamples && key.topologyClass == topo){
+	   key.samples == dc->curSamples && key.topologyClass == topo && key.dynState == dynState){
 		flushDynamicState();
 		return;
 	}
@@ -1626,6 +1664,7 @@ bindPipeline(int shader)
 	key.depthFormat = dc->curDepthFormat;
 	key.samples = dc->curSamples;
 	key.topologyClass = topo;
+	key.dynState = dynState;
 
 	VkPipeline p = getPipeline(&key);
 	if(p == VK_NULL_HANDLE)

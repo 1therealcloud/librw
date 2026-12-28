@@ -100,9 +100,14 @@ variants = [
 
 here = os.path.dirname(os.path.abspath(__file__))
 
+# for the drivers of vulkan 1.1. a discard is 1.3's demote, vkcompat.cpp makes it a kill where there's none
+DEMOTE = ["-P#extension GL_EXT_demote_to_helper_invocation : require", "-Ddiscard=demote"]
+
 def compile(name, src, defs, out):
 	spv = out + ".spv"
-	cmd = [GLSLANG, "-V", "--target-env", "vulkan1.3", "-I" + here] + defs + ["-o", spv, src]
+	cmd = [GLSLANG, "-V", "--target-env", "vulkan1.1", "-I" + here] + defs + ["-o", spv, src]
+	if src.endswith(".frag"):
+		cmd[1:1] = DEMOTE
 	subprocess.run(cmd, check=True)
 	data = open(spv, "rb").read()
 	os.remove(spv)

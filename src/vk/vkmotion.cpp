@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 #include <assert.h>
 
 #include "../rwbase.h"
@@ -235,6 +236,13 @@ static VkDescriptorPool motionPool;
 static VkDescriptorSet motionSets[VK_MAX_FRAMES];
 static VkPipelineLayout motionLayout;
 static VkPipeline motionPipelines[2];	// skinned too
+// without the extended dynamic state the topology and the strides are the pipelines'
+struct MotionVariant
+{
+	uint32 key[5];	// skinned, topology, strides
+	VkPipeline pipeline;
+};
+static std::vector<MotionVariant> motionVariants;
 static VkBuffer motionBuffer;
 static VmaAllocation motionBufferAlloc;
 static uint8 *motionData;
@@ -266,6 +274,10 @@ closeMotion(void)
 			vkDestroyPipeline(dev, motionPipelines[i], nil);
 		motionPipelines[i] = VK_NULL_HANDLE;
 	}
+	for(size_t i = 0; i < motionVariants.size(); i++)
+		if(motionVariants[i].pipeline)
+			vkDestroyPipeline(dev, motionVariants[i].pipeline, nil);
+	motionVariants.clear();
 	if(motionLayout)
 		vkDestroyPipelineLayout(dev, motionLayout, nil);
 	if(motionPool)
@@ -282,7 +294,7 @@ closeMotion(void)
 }
 
 static bool32
-makeMotionPipeline(bool32 skinned)
+makeMotionPipeline(bool32 skinned, VkPrimitiveTopology topology, const uint32 *strides, VkPipeline *pipeline)
 {
 	VkShaderModule vs, fs;
 	if(!(skinned ? createModule(motion_skin_vert_spv, sizeof(motion_skin_vert_spv), &vs) :
@@ -307,6 +319,7 @@ makeMotionPipeline(bool32 skinned)
 	VkVertexInputAttributeDescription attribs[3] = {};
 	for(int32 i = 0; i < 3; i++){
 		bindings[i].binding = i;
+		bindings[i].stride = strides ? strides[i] : 0;
 		bindings[i].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 		attribs[i].location = i;
 		attribs[i].binding = i;
@@ -318,7 +331,7 @@ makeMotionPipeline(bool32 skinned)
 	vi.vertexAttributeDescriptionCount = skinned ? 3 : 1;
 	vi.pVertexAttributeDescriptions = attribs;
 	VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
-	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	ia.topology = topology;
 	VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	vp.viewportCount = 1;
 	vp.scissorCount = 1;
@@ -336,7 +349,7 @@ makeMotionPipeline(bool32 skinned)
 	VkDynamicState dyn[4] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
 		VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE };
 	VkPipelineDynamicStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-	ds.dynamicStateCount = nelem(dyn);
+	ds.dynamicStateCount = vkGlobals.extendedDynamicState ? 4 : 2;
 	ds.pDynamicStates = dyn;
 	VkFormat format = MOTION_FORMAT;
 	VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
@@ -354,13 +367,31 @@ makeMotionPipeline(bool32 skinned)
 	gpi.pColorBlendState = &cb;
 	gpi.pDynamicState = &ds;
 	gpi.layout = motionLayout;
-	VkPipeline *pipeline = &motionPipelines[skinned ? 1 : 0];
 	VkResult res = vkCreateGraphicsPipelines(vkGlobals.device, VK_NULL_HANDLE, 1, &gpi, nil, pipeline);
 	vkDestroyShaderModule(vkGlobals.device, vs, nil);
 	vkDestroyShaderModule(vkGlobals.device, fs, nil);
 	if(res != VK_SUCCESS)
 		*pipeline = VK_NULL_HANDLE;
 	return res == VK_SUCCESS;
+}
+
+static VkPipeline
+getMotionPipeline(bool32 skinned, VkPrimitiveTopology topology, const VkDeviceSize *strides)
+{
+	if(vkGlobals.extendedDynamicState)
+		return motionPipelines[skinned ? 1 : 0];
+	MotionVariant v = {};
+	v.key[0] = skinned ? 1 : 0;
+	v.key[1] = topology;
+	for(int32 i = 0; i < (skinned ? 3 : 1); i++)
+		v.key[2+i] = (uint32)strides[i];
+	for(size_t i = 0; i < motionVariants.size(); i++)
+		if(memcmp(motionVariants[i].key, v.key, sizeof(v.key)) == 0)
+			return motionVariants[i].pipeline;
+	// one that failed isn't tried again
+	makeMotionPipeline(skinned, topology, &v.key[2], &v.pipeline);
+	motionVariants.push_back(v);
+	return v.pipeline;
 }
 
 static bool32
@@ -426,7 +457,10 @@ startMotion(void)
 		motionLayout = VK_NULL_HANDLE;
 		return 0;
 	}
-	return makeMotionPipeline(0) && makeMotionPipeline(1);
+	if(!vkGlobals.extendedDynamicState)
+		return 1;
+	return makeMotionPipeline(0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, nil, &motionPipelines[0]) &&
+		makeMotionPipeline(1, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, nil, &motionPipelines[1]);
 }
 
 static bool32
@@ -558,7 +592,7 @@ struct MotionDraw
 };
 
 static void
-drawMotion(VkCommandBuffer cmd, const MotionPass *pass, const DrawItem *item, uint32 *used, int32 *bound)
+drawMotion(VkCommandBuffer cmd, const MotionPass *pass, const DrawItem *item, uint32 *used, VkPipeline *bound)
 {
 	InstanceDataHeaderVk *header = getVkHeader(item->header);
 	const DrawMotion *last = item->last;
@@ -578,6 +612,9 @@ drawMotion(VkCommandBuffer cmd, const MotionPass *pass, const DrawItem *item, ui
 		offsets[i] = header->vbo.offset + attribs[i]->offset;
 		strides[i] = attribs[i]->stride;
 	}
+	VkPipeline pipeline = getMotionPipeline(skinned, (VkPrimitiveTopology)header->primType, strides);
+	if(pipeline == VK_NULL_HANDLE)
+		return;
 	uint32 bonesSize = skinned ? item->numBones*sizeof(Matrix) : 0;
 	uint32 size = sizeof(MotionDraw) + 2*bonesSize;
 	if(header->vbo.buffer == VK_NULL_HANDLE || header->ibo.buffer == VK_NULL_HANDLE || *used + size > MOTION_BUFFER_SIZE)
@@ -597,12 +634,15 @@ drawMotion(VkCommandBuffer cmd, const MotionPass *pass, const DrawItem *item, ui
 		memcpy(motionData + at + sizeof(d) + bonesSize, last->bones, bonesSize);
 	}
 
-	if(*bound != skinned){
-		*bound = skinned;
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, motionPipelines[skinned]);
+	if(*bound != pipeline){
+		*bound = pipeline;
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 	}
-	vkCmdSetPrimitiveTopology(cmd, (VkPrimitiveTopology)header->primType);
-	vkCmdBindVertexBuffers2(cmd, 0, numAttribs, buffers, offsets, nil, strides);
+	if(vkGlobals.extendedDynamicState){
+		vkCmdSetPrimitiveTopology(cmd, (VkPrimitiveTopology)header->primType);
+		vkCmdBindVertexBuffers2(cmd, 0, numAttribs, buffers, offsets, nil, strides);
+	}else
+		vkCmdBindVertexBuffers(cmd, 0, numAttribs, buffers, offsets);
 	vkCmdBindIndexBuffer(cmd, header->ibo.buffer, header->ibo.offset, VK_INDEX_TYPE_UINT16);
 	// optimisation: a list's meshes follow each other, they're one draw
 	if(header->primType == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
@@ -666,7 +706,7 @@ recordMotion(VkCommandBuffer cmd, const MotionPass *pass)
 		vkCmdPushConstants(cmd, motionLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
 			sizeof(pass->push), &pass->push);
 		uint32 used = 0;
-		int32 bound = -1;
+		VkPipeline bound = VK_NULL_HANDLE;
 		for(int32 i = 0; i < n; i++)
 			drawMotion(cmd, pass, motions[i], &used, &bound);
 	}

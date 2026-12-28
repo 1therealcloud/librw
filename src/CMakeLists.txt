@@ -106,6 +106,8 @@ if(LIBRW_PLATFORM_VULKAN)
             vk/vk.cpp
             vk/vkcmaa.cpp
             vk/vkcmaa.h
+            vk/vkcompat.cpp
+            vk/vkcompat.h
             vk/vktaa.cpp
             vk/vktaa.h
             vk/vkmotion.cpp
