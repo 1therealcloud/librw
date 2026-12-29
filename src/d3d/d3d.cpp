@@ -917,9 +917,11 @@ rasterToImage(Raster *raster)
 	if((raster->format & Raster::PAL4) == Raster::PAL4){
 		depth = 4;
 		pallength = 16;
+		conv = conv_8_from_8;
 	}else if((raster->format & Raster::PAL8) == Raster::PAL8){
 		depth = 8;
 		pallength = 256;
+		conv = conv_8_from_8;
 	}
 
 	uint8 *in, *out;
