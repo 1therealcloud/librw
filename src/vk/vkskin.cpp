@@ -106,6 +106,8 @@ skinInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 		// Allocate vertex buffer
 		//
 		header->vertexBuffer = rwNewT(uint8, header->totalNumVertex*stride, MEMDUR_EVENT | ID_GEOMETRY);
+		createBuffer(&getVkHeader(header)->vbo, header->totalNumVertex*stride, stride,
+			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
 	}
 
 	Skin *skin = Skin::get(geo);
@@ -187,8 +189,12 @@ skinInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 					idx[j] = maxBone;
 	}
 
-	// creates the VMA buffer on first call, re-uploads otherwise
-	uploadVertexBuffer(header, 1);
+	// the first is there at once, a draw outside the frame's list may come before the queued work
+	if(reinstance)
+		uploadVertexBuffer(header, 1);
+	else
+		uploadBuffer(&getVkHeader(header)->vbo, header->vertexBuffer,
+			header->totalNumVertex*attribs[0].stride);
 }
 
 void
