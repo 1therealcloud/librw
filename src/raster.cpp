@@ -643,6 +643,7 @@ Raster::convertTexToCurrentPlatform(rw::Raster *ras)
 		img->unpalettize();
 		newras->lock(i, Raster::LOCKWRITE|Raster::LOCKNOFETCH);
 		newras->setFromImage(img);
+		img->destroy();
 		newras->unlock(i);
 		ras->unlock(i);
 	}

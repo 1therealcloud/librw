@@ -838,6 +838,30 @@ fprintf(stderr, "%d %x\n", image->depth, format); fflush(stdout);
 	return 1;
 }
 
+static void
+conv_RGB888_from_RGB565(uint8 *out, uint8 *in)
+{
+	uint32 c = in[0] | in[1]<<8;
+	out[0] = (c>>11 & 0x1F)*255/31;
+	out[1] = (c>>5 & 0x3F)*255/63;
+	out[2] = (c & 0x1F)*255/31;
+}
+
+static void
+conv_RGBA8888_from_ARGB4444(uint8 *out, uint8 *in)
+{
+	out[0] = (in[1] & 0xF)*17;
+	out[1] = (in[0] >> 4)*17;
+	out[2] = (in[0] & 0xF)*17;
+	out[3] = (in[1] >> 4)*17;
+}
+
+static void
+conv_RGB888_from_LUM8(uint8 *out, uint8 *in)
+{
+	out[0] = out[1] = out[2] = in[0];
+}
+
 Image*
 rasterToImage(Raster *raster)
 {
@@ -906,11 +930,24 @@ rasterToImage(Raster *raster)
 		conv = conv_ARGB1555_from_RGB555;
 		break;
 
-	default:
 	case Raster::C565:
+		depth = 24;
+		conv = conv_RGB888_from_RGB565;
+		break;
 	case Raster::C4444:
+		depth = 32;
+		conv = conv_RGBA8888_from_ARGB4444;
+		break;
 	case Raster::LUM8:
+		depth = 24;
+		conv = conv_RGB888_from_LUM8;
+		break;
+
+	default:
 		RWERROR((ERR_INVRASTER));
+		// left locked its pixels are freed twice
+		if(unlock)
+			raster->unlock(0);
 		return nil;
 	}
 	int32 pallength = 0;
