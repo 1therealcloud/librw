@@ -223,7 +223,7 @@ unpackattrib(float *dst, uint8 *src, AttribDesc *a, float32 scale=1.0f)
 			if(!a->normalized)
 				dst[i] = u16src[i]/scale;
 			else
-				dst[i] = u16src[i]/65435.0f;
+				dst[i] = u16src[i]/65535.0f;
 		}
 		break;
 	}
@@ -446,16 +446,19 @@ instance(rw::ObjPipeline *rwpipe, Atomic *atomic)
 	}
 }
 
+// everything but the skin, instance data is left alone
 static void
-uninstance(rw::ObjPipeline *rwpipe, Atomic *atomic)
+unpackGeometry(Geometry *geo)
 {
-	ObjPipeline *pipe = (ObjPipeline*)rwpipe;
-	Geometry *geo = atomic->geometry;
-	if((geo->flags & Geometry::NATIVE) == 0)
-		return;
-	assert(geo->instData != nil);
-	assert(geo->instData->platform == PLATFORM_WDGL);
-	geo->numTriangles = geo->meshHeader->guessNumTriangles();
+	// guessNumTriangles() is too low when there are empty strips
+	geo->numTriangles = 0;
+	Mesh *mesh = geo->meshHeader->getMeshes();
+	for(uint32 i = 0; i < geo->meshHeader->numMeshes; i++){
+		if(mesh->numIndices >= 3)
+			geo->numTriangles += geo->meshHeader->flags == MeshHeader::TRISTRIP ?
+				mesh->numIndices-2 : mesh->numIndices/3;
+		mesh++;
+	}
 	geo->allocateData();
 
 	uint8 *p;
@@ -499,10 +502,10 @@ uninstance(rw::ObjPipeline *rwpipe, Atomic *atomic)
 			for(int32 i = 0; i < geo->numVertices; i++){
 				// TODO: this seems too complicated
 				unpackattrib(f, p, a);
-				color->red   = f[0]*255.0f;
-				color->green = f[1]*255.0f;
-				color->blue  = f[2]*255.0f;
-				color->alpha = f[3]*255.0f;
+				color->red   = f[0]*255.0f + 0.5f;
+				color->green = f[1]*255.0f + 0.5f;
+				color->blue  = f[2]*255.0f + 0.5f;
+				color->alpha = f[3]*255.0f + 0.5f;
 				color++;
 				p += a->stride;
 			}
@@ -510,12 +513,48 @@ uninstance(rw::ObjPipeline *rwpipe, Atomic *atomic)
 		}
 	}
 
-	if(pipe->uninstanceCB)
-		pipe->uninstanceCB(geo);
+	// only one set is ever stored
+	for(int32 i = 1; i < geo->numTexCoordSets; i++)
+		memcpy(geo->texCoords[i], geo->texCoords[0], geo->numVertices*sizeof(TexCoords));
 
 	geo->generateTriangles();
-
 	geo->flags &= ~Geometry::NATIVE;
+}
+
+static void
+uninstance(rw::ObjPipeline *rwpipe, Atomic *atomic)
+{
+	ObjPipeline *pipe = (ObjPipeline*)rwpipe;
+	Geometry *geo = atomic->geometry;
+	if((geo->flags & Geometry::NATIVE) == 0)
+		return;
+	assert(geo->instData != nil);
+	assert(geo->instData->platform == PLATFORM_WDGL);
+	unpackGeometry(geo);
+	if(pipe->uninstanceCB)
+		pipe->uninstanceCB(geo);
+	destroyNativeData(geo, 0, 0);
+}
+
+// Other platforms can't render this, make it a normal geometry while reading.
+// Plugins that come after the native data see the unpacked vertices already,
+// the instance data has to stay until the skin is read
+void
+unpackNativeData(Geometry *geo)
+{
+	if(geo->flags & Geometry::NATIVE && geo->meshHeader)
+		unpackGeometry(geo);
+}
+
+void
+finishNativeData(void *object, int32, int32)
+{
+	Geometry *geo = (Geometry*)object;
+	if(platform == PLATFORM_WDGL || geo->instData == nil ||
+	   geo->instData->platform != PLATFORM_WDGL)
+		return;
+	if(skinGlobals.geoOffset > 0)
+		skinUninstanceCB(geo);
 	destroyNativeData(geo, 0, 0);
 }
 

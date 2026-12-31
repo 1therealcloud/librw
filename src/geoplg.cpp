@@ -289,6 +289,8 @@ readNativeData(Stream *stream, int32 len, void *object, int32 o, int32 s)
 	}else{
 		stream->seek(-12);
 		wdgl::readNativeData(stream, len, object, o, s);
+		if(rw::platform != PLATFORM_WDGL)
+			wdgl::unpackNativeData((Geometry*)object);
 	}
 	return stream;
 }
@@ -340,6 +342,7 @@ registerNativeDataPlugin(void)
 	                               readNativeData,
 	                               writeNativeData,
 	                               getSizeNativeData);
+	Geometry::setStreamAlwaysCallback(ID_NATIVEDATA, wdgl::finishNativeData);
 }
 
 }

@@ -43,6 +43,9 @@ Stream *readNativeData(Stream *stream, int32 len, void *object, int32, int32);
 Stream *writeNativeData(Stream *stream, int32 len, void *object, int32, int32);
 int32 getSizeNativeData(void *object, int32, int32);
 void registerNativeDataPlugin(void);
+void unpackNativeData(Geometry *geo);
+void finishNativeData(void *object, int32, int32);
+void skinUninstanceCB(Geometry *geo);
 
 void printPipeinfo(Atomic *a);
 
