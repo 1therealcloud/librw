@@ -940,6 +940,22 @@ static bool32 presentStale;	// swapchain has to be made again
 static VkResult acquireResult;
 static VkResult presentResult;
 static uint32 acquiredIndex;
+// the window has another surface now or none, android takes it from an app in the background
+static std::atomic<bool> surfaceLost;
+
+// the swapchain has to be made again after this
+static bool32
+isStaleResult(VkResult res)
+{
+	if(res == VK_ERROR_SURFACE_LOST_KHR)
+		surfaceLost = true;
+#ifndef __ANDROID__
+	// android's compositor turns the image to the display's orientation, that's always suboptimal there
+	if(res == VK_SUBOPTIMAL_KHR)
+		return 1;
+#endif
+	return res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_ERROR_SURFACE_LOST_KHR;
+}
 
 static VkResult
 queueSubmit(const VkSubmitInfo2 *si, VkFence fence)
@@ -1026,7 +1042,7 @@ presentMain(void)
 			res = vkQueuePresentKHR(vkGlobals.queue, &pi);
 		}
 		setLatencyMarker(VK_LATENCY_MARKER_PRESENT_END_NV, job.presentId);
-		bool32 stale = res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR;
+		bool32 stale = isStaleResult(res);
 
 		// after the present: until then this frame's image is still acquired too, the acquire waited for the
 		// display with few images. a stale swapchain is made again before the next frame anyway
@@ -1048,7 +1064,7 @@ presentMain(void)
 		}
 		if(stale)
 			presentStale = 1;
-		else if(res != VK_SUCCESS)
+		else if(res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 			presentResult = res;
 		presentBusy = 0;
 		presentCond.notify_all();
@@ -1083,7 +1099,7 @@ takeAcquired(void)
 		vkGlobals.imageIndex = acquiredIndex;
 		return 1;
 	}
-	if(res != VK_ERROR_OUT_OF_DATE_KHR)
+	if(!isStaleResult(res))
 		checkResult(res, "vkAcquireNextImageKHR");
 	return 0;
 }
@@ -1259,7 +1275,7 @@ createSwapchain(void)
 	// the gamma curve's input
 	VkSurfaceCapabilitiesKHR caps;
 	if(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGlobals.physDevice, vkGlobals.surface, &caps) != VK_SUCCESS)
-		caps.supportedUsageFlags = 0;
+		caps = {};
 	bool32 localRead = vkGlobals.localRead && (caps.supportedUsageFlags & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
 	if(localRead)
 		usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
@@ -1284,6 +1300,12 @@ createSwapchain(void)
 	if(fullScreenExclusiveControl)
 		builder.add_pNext(&fse);
 #endif
+#ifdef __ANDROID__
+	if(caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+		builder.set_pre_transform_flags(VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
+	if(!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))
+		builder.set_composite_alpha_flags(VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR);
+#endif
 	// reflex works only on swapchains made for it
 	VkSwapchainLatencyCreateInfoNV lci = { VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV };
 	lci.latencyModeEnable = VK_TRUE;
@@ -1293,6 +1315,7 @@ createSwapchain(void)
 	builder.add_fallback_present_mode(VK_PRESENT_MODE_FIFO_KHR);
 	auto ret = builder.build();
 	if(!ret){
+		isStaleResult(ret.vk_result());
 		RWERROR((ERR_GENERAL, ret.error().message().c_str()));
 		return 0;
 	}
@@ -1512,9 +1535,20 @@ static void
 getSurfaceSize(int *w, int *h)
 {
 	ZoneScopedN("vk getSurfaceSize");
+#ifdef __ANDROID__
+	if(SDL_GetWindowFlags(vkGlobals.window) & SDL_WINDOW_MINIMIZED)
+		surfaceLost = true;
+#endif
 	VkSurfaceCapabilitiesKHR caps;
-	if(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGlobals.physDevice, vkGlobals.surface, &caps) == VK_SUCCESS &&
-	   caps.currentExtent.width != 0xFFFFFFFF){
+	VkResult res = VK_ERROR_SURFACE_LOST_KHR;
+	if(!surfaceLost)
+		res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGlobals.physDevice, vkGlobals.surface, &caps);
+	if(res == VK_ERROR_SURFACE_LOST_KHR){
+		surfaceLost = true;
+		*w = *h = 0;
+		return;
+	}
+	if(res == VK_SUCCESS && caps.currentExtent.width != 0xFFFFFFFF){
 		*w = caps.currentExtent.width;
 		*h = caps.currentExtent.height;
 		return;
@@ -1544,6 +1578,27 @@ setMinimized(bool32 minimized)
 		destroyStandin();
 		vkGlobals.minimized = 0;
 	}
+}
+
+// nothing is presented or acquired while minimized, so the old one can go
+static void
+recreateSurface(void)
+{
+	// sdl has no native window for the surface until the app is back
+	if(SDL_GetWindowFlags(vkGlobals.window) & SDL_WINDOW_MINIMIZED)
+		return;
+	std::lock_guard<std::recursive_mutex> l(swapchainLock);
+	deviceWaitIdle();
+	if(vkGlobals.swapchain){
+		destroySwapchainResources();
+		vkDestroySwapchainKHR(vkGlobals.device, vkGlobals.swapchain, nil);
+		vkGlobals.swapchain = VK_NULL_HANDLE;
+	}
+	if(vkGlobals.surface)
+		vkDestroySurfaceKHR(vkGlobals.instance, vkGlobals.surface, nil);
+	vkGlobals.surface = VK_NULL_HANDLE;
+	if(SDL_Vulkan_CreateSurface(vkGlobals.window, vkGlobals.instance, nil, &vkGlobals.surface))
+		surfaceLost = false;
 }
 
 // returns 0 if the window has no pixels, nothing to present to then
@@ -1647,6 +1702,8 @@ beginFrame(void)
 	if(presentRes != VK_SUCCESS)
 		checkResult(presentRes, "vkQueuePresentKHR");
 
+	if(surfaceLost && vkGlobals.minimized)
+		recreateSurface();
 	int w, h;
 	getSurfaceSize(&w, &h);
 	if(w == 0 || h == 0 || vkGlobals.minimized || stale ||
@@ -1670,7 +1727,9 @@ beginFrame(void)
 		else{
 			if(vkGlobals.minimized)
 				setMinimized(0);
-			recreateSwapchain();
+			// gone again since the size was asked for
+			if(!recreateSwapchain() && surfaceLost)
+				setMinimized(1);
 		}
 	}
 	updateMsaa();
@@ -1695,7 +1754,7 @@ beginFrame(void)
 			f->acquireSem, VK_NULL_HANDLE, &vkGlobals.imageIndex);
 		if(res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR)
 			break;
-		if(res == VK_ERROR_OUT_OF_DATE_KHR){
+		if(isStaleResult(res)){
 			if(!recreateSwapchain()){
 				setMinimized(1);
 				// no stand-in either, skip the frame
@@ -2514,8 +2573,11 @@ addVideoMode(const SDL_DisplayMode *mode)
 	int i;
 
 	// deviation: only the 32 bit modes, one per resolution whatever the format
+#ifndef __ANDROID__
+	// sdl says rgb565 there whatever the display is
 	if(SDL_BITSPERPIXEL(mode->format) <= 16)
 		return;
+#endif
 
 	for(i = 1; i < vkGlobals.numModes; i++){
 		if(vkGlobals.modes[i].mode.w == mode->w &&
@@ -2562,6 +2624,9 @@ makeVideoModeList(SDL_DisplayID displayIndex, SDL_DisplayID *displays)
 		addVideoMode(currentMode);
 
 	for(i = 0; i < vkGlobals.numModes; i++){
+#ifdef __ANDROID__
+		vkGlobals.modes[i].mode.format = SDL_PIXELFORMAT_RGBA32;
+#endif
 		depth = SDL_BITSPERPIXEL(vkGlobals.modes[i].mode.format);
 		// set depth to power of two
 		for(vkGlobals.modes[i].depth = 1; vkGlobals.modes[i].depth < depth; vkGlobals.modes[i].depth <<= 1);
@@ -3124,6 +3189,7 @@ stopVulkan(void)
 	destroyStandin();
 	destroyMsaa();
 	vkGlobals.minimized = 0;
+	surfaceLost = false;
 	destroyUploads();
 	for(i = 0; i < vkGlobals.numFrames; i++){
 		VkFrame *f = &vkGlobals.frames[i];
