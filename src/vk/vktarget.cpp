@@ -366,6 +366,23 @@ queueImageBarrier(VkImage image, VkImageAspectFlags aspect, VkImageLayout oldLay
 	streamBarrier(&b);
 }
 
+#ifdef __ANDROID__
+static void
+recordColorResolve(VkCommandBuffer cmd, const void *data)
+{
+	const VkImage *images = (const VkImage*)data;
+	VkImageResolve region = {};
+	region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.srcSubresource.layerCount = 1;
+	region.dstSubresource = region.srcSubresource;
+	region.extent.width = vkGlobals.msaaExtent.width;
+	region.extent.height = vkGlobals.msaaExtent.height;
+	region.extent.depth = 1;
+	vkCmdResolveImage(cmd, images[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		images[1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+}
+#endif
+
 void
 resolveColor(void)
 {
@@ -374,6 +391,29 @@ resolveColor(void)
 	endRendering();
 	colorDirty = false;
 	VkImageLayout *l = getSwapchainLayout();
+#ifdef __ANDROID__
+	// adreno's driver drops a pass without draws, its resolve too
+	VkImage images[2] = { vkGlobals.msaaColor, getSwapchainImage() };
+	const VkPipelineStageFlags2 output = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	const VkAccessFlags2 attachment = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	queueImageBarrier(images[0], VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		output, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_RESOLVE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+	// all of it is written
+	queueImageBarrier(images[1], VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_RESOLVE_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+	streamCall(recordColorResolve, images, sizeof(images));
+	queueImageBarrier(images[0], VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_RESOLVE_BIT, VK_ACCESS_2_NONE, output, attachment);
+	queueImageBarrier(images[1], VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_RESOLVE_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, output, attachment);
+	*l = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+#else
 	queueTransitionImage(getSwapchainImage(), VK_IMAGE_ASPECT_COLOR_BIT, *l, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	*l = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	const VkAccessFlags2 access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
@@ -398,6 +438,7 @@ resolveColor(void)
 	info.pColorAttachments = &color;
 	streamBeginRendering(&info);
 	streamEndRendering();
+#endif
 }
 
 // the farthest sample of the multisampled depth into the z raster, left readable. nothing else has a use for the
