@@ -8,7 +8,7 @@
 layout(location = 0) in vec3 in_pos;
 #ifdef SKIN
 layout(location = 1) in vec4 in_weights;
-layout(location = 2) in vec4 in_indices;
+layout(location = 2) in uvec4 in_indices;
 #endif
 
 // each draw's: its clip matrix, the last frame's, where its bones and the last frame's start. then the bones
@@ -25,7 +25,7 @@ Skin(uint bones)
 {
 	vec3 p = vec3(0.0);
 	for(int i = 0; i < 4; i++){
-		uint b = bones + uint(in_indices[i])*4;
+		uint b = bones + in_indices[i]*4;
 		p += (u_data[b].xyz*in_pos.x + u_data[b+1].xyz*in_pos.y + u_data[b+2].xyz*in_pos.z + u_data[b+3].xyz)*in_weights[i];
 	}
 	return p;

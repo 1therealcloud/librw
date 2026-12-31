@@ -87,9 +87,9 @@ skinInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 		stride += 16;
 		a++;
 
-		// Indices, read as float vec4 like gl3
+		// Indices, not float ones like gl3, phones have no scaled formats
 		a->index = ATTRIB_INDICES;
-		a->format = VK_FORMAT_R8G8B8A8_USCALED;
+		a->format = VK_FORMAT_R8G8B8A8_UINT;
 		a->offset = stride;
 		stride += 4;
 		a++;

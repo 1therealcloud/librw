@@ -1452,7 +1452,7 @@ setVertexLayout(const VkVertexInputBindingDescription *bindings, int numBindings
 			VkVertexInputAttributeDescription *a = &dc->curAttribs[dc->curNumAttribs++];
 			a->location = loc;
 			a->binding = ZERO_BINDING;
-			a->format = VK_FORMAT_R32G32B32A32_SFLOAT;
+			a->format = loc == ATTRIB_INDICES ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R32G32B32A32_SFLOAT;
 			a->offset = 0;
 		}
 	}

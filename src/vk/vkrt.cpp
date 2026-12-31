@@ -1089,7 +1089,7 @@ createSkin(InstanceDataHeader *header)
 	skin->rtSerial = getVkHeader(header)->rtSerial;
 	AttribDesc *weights = findAttrib(header, ATTRIB_WEIGHTS);
 	AttribDesc *indices = findAttrib(header, ATTRIB_INDICES);
-	if(weights->format != VK_FORMAT_R32G32B32A32_SFLOAT || indices->format != VK_FORMAT_R8G8B8A8_USCALED)
+	if(weights->format != VK_FORMAT_R32G32B32A32_SFLOAT || indices->format != VK_FORMAT_R8G8B8A8_UINT)
 		return skin;
 	skin->weightOffset = weights->offset/4;
 	skin->indexOffset = indices->offset/4;

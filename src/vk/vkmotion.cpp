@@ -314,7 +314,7 @@ makeMotionPipeline(bool32 skinned, VkPrimitiveTopology topology, const uint32 *s
 	stages[1].module = fs;
 	stages[1].pName = "main";
 	// a binding for each attribute, the same buffer from where it starts
-	static const VkFormat formats[3] = { VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8B8A8_USCALED };
+	static const VkFormat formats[3] = { VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8B8A8_UINT };
 	VkVertexInputBindingDescription bindings[3] = {};
 	VkVertexInputAttributeDescription attribs[3] = {};
 	for(int32 i = 0; i < 3; i++){
@@ -600,7 +600,7 @@ drawMotion(VkCommandBuffer cmd, const MotionPass *pass, const DrawItem *item, ui
 	const AttribDesc *attribs[3] = { findAttrib(header, ATTRIB_POS, VK_FORMAT_R32G32B32_SFLOAT), nil, nil };
 	if(skinned){
 		attribs[1] = findAttrib(header, ATTRIB_WEIGHTS, VK_FORMAT_R32G32B32A32_SFLOAT);
-		attribs[2] = findAttrib(header, ATTRIB_INDICES, VK_FORMAT_R8G8B8A8_USCALED);
+		attribs[2] = findAttrib(header, ATTRIB_INDICES, VK_FORMAT_R8G8B8A8_UINT);
 	}
 	int32 numAttribs = skinned ? 3 : 1;
 	VkBuffer buffers[3];

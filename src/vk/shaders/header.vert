@@ -16,7 +16,7 @@
 layout(location = ATTRIB_NORMAL)	in vec3 in_normal;
 layout(location = ATTRIB_COLOR)	in vec4 in_color;
 layout(location = ATTRIB_WEIGHTS)	in vec4 in_weights;
-layout(location = ATTRIB_INDICES)	in vec4 in_indices;
+layout(location = ATTRIB_INDICES)	in uvec4 in_indices;
 layout(location = ATTRIB_TEXCOORDS0)	in vec2 in_tex0;
 layout(location = ATTRIB_TEXCOORDS1)	in vec2 in_tex1;
 
