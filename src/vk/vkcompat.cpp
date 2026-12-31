@@ -407,7 +407,7 @@ createImageView(VkDevice device, const VkImageViewCreateInfo *info, const VkAllo
 {
 	VkResult res = realCreateImageView(device, info, cb, view);
 	// compressed ones aren't drawn to
-	if(res != VK_SUCCESS || (info->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && info->format <= VK_FORMAT_BC7_SRGB_BLOCK))
+	if(res != VK_SUCCESS || (info->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && info->format <= VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK))
 		return res;
 	bool32 msaa = info->image == vkGlobals.msaaColor || info->image == vkGlobals.msaaDepth;
 	compatAddView(*view, info->format, msaa ? (VkSampleCountFlagBits)vkGlobals.msaaSamples : VK_SAMPLE_COUNT_1_BIT);

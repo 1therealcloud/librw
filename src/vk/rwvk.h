@@ -30,6 +30,7 @@ extern Device renderdevice;
 struct VkCaps
 {
 	bool32 dxtSupported;
+	bool32 etcSupported;
 	float maxAnisotropy;
 };
 extern VkCaps vkCaps;
@@ -383,6 +384,8 @@ void restoreDepth(void);
 void *destroyNativeData(void *object, int32, int32);
 
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
+// etc1 or etc2 rgb8, opaque. only where vkCaps.etcSupported
+void allocateETC(Raster *raster, int32 numLevels);
 bool32 rasterHasAlpha(Raster *raster);
 // shades 2x2 pixels at once, for what's smooth over the screen. ignored where the device can't
 void setCoarseShading(bool32 coarse);

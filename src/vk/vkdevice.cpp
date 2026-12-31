@@ -2943,6 +2943,13 @@ startVulkan(void)
 		phys.enable_features_if_present(f10);
 	}
 	vkCaps.dxtSupported = avail.textureCompressionBC;
+	// phones have it in place of bc
+	if(avail.textureCompressionETC2){
+		VkPhysicalDeviceFeatures ef = {};
+		ef.textureCompressionETC2 = VK_TRUE;
+		phys.enable_features_if_present(ef);
+	}
+	vkCaps.etcSupported = avail.textureCompressionETC2;
 	// the curved triangles where we have it
 	vkGlobals.tessellation = 0;
 	if(avail.tessellationShader){

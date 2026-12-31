@@ -351,7 +351,7 @@ getLevelSize(Raster *raster, int32 level)
 
 	// whole 4x4 blocks, the size needn't be a multiple of 4
 	if(natras->isCompressed)
-		return (w+3)/4 * ((h+3)/4) * (natras->dxt == 1 ? 8 : 16);
+		return (w+3)/4 * ((h+3)/4) * (natras->dxt <= 1 ? 8 : 16);
 
 	// halving the stride is wrong for odd widths
 	int s = level > 0 ? w*natras->bpp : raster->originalStride;
@@ -589,6 +589,37 @@ allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha)
 	if(raster->format & Raster::MIPMAP)
 		natras->numLevels = numLevels;
 	// can't blit compressed images, so no autogen
+	natras->autogenMipmap = 0;
+	natras->numMips = natras->numLevels;
+
+	raster->originalStride = raster->stride;
+
+	if(createImage(raster, VK_IMAGE_USAGE_SAMPLED_BIT |
+	               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+		raster->flags &= ~Raster::DONTALLOCATE;
+#endif
+}
+
+void
+allocateETC(Raster *raster, int32 numLevels)
+{
+#ifdef RW_VULKAN
+	assert(raster->type == Raster::TEXTURE);
+
+	VkRaster *natras = GETVKRASTEREXT(raster);
+	// etc1's blocks are valid etc2 ones
+	natras->format = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+	// 4x4 in 8 bytes, as dxt1
+	raster->stride = raster->width/2;
+	natras->dxt = 0;
+	natras->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+	natras->hasAlpha = 0;
+	natras->bpp = 2;
+	raster->depth = 16;
+
+	natras->isCompressed = 1;
+	if(raster->format & Raster::MIPMAP)
+		natras->numLevels = numLevels;
 	natras->autogenMipmap = 0;
 	natras->numMips = natras->numLevels;
 
@@ -1046,6 +1077,11 @@ rasterToImage(Raster *raster)
 	Image *image;
 
 	VkRaster *natras = GETVKRASTEREXT(raster);
+	// no decoder for etc
+	if(natras->isCompressed && natras->dxt == 0){
+		RWERROR((ERR_INVRASTER));
+		return nil;
+	}
 	if(natras->isCompressed){
 		bool unlock = false;
 		if(raster->pixels == nil){
