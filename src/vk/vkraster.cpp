@@ -1097,6 +1097,16 @@ rasterToImage(Raster *raster)
 			image->removeMask();
 		image->width = raster->width;
 		image->height = raster->height;
+		// the raster has the last row first
+		for(int32 y = 0; y < image->height/2; y++){
+			uint8 *a = image->pixels + y*image->stride;
+			uint8 *b = image->pixels + (image->height-1-y)*image->stride;
+			for(int32 x = 0; x < image->stride; x++){
+				uint8 tmp = a[x];
+				a[x] = b[x];
+				b[x] = tmp;
+			}
+		}
 		if(unlock)
 			raster->unlock(0);
 		return image;
