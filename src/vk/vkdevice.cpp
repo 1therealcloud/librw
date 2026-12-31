@@ -1580,12 +1580,24 @@ setMinimized(bool32 minimized)
 	}
 }
 
+// sdl has no native window for the surface until the app is back, the driver crashes without it
+static bool32
+hasNativeWindow(void)
+{
+#ifdef __ANDROID__
+	if(SDL_GetWindowFlags(vkGlobals.window) & SDL_WINDOW_MINIMIZED)
+		return 0;
+	// it learns that the app was left only from the events, nobody takes them while the game loads
+	SDL_PumpEvents();
+#endif
+	return !(SDL_GetWindowFlags(vkGlobals.window) & SDL_WINDOW_MINIMIZED);
+}
+
 // nothing is presented or acquired while minimized, so the old one can go
 static void
 recreateSurface(void)
 {
-	// sdl has no native window for the surface until the app is back
-	if(SDL_GetWindowFlags(vkGlobals.window) & SDL_WINDOW_MINIMIZED)
+	if(!hasNativeWindow())
 		return;
 	std::lock_guard<std::recursive_mutex> l(swapchainLock);
 	deviceWaitIdle();
@@ -1599,6 +1611,54 @@ recreateSurface(void)
 	vkGlobals.surface = VK_NULL_HANDLE;
 	if(SDL_Vulkan_CreateSurface(vkGlobals.window, vkGlobals.instance, nil, &vkGlobals.surface))
 		surfaceLost = false;
+}
+
+#ifdef __ANDROID__
+// started behind the lock screen or left while starting: there's no surface until the app is back.
+// the driver has no error of its own for that, in the foreground it's a failure after a few seconds.
+// returns 0 if the app is closed instead
+static bool32
+waitForSurface(int *tries)
+{
+	do{
+		SDL_Delay(50);
+		SDL_PumpEvents();
+		if(SDL_HasEvent(SDL_EVENT_QUIT))
+			return 0;
+	}while(SDL_GetWindowFlags(vkGlobals.window) & SDL_WINDOW_MINIMIZED);
+	return ++*tries < 60;
+}
+#endif
+
+static bool32
+createFirstSurface(void)
+{
+#ifdef __ANDROID__
+	int tries = 0;
+	while(!hasNativeWindow() ||
+	      !SDL_Vulkan_CreateSurface(vkGlobals.window, vkGlobals.instance, nil, &vkGlobals.surface))
+		if(!waitForSurface(&tries))
+			return 0;
+	return 1;
+#else
+	return SDL_Vulkan_CreateSurface(vkGlobals.window, vkGlobals.instance, nil, &vkGlobals.surface);
+#endif
+}
+
+static bool32
+createFirstSwapchain(void)
+{
+#ifdef __ANDROID__
+	int tries = 0;
+	while(vkGlobals.surface == VK_NULL_HANDLE || !createSwapchain()){
+		if(!waitForSurface(&tries))
+			return 0;
+		recreateSurface();
+	}
+	return 1;
+#else
+	return createSwapchain();
+#endif
 }
 
 // returns 0 if the window has no pixels, nothing to present to then
@@ -2909,7 +2969,7 @@ startVulkan(void)
 	vkGlobals.messenger = inst.debug_messenger;
 	volkLoadInstance(vkGlobals.instance);
 
-	if(!SDL_Vulkan_CreateSurface(vkGlobals.window, vkGlobals.instance, nil, &vkGlobals.surface)){
+	if(!createFirstSurface()){
 		RWERROR((ERR_GENERAL, SDL_GetError()));
 		return 0;
 	}
@@ -3173,7 +3233,7 @@ startVulkan(void)
 	// optimisation: the present mode of a show without FLIPWAITVSYNCH, as the game asks for, a first show that
 	// differs makes the swapchain again
 	vkGlobals.vsync = 0;
-	if(!createSwapchain())
+	if(!createFirstSwapchain())
 		return 0;
 	startPresentThread();
 	openStream();
