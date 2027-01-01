@@ -36,6 +36,9 @@
 #include "vkcompat.h"
 #include <tracy/Tracy.hpp>
 #include <SDL3/SDL_vulkan.h>
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#endif
 #include <VkBootstrap.h>
 #ifdef _WIN32
 // VK_EXT_full_screen_exclusive's types are windows' (none of its functions are called)
@@ -1261,11 +1264,45 @@ getSwapchainFormatName(void)
 	}
 }
 
+static float32 surfaceScale = 1.0f;
+
+void
+setSurfaceScale(float32 scale)
+{
+	surfaceScale = scale;
+}
+
+void
+scaleToSurface(int32 *w, int32 *h)
+{
+#ifdef __ANDROID__
+	if(surfaceScale < 1.0f && *w > 0 && *h > 0){
+		*w = std::max((int32)(*w*surfaceScale + 2.0f) & ~3, 4);
+		*h = std::max((int32)(*h*surfaceScale + 2.0f) & ~3, 4);
+	}
+#endif
+}
+
+#ifdef __ANDROID__
+// what the surface was last asked to have
+static int32 askedWidth, askedHeight;
+#endif
+
 static bool32
 createSwapchain(void)
 {
 	int w, h;
 	SDL_GetWindowSizeInPixels(vkGlobals.window, &w, &h);
+#ifdef __ANDROID__
+	scaleToSurface(&w, &h);
+	ANativeWindow *native = (ANativeWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(vkGlobals.window),
+		SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nil);
+	// the surface's current extent follows it
+	if(native && w > 0 && h > 0)
+		ANativeWindow_setBuffersGeometry(native, w, h, 0);
+	askedWidth = w;
+	askedHeight = h;
+#endif
 
 	vkb::SwapchainBuilder builder(vkGlobals.physDevice, vkGlobals.device, vkGlobals.surface,
 		vkGlobals.queueFamily, vkGlobals.queueFamily);
@@ -1551,6 +1588,16 @@ getSurfaceSize(int *w, int *h)
 	if(res == VK_SUCCESS && caps.currentExtent.width != 0xFFFFFFFF){
 		*w = caps.currentExtent.width;
 		*h = caps.currentExtent.height;
+#ifdef __ANDROID__
+		// it stays what the last swapchain asked for
+		int ww, wh;
+		SDL_GetWindowSizeInPixels(vkGlobals.window, &ww, &wh);
+		scaleToSurface(&ww, &wh);
+		if(*w > 0 && *h > 0 && ww > 0 && wh > 0 && (ww != askedWidth || wh != askedHeight)){
+			*w = ww;
+			*h = wh;
+		}
+#endif
 		return;
 	}
 	SDL_GetWindowSizeInPixels(vkGlobals.window, w, h);
@@ -1734,6 +1781,14 @@ getPresentModeName(void)
 // frames between vma's budget fetches
 static const uint32 budgetFrames = 64;
 
+// optimisation: without the local read the frame is drawn into an image of its own, the gamma curve puts it into the
+// swapchain's. that's no copy and one pass less, a lot on tiled gpus
+static bool32 gammaIndirect;
+static VkImage gammaImage;
+static VkImageView gammaView;
+static VkImageLayout gammaImageLayout;
+static bool32 wantsGammaImage(void);
+
 void
 beginFrame(void)
 {
@@ -1848,6 +1903,7 @@ beginFrame(void)
 		TracyVkCollect(tracyCtx, f->cmd);
 	}
 
+	gammaIndirect = wantsGammaImage();
 	// contents of the last frame are not kept, as with a flip swap effect
 	*getSwapchainLayout() = VK_IMAGE_LAYOUT_UNDEFINED;
 	// nothing was acquired while minimized
@@ -1859,18 +1915,24 @@ beginFrame(void)
 VkImage
 getSwapchainImage(void)
 {
+	if(gammaIndirect)
+		return gammaImage;
 	return vkGlobals.minimized ? vkGlobals.standinImage : vkGlobals.images[vkGlobals.imageIndex];
 }
 
 VkImageView
 getSwapchainView(void)
 {
+	if(gammaIndirect)
+		return gammaView;
 	return vkGlobals.minimized ? vkGlobals.standinView : vkGlobals.imageViews[vkGlobals.imageIndex];
 }
 
 VkImageLayout*
 getSwapchainLayout(void)
 {
+	if(gammaIndirect)
+		return &gammaImageLayout;
 	return vkGlobals.minimized ? &vkGlobals.standinLayout : &vkGlobals.imageLayouts[vkGlobals.imageIndex];
 }
 
@@ -1928,11 +1990,8 @@ static VkDescriptorPool gammaPool;
 static VkDescriptorSet gammaSet;
 // made at the first use, dropped with the swapchain
 static VkPipeline gammaPipeline;
-static VkImage gammaImage;
 static VmaAllocation gammaAlloc;
-static VkImageView gammaView;
-static VkImageLayout gammaImageLayout;
-// optimisation: with local read the swapchain image is read where it's drawn, no copy. a set for each image
+// optimisation: with local read the swapchain image is read where it's drawn. a set for each image
 #include "shaders/spv/gamma_local_frag.spv.inc"
 static VkDescriptorSetLayout gammaLocalSetLayout;
 static VkPipelineLayout gammaLocalLayout;
@@ -2000,6 +2059,7 @@ destroyGammaTarget(void)
 	gammaPipeline = VK_NULL_HANDLE;
 	gammaView = VK_NULL_HANDLE;
 	gammaImage = VK_NULL_HANDLE;
+	gammaIndirect = 0;
 	gammaAlloc = nil;
 
 	if(gammaLocalPipeline)
@@ -2135,7 +2195,7 @@ createGammaLocal(void)
 	return 1;
 }
 
-// copy of the swapchain image
+// drawn to in place of the swapchain image
 static bool32
 createGammaTarget(void)
 {
@@ -2149,7 +2209,8 @@ createGammaTarget(void)
 	ici.arrayLayers = 1;
 	ici.samples = VK_SAMPLE_COUNT_1_BIT;
 	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-	ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+		VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	VmaAllocationCreateInfo aci = {};
 	aci.usage = VMA_MEMORY_USAGE_AUTO;
 	aci.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
@@ -2186,96 +2247,14 @@ createGammaTarget(void)
 	return 1;
 }
 
-// without the local read: the swapchain image is drawn over with the curve of its copy
-static void
-applyGammaCopy(VkCommandBuffer cmd)
+// for the frame that begins
+static bool32
+wantsGammaImage(void)
 {
-	VkImage image = vkGlobals.images[vkGlobals.imageIndex];
-	VkImageLayout *layout = &vkGlobals.imageLayouts[vkGlobals.imageIndex];
 	// optimisation: the curve is the identity
-	if(gammaExponent == 1.0f || *layout == VK_IMAGE_LAYOUT_UNDEFINED)
-		return;
-	if(gammaImage == VK_NULL_HANDLE && !createGammaTarget())
-		return;
-
-	transitionImage(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, *layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-	transitionImage(cmd, gammaImage, VK_IMAGE_ASPECT_COLOR_BIT, gammaImageLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-	VkImageCopy copy = {};
-	copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	copy.srcSubresource.layerCount = 1;
-	copy.dstSubresource = copy.srcSubresource;
-	copy.extent.width = vkGlobals.extent.width;
-	copy.extent.height = vkGlobals.extent.height;
-	copy.extent.depth = 1;
-	vkCmdCopyImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		gammaImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-	transitionImage(cmd, gammaImage, VK_IMAGE_ASPECT_COLOR_BIT,
-		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-	gammaImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	transitionImage(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT,
-		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	*layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-	color.imageView = vkGlobals.imageViews[vkGlobals.imageIndex];
-	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
-	info.renderArea.extent = vkGlobals.extent;
-	info.layerCount = 1;
-	info.colorAttachmentCount = 1;
-	info.pColorAttachments = &color;
-	vkCmdBeginRendering(cmd, &info);
-	VkViewport vp = { 0.0f, 0.0f, (float)vkGlobals.extent.width, (float)vkGlobals.extent.height, 0.0f, 1.0f };
-	VkRect2D scissor = { { 0, 0 }, vkGlobals.extent };
-	vkCmdSetViewport(cmd, 0, 1, &vp);
-	vkCmdSetScissor(cmd, 0, 1, &scissor);
-	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gammaPipeline);
-	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gammaLayout, 0, 1, &gammaSet, 0, nil);
-	vkCmdPushConstants(cmd, gammaLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float32), &gammaExponent);
-	vkCmdDraw(cmd, 3, 1, 0, 0);
-	vkCmdEndRendering(cmd);
-}
-
-// the last thing in the frame, the curve over the swapchain image
-static void
-applyGamma(VkCommandBuffer cmd)
-{
-	uint32 i = vkGlobals.imageIndex;
-	VkImageLayout *layout = &vkGlobals.imageLayouts[i];
-	if(!vkGlobals.swapchainLocalRead){
-		applyGammaCopy(cmd);
-		return;
-	}
-	if(gammaExponent == 1.0f || *layout == VK_IMAGE_LAYOUT_UNDEFINED)
-		return;
-	if(gammaLocalPipeline == VK_NULL_HANDLE && !createGammaLocal())
-		return;
-
-	transitionImage(cmd, vkGlobals.images[i], VK_IMAGE_ASPECT_COLOR_BIT, *layout, VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR);
-	*layout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
-
-	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-	color.imageView = vkGlobals.imageViews[i];
-	color.imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
-	color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
-	info.renderArea.extent = vkGlobals.extent;
-	info.layerCount = 1;
-	info.colorAttachmentCount = 1;
-	info.pColorAttachments = &color;
-	vkCmdBeginRendering(cmd, &info);
-	VkViewport vp = { 0.0f, 0.0f, (float)vkGlobals.extent.width, (float)vkGlobals.extent.height, 0.0f, 1.0f };
-	VkRect2D scissor = { { 0, 0 }, vkGlobals.extent };
-	vkCmdSetViewport(cmd, 0, 1, &vp);
-	vkCmdSetScissor(cmd, 0, 1, &scissor);
-	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gammaLocalPipeline);
-	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gammaLocalLayout, 0, 1, &gammaLocalSets[i], 0, nil);
-	vkCmdPushConstants(cmd, gammaLocalLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float32), &gammaExponent);
-	vkCmdDraw(cmd, 3, 1, 0, 0);
-	vkCmdEndRendering(cmd);
+	if(vkGlobals.minimized || vkGlobals.swapchainLocalRead || gammaExponent == 1.0f)
+		return 0;
+	return gammaImage != VK_NULL_HANDLE || createGammaTarget();
 }
 
 /*
@@ -2323,7 +2302,13 @@ getDeviceInfo(DeviceInfo *info)
 	info->name = vkGlobals.props.deviceName;
 	info->vendorId = vkGlobals.props.vendorID;
 	info->deviceId = vkGlobals.props.deviceID;
-	snprintf(info->driver, sizeof(info->driver), "%s %s", driver.driverName, driver.driverInfo);
+	// the phones' drivers are known by their version, the others' info has it
+	uint32 v = vkGlobals.props.driverVersion;
+	if(vkGlobals.batchDirect)
+		snprintf(info->driver, sizeof(info->driver), "%s %u.%u.%u (%s)", driver.driverName,
+			VK_VERSION_MAJOR(v), VK_VERSION_MINOR(v), VK_VERSION_PATCH(v), driver.driverInfo);
+	else
+		snprintf(info->driver, sizeof(info->driver), "%s %s", driver.driverName, driver.driverInfo);
 	info->apiVersion = vkGlobals.props.apiVersion;
 	info->memory = 0;
 	VkPhysicalDeviceMemoryProperties mem;
@@ -2363,35 +2348,58 @@ getVideoMemory(uint64 *used, uint64 *budget)
 		}
 }
 
-// after the gamma curve, the last thing drawn before the present
+// the last pass of the frame: the gamma curve and the overlay over it, not curved
 static void
-drawOverlay(VkCommandBuffer cmd)
+drawLast(VkCommandBuffer cmd)
 {
-	if(overlayCallback == nil)
-		return;
-	ZoneScopedN("vk overlay");
-	if(overlayPrepareCallback)
+	ZoneScopedN("vk last pass");
+	uint32 i = vkGlobals.imageIndex;
+	VkImage image = vkGlobals.images[i];
+	VkImageLayout *layout = &vkGlobals.imageLayouts[i];
+	bool32 indirect = 0, local = 0;
+	if(gammaIndirect){
+		gammaIndirect = 0;
+		*layout = VK_IMAGE_LAYOUT_UNDEFINED;
+		// nothing was drawn this frame otherwise
+		indirect = gammaImageLayout != VK_IMAGE_LAYOUT_UNDEFINED;
+		if(indirect)
+			transitionImage(cmd, gammaImage, VK_IMAGE_ASPECT_COLOR_BIT, gammaImageLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		gammaImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}else if(vkGlobals.swapchainLocalRead && gammaExponent != 1.0f && *layout != VK_IMAGE_LAYOUT_UNDEFINED)
+		local = gammaLocalPipeline != VK_NULL_HANDLE || createGammaLocal();
+	if(overlayCallback && overlayPrepareCallback)
 		overlayPrepareCallback(cmd);
-	VkImageLayout *layout = &vkGlobals.imageLayouts[vkGlobals.imageIndex];
-	// nothing was drawn this frame, there's nothing to keep
-	VkAttachmentLoadOp load = *layout == VK_IMAGE_LAYOUT_UNDEFINED ?
-		VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-	transitionImage(cmd, vkGlobals.images[vkGlobals.imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
-		*layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	*layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	if(!indirect && !local && overlayCallback == nil)
+		return;
 
 	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-	color.imageView = vkGlobals.imageViews[vkGlobals.imageIndex];
-	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	color.loadOp = load;
+	color.imageView = vkGlobals.imageViews[i];
+	color.imageLayout = local ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	color.loadOp = indirect ? VK_ATTACHMENT_LOAD_OP_DONT_CARE :
+		*layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	transitionImage(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, *layout, color.imageLayout);
+	*layout = color.imageLayout;
 	VkRenderingInfo info = { VK_STRUCTURE_TYPE_RENDERING_INFO };
 	info.renderArea.extent = vkGlobals.extent;
 	info.layerCount = 1;
 	info.colorAttachmentCount = 1;
 	info.pColorAttachments = &color;
 	vkCmdBeginRendering(cmd, &info);
-	overlayCallback(cmd);
+	if(indirect || local){
+		VkViewport vp = { 0.0f, 0.0f, (float)vkGlobals.extent.width, (float)vkGlobals.extent.height, 0.0f, 1.0f };
+		VkRect2D scissor = { { 0, 0 }, vkGlobals.extent };
+		VkPipelineLayout pipeLayout = local ? gammaLocalLayout : gammaLayout;
+		vkCmdSetViewport(cmd, 0, 1, &vp);
+		vkCmdSetScissor(cmd, 0, 1, &scissor);
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, local ? gammaLocalPipeline : gammaPipeline);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1,
+			local ? &gammaLocalSets[i] : &gammaSet, 0, nil);
+		vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float32), &gammaExponent);
+		vkCmdDraw(cmd, 3, 1, 0, 0);
+	}
+	if(overlayCallback)
+		overlayCallback(cmd);
 	vkCmdEndRendering(cmd);
 }
 
@@ -2545,10 +2553,8 @@ showRaster(Raster *raster, uint32 flags)
 #endif
 		cmd = streamFinishCmd();
 	}
-	if(!vkGlobals.minimized){
-		applyGamma(cmd);
-		drawOverlay(cmd);
-	}
+	if(!vkGlobals.minimized)
+		drawLast(cmd);
 
 	VkFrame *f = &vkGlobals.frames[vkGlobals.frame];
 	if(vkGlobals.minimized){
@@ -2795,6 +2801,30 @@ findDepthFormat(void)
 // LIBRW_VULKAN, to test on a new driver what old ones get: 1.1 is a 1.1 device with the extensions it has,
 // 1.1min one without them and without the features that aren't required
 static bool32 test11, testMin;
+// direct: the batched draws of QUIRK_DIRECT_DRAWS
+static bool32 testDirect;
+
+// what a gpu is better off without, whatever its driver says it has. only what was seen on one
+enum {
+	// an indirect draw took longer than what it saved, adreno 650. the other tile based ones weren't measured
+	QUIRK_DIRECT_DRAWS = 1
+};
+static const struct { uint32 vendor; uint32 quirks; } gpuQuirks[] = {
+	{ 0x5143, QUIRK_DIRECT_DRAWS },	// qualcomm
+	{ 0x13B5, QUIRK_DIRECT_DRAWS },	// arm
+	{ 0x1010, QUIRK_DIRECT_DRAWS },	// imagination
+	{ 0x144D, QUIRK_DIRECT_DRAWS },	// samsung
+	{ 0x19E5, QUIRK_DIRECT_DRAWS }	// huawei
+};
+
+static uint32
+findQuirks(uint32 vendor)
+{
+	for(uint32 i = 0; i < nelem(gpuQuirks); i++)
+		if(gpuQuirks[i].vendor == vendor)
+			return gpuQuirks[i].quirks;
+	return 0;
+}
 
 static bool32
 hasExtension(const vkb::PhysicalDevice &phys, const char *name)
@@ -2924,6 +2954,7 @@ startVulkan(void)
 	const char *test = getenv("LIBRW_VULKAN");
 	testMin = test && strcmp(test, "1.1min") == 0;
 	test11 = testMin || (test && strcmp(test, "1.1") == 0);
+	testDirect = test && strcmp(test, "direct") == 0;
 
 	// instance
 	uint32 loader = volkGetInstanceVersion();
@@ -2998,6 +3029,8 @@ startVulkan(void)
 	if(vkGlobals.apiVersion > version)
 		vkGlobals.apiVersion = version;
 	enableFeatures13(phys);
+	// 128 is what every device has
+	vkGlobals.maxPushConstants = testMin ? 128 : phys.properties.limits.maxPushConstantsSize;
 	if(avail.textureCompressionBC){
 		f10.textureCompressionBC = VK_TRUE;
 		phys.enable_features_if_present(f10);
@@ -3084,6 +3117,7 @@ startVulkan(void)
 		vkGlobals.bindless = enableBindless(phys, vkGlobals.drawIndirectCount);
 	if(!vkGlobals.bindless)
 		vkGlobals.drawIndirectCount = vkGlobals.rayQuery = 0;
+	vkGlobals.batchDirect = testDirect || findQuirks(phys.properties.vendorID) & QUIRK_DIRECT_DRAWS;
 	if(vkGlobals.rayQuery){
 		asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
 		asf.accelerationStructure = VK_TRUE;

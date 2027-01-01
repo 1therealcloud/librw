@@ -293,6 +293,12 @@ beginRendering(void)
 	beginFrame();
 	Raster *fb = target.fb->parent;
 
+	// optimisation: nothing of the last frame is kept, a tiled gpu would load it from memory
+	if(fb->type == Raster::CAMERA && *getSwapchainLayout() == VK_IMAGE_LAYOUT_UNDEFINED &&
+	   !(loadClear & VK_IMAGE_ASPECT_COLOR_BIT)){
+		loadClear |= VK_IMAGE_ASPECT_COLOR_BIT;
+		loadClearColor = {};
+	}
 	// optimisation: with the draws, the main thread doesn't wait for them
 	queueTransitionColor(fb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	if(target.zb && target.samples == 1)

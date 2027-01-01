@@ -519,11 +519,14 @@ static Raster *distRaster;
 static uint32 distSerial;
 static Camera *distCam;
 static int32 distFbWidth, distFbHeight;
+static bool32 distHalf;
 static void closeSceneLevels(void);
 static void closeOcclusion(void);
 static void occlusionNewFrame(void);
 // the passes over the camera's depth, the ray traced ones too with ray queries
 static bool32 passesOpen;
+// only sceneDistance, where their push constants don't fit
+static bool32 distOpen;
 static RtShadowPipe shadowPipes[MAX_SHADOW_PIPES];
 static int32 numShadowPipes;
 // the reflections' set: made with the render state's layouts, before openRt
@@ -1767,6 +1770,7 @@ closeRt(void)
 	wetLayout = VK_NULL_HANDLE;
 	reflectOn = 0;
 	passesOpen = 0;
+	distOpen = 0;
 	// the layouts go with the render state's
 	if(texturePool)
 		vkDestroyDescriptorPool(dev, texturePool, nil);
@@ -2280,10 +2284,8 @@ getShadowPipeline(VkFormat format, VkFormat depthFormat, uint32 samples, int32 k
 static bool32
 startPasses(void)
 {
-	VkPhysicalDeviceProperties props;
-	vkGetPhysicalDeviceProperties(vkGlobals.physDevice, &props);
 	// more than the 128 every device has
-	if(props.limits.maxPushConstantsSize < sizeof(RtShadowPush) || !createShadowLayout())
+	if(vkGlobals.maxPushConstants < sizeof(RtShadowPush) || !createShadowLayout())
 		return 0;
 	bool32 rays = vkGlobals.rayQuery;
 	for(int32 i = 0; i < vkGlobals.numFrames; i++){
@@ -2306,6 +2308,53 @@ startPasses(void)
 		}
 	}
 	return 1;
+}
+
+// sceneDistance's alone: it takes the camera and the viewport, what the push constants begin with
+static const uint32 DIST_PUSH_SIZE = offsetof(RtShadowPush, ao);
+
+static bool32
+startDistance(void)
+{
+	VkDevice dev = vkGlobals.device;
+	if(!createSampler(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &shadowSampler))
+		return 0;
+	VkDescriptorSetLayoutBinding bind = {};
+	bind.binding = SHADOW_BINDING_DEPTH;
+	bind.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	bind.descriptorCount = 1;
+	bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	VkDescriptorSetLayoutCreateInfo sinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	sinfo.bindingCount = 1;
+	sinfo.pBindings = &bind;
+	if(vkCreateDescriptorSetLayout(dev, &sinfo, nil, &shadowSetLayout) != VK_SUCCESS){
+		shadowSetLayout = VK_NULL_HANDLE;
+		return 0;
+	}
+	VkPushConstantRange push = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, DIST_PUSH_SIZE };
+	VkPipelineLayoutCreateInfo linfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	linfo.setLayoutCount = 1;
+	linfo.pSetLayouts = &shadowSetLayout;
+	linfo.pushConstantRangeCount = 1;
+	linfo.pPushConstantRanges = &push;
+	if(vkCreatePipelineLayout(dev, &linfo, nil, &shadowLayout) != VK_SUCCESS){
+		shadowLayout = VK_NULL_HANDLE;
+		return 0;
+	}
+	for(int32 i = 0; i < vkGlobals.numFrames; i++){
+		VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SHADOW_SETS };
+		VkDescriptorPoolCreateInfo pinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+		pinfo.maxSets = MAX_SHADOW_SETS;
+		pinfo.poolSizeCount = 1;
+		pinfo.pPoolSizes = &size;
+		if(vkCreateDescriptorPool(dev, &pinfo, nil, &rtFrames[i].shadowPool) != VK_SUCCESS){
+			rtFrames[i].shadowPool = VK_NULL_HANDLE;
+			return 0;
+		}
+	}
+	return createModule(rtshadow_vert_spv, sizeof(rtshadow_vert_spv), &shadowVert) &&
+		createModule(scenedist_frag_spv, sizeof(scenedist_frag_spv), &sceneDistFrags[0]) &&
+		createModule(scenedist_msaa_frag_spv, sizeof(scenedist_msaa_frag_spv), &sceneDistFrags[1]);
 }
 
 static bool32
@@ -2370,6 +2419,9 @@ openRt(void)
 	}
 	vkGlobals.bindless = 0;
 	RWERROR((ERR_GENERAL, "no passes over the depth, no ambient occlusion"));
+	distOpen = startDistance();
+	if(!distOpen)
+		closeRt();
 }
 
 /*
@@ -2380,8 +2432,13 @@ void
 rtNewFrame(void)
 {
 	ZoneScopedN("vk rtNewFrame");
-	if(!passesOpen)
+	if(!passesOpen){
+		if(distOpen){
+			frameSerial++;
+			vkResetDescriptorPool(vkGlobals.device, rtFrames[vkGlobals.frame].shadowPool, 0);
+		}
 		return;
+	}
 	frameSerial++;
 	cloudLayerSet = 0;
 	occlusionNewFrame();
@@ -4507,9 +4564,9 @@ copyScene(void)
 
 // the current camera's distance into *raster, made or resized to its viewport
 static bool32
-copySceneDist(Raster **raster)
+copySceneDist(Raster **raster, bool32 half)
 {
-	if(!passesOpen)
+	if(!passesOpen && !distOpen)
 		return 0;
 	Camera *cam = (Camera*)engine->currentCamera;
 	RtShadowPush push;
@@ -4521,8 +4578,10 @@ copySceneDist(Raster **raster)
 	VkCommandBuffer cmd = recordCmd();
 	TracyVkZone(tracyCtx, cmd, "scene distance");
 	setPassPush(&push, &pass);
-	int32 w = pass.rect.w;
-	int32 h = pass.rect.h;
+	// u_copyScale
+	push.sun[0] = half ? 2.0f : 1.0f;
+	int32 w = half ? (pass.rect.w + 1)/2 : pass.rect.w;
+	int32 h = half ? (pass.rect.h + 1)/2 : pass.rect.h;
 	bool32 ok;
 	if(*raster == nil){
 		*raster = createCopyCameraTexture(w, h, DIST_FORMAT, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
@@ -4558,7 +4617,7 @@ copySceneDist(Raster **raster)
 	vkCmdSetScissor(cmd, 0, 1, &sc);
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowLayout, 0, 1, &set, 0, nil);
-	vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+	vkCmdPushConstants(cmd, shadowLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, DIST_PUSH_SIZE, &push);
 	vkCmdDraw(cmd, 3, 1, 0, 0);
 	vkCmdEndRendering(cmd);
 	transitionRaster(cmd, *raster, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -4583,17 +4642,18 @@ sceneCopyLevels(void)
 }
 
 Raster*
-sceneDistance(void)
+sceneDistance(bool32 half)
 {
 	Camera *cam = (Camera*)engine->currentCamera;
-	if(distRaster && distSerial == frameSerial && distCam == cam)
+	if(distRaster && distSerial == frameSerial && distCam == cam && distHalf == half)
 		return distRaster;
 	ZoneScopedN("sceneDistance");
 	distCam = nil;
-	if(!copySceneDist(&distRaster))
+	if(!copySceneDist(&distRaster, half))
 		return nil;
 	distSerial = frameSerial;
 	distCam = cam;
+	distHalf = half;
 	distFbWidth = cam->frameBuffer->width;
 	distFbHeight = cam->frameBuffer->height;
 	return distRaster;

@@ -2,11 +2,14 @@
 // set 1: combined image samplers
 // keep in sync with vkshader.h
 
+precision highp float;
+precision highp int;
+
 layout(std140, set = 0, binding = 0) uniform State
 {
-	vec4  u_alphaRef;	// x = low, y = high; discard if a < low || a >= high
+	mediump vec4  u_alphaRef;	// x = low, y = high; discard if a < low || a >= high
 	vec4  u_fogData;	// start, end, range, disable
-	vec4  u_fogColor;
+	mediump vec4  u_fogColor;
 };
 
 #define u_fogStart (u_fogData.x)
@@ -52,10 +55,12 @@ layout(std140, set = 0, binding = 2) uniform Object
 #define surfDiffuse (u_surfProps.z)
 
 #define MAX_BONES 64
+#ifndef NO_BONES
 layout(std140, set = 0, binding = 3) uniform Bones
 {
 	mat4 u_boneMatrices[MAX_BONES];
 };
+#endif
 
 // application uniforms, members in the order of registerUniform
 // the application defines USER_UNIFORMS before the header, e.g.

@@ -107,7 +107,7 @@ struct DrawPacket : Packet
 {
 	uint32 num, first;
 	int32 vertexOffset;
-	uint32 instance;
+	uint32 firstInstance, numInstances;
 };
 
 struct VertexInputPacket : Packet
@@ -292,7 +292,7 @@ execute(VkCommandBuffer cmd, const Packet *p)
 	}
 	case OP_DRAW_INDEXED: {
 		const DrawPacket *s = (const DrawPacket*)p;
-		vkCmdDrawIndexed(cmd, s->num, 1, s->first, s->vertexOffset, s->instance);
+		vkCmdDrawIndexed(cmd, s->num, s->numInstances, s->first, s->vertexOffset, s->firstInstance);
 		break;
 	}
 	case OP_VERTEX_INPUT: {
@@ -374,6 +374,57 @@ execute(VkCommandBuffer cmd, const Packet *p)
 	}
 }
 
+// optimisation: a pass that only loads and stores is begun with its first draw, without one it isn't at all. on tiled
+// gpus each costs the whole screen's read and write. the recording thread's, the main one's while nothing is queued
+static BeginRenderingPacket lazyPass;
+static bool hasLazyPass;
+
+static void
+beginLazyPass(VkCommandBuffer cmd)
+{
+	if(hasLazyPass)
+		execute(cmd, &lazyPass);
+	hasLazyPass = false;
+}
+
+static bool
+onlyLoads(const BeginRenderingPacket *p)
+{
+	for(uint32 i = 0; i < p->info.colorAttachmentCount; i++)
+		if(p->colors[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || p->colors[i].resolveMode != VK_RESOLVE_MODE_NONE)
+			return false;
+	return !p->hasDepth || (p->depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && p->depth.resolveMode == VK_RESOLVE_MODE_NONE);
+}
+
+static void
+executeLazy(VkCommandBuffer cmd, const Packet *p)
+{
+	switch(p->op){
+	case OP_BEGIN_RENDERING:
+		if(onlyLoads((const BeginRenderingPacket*)p)){
+			lazyPass = *(const BeginRenderingPacket*)p;
+			hasLazyPass = true;
+			return;
+		}
+		break;
+	case OP_END_RENDERING:
+		if(hasLazyPass){
+			hasLazyPass = false;
+			return;
+		}
+		break;
+	case OP_DRAW:
+	case OP_DRAW_INDEXED:
+	case OP_CLEAR:
+	case OP_CALL:
+	case OP_ZONE_BEGIN:
+	case OP_ZONE_END:
+		beginLazyPass(cmd);
+		break;
+	}
+	execute(cmd, p);
+}
+
 static void
 beginCmd(VkCommandBuffer cmd)
 {
@@ -407,7 +458,7 @@ executePart(VkCommandBuffer cmd, StreamPart *part)
 		spin = 0;
 		while(pos != end){
 			const Packet *p = (const Packet*)(part->chunks[pos/PART_CHUNK_SIZE] + pos%PART_CHUNK_SIZE);
-			execute(cmd, p);
+			executeLazy(cmd, p);
 			pos += p->size;
 		}
 	}
@@ -453,7 +504,7 @@ workerMain(void)
 					vkEndCommandBuffer(cmd);
 					cmd = VK_NULL_HANDLE;
 				}else
-					execute(cmd, p);
+					executeLazy(cmd, p);
 				pos += p->size;
 			}
 		}
@@ -650,6 +701,8 @@ recordCmd(void)
 			return cmd;
 		}
 	waitStream();
+	// what the main thread records is in the pass
+	beginLazyPass(workerCmd);
 	closeDirectCmd();
 	return vkGlobals.cmd = workerCmd;
 }
@@ -921,17 +974,18 @@ streamDraw(uint32 numVertices, uint32 firstVertex)
 }
 
 void
-streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset, uint32 instance)
+streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset, uint32 firstInstance, uint32 numInstances)
 {
 	if(!streaming){
-		vkCmdDrawIndexed(vkGlobals.cmd, numIndices, 1, firstIndex, vertexOffset, instance);
+		vkCmdDrawIndexed(vkGlobals.cmd, numIndices, numInstances, firstIndex, vertexOffset, firstInstance);
 		return;
 	}
 	DrawPacket *p = (DrawPacket*)allocPacket(OP_DRAW_INDEXED, ALIGN8(sizeof(DrawPacket)));
 	p->num = numIndices;
 	p->first = firstIndex;
 	p->vertexOffset = vertexOffset;
-	p->instance = instance;
+	p->firstInstance = firstInstance;
+	p->numInstances = numInstances;
 	commit(p);
 }
 

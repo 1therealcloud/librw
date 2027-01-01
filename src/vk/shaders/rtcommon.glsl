@@ -7,19 +7,24 @@ layout(set = 0, binding = 1) uniform sampler2DMS u_depth;
 layout(set = 0, binding = 1) uniform sampler2D u_depth;
 #endif
 
-// keep in sync with RtShadowPush, and RtAccumPush for ACCUMULATE, rtaccum.comp's
+// keep in sync with RtShadowPush, and RtAccumPush for ACCUMULATE, rtaccum.comp's. VIEW_ONLY is the 128 bytes every
+// device has
 layout(push_constant) uniform Push
 {
 	mat4 u_invViewProj;	// gl's clip space to the world, relative to the camera
 	vec4 u_camPos;	// w the casters' range, the shadows fade out before it
+#ifdef VIEW_ONLY
+	float u_copyScale;	// the viewport's pixels to one of the copy
+#else
 	vec4 u_sun;	// towards the sun, w strength
+#endif
 	vec4 u_pixelToNdc;	// a pixel's centre to gl's ndc: xy scale, zw offset
 	ivec4 u_rect;	// the camera's viewport in the image's rows
 #ifdef ACCUMULATE
 	mat4 u_reproject;	// relative to the camera's last position to its gl clip space then
 	vec4 u_camDelta;	// the camera's position relative to its last one, w 0 without a history
 	vec4 u_accum;	// how much of this frame goes in: x the sun's and the clouds', y the lights', z the occlusion's
-#else
+#elif !defined(VIEW_ONLY)
 	vec4 u_ao;	// the occlusion's strength, its rays' length, the range it fades out to, pixels per unit at a distance of 1
 	uvec2 u_lights;	// the RtLights' address
 	uint u_numLights;

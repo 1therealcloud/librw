@@ -131,8 +131,13 @@ struct DrawContext
 	bool32 texCheckDirty = 1;
 	bool32 rtSetsDirty;
 	struct BatchPass *batch;
-	uint32 batchRecord;	// drawInst's is this record's (+1), 0 for the uniforms'
+	// batchDrawRecords' drawInst is this many of these instead, 0 none
+	uint32 batchRun, batchRunFirst;
+	const struct BatchRecord *batchRecords;
+	int32 batchRecordStride;
 	VkDescriptorSet boundBatchSet;	// the textures' of the batched draws
+	bool32 batchInstances;	// the vertex layouts are with the records
+	bool32 boundInstances;	// their buffer
 
 	FrameStats curFrameStats;
 

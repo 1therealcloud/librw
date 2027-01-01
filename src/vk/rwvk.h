@@ -60,7 +60,7 @@ struct OverlayInfo
 };
 void getOverlayInfo(OverlayInfo *info);
 // called by the show of each frame that's presented, inside dynamic rendering of the swapchain image
-// (its colour only, loaded, no depth) with the frame's command buffer. nil for none
+// (its colour only, what was drawn before is kept, no depth) with the frame's command buffer. nil for none
 void setOverlayCallback(void (*cb)(VkCommandBuffer cmd));
 // called before that, outside of rendering, for what the overlay draws into its own images
 void setOverlayPrepareCallback(void (*cb)(VkCommandBuffer cmd));
@@ -151,6 +151,9 @@ void preferRgba8Swapchain(bool32 enabled);
 // the folder of the pipeline cache files, utf-8. Set before device creation, the working folder without it
 void setCacheDir(const char *path);
 const char *getSwapchainFormatName(void);
+// android: the window's images are this part of its size, the system stretches them over it. nothing elsewhere
+void setSurfaceScale(float32 scale);
+void scaleToSurface(int32 *w, int32 *h);
 
 // a tracy zone over its scope, on the cpu and in the frame's commands, for the game's passes. nothing without
 // TRACY_ENABLE
@@ -351,8 +354,8 @@ void taa(void);
 void trackMotion(bool32 on);
 // each pixel's depth along the camera's view (no colour), 10000 where there's nothing, in its only channel, red, of the
 // current camera as it is now, for soft particles: made by the frame's first call, after the opaque scene, the later
-// ones of the frame return it. nil if it can't
-Raster *sceneDistance(void);
+// ones of the frame return it. with half one of 2x2 pixels. nil if it can't
+Raster *sceneDistance(bool32 half = 0);
 
 // the camera's depth for occlusion culling: each texel the farthest view depth (gl's clip w) of the
 // pixels under it, 10000 for the sky, each level above the farthest of the 2x2 under it, down to 1x1.
@@ -366,9 +369,12 @@ struct OcclusionDepth
 	int32 rect[4];	// the viewport in pixels
 	uint32 tag;
 };
-// the batched draws (batchBegin in rwvkpipe.h), with descriptor indexing, buffer addresses and multi draw indirect
+// the batched draws (batchBegin in rwvkpipe.h)
 bool32 batchSupported(void);
-// the gpu culled draws (sceneInit in rwvkpipe.h), with the batched draws and draw indirect count
+// without descriptor indexing or buffer addresses their shaders are others: tex0 and tex1 are bound, the lights are the
+// object's uniforms and the records the vertex attributes 8 to 15
+bool32 batchBindsTextures(void);
+// the gpu culled draws (sceneInit in rwvkpipe.h), with the batched draws, descriptor indexing and draw indirect count
 bool32 sceneSupported(void);
 // once a frame after the opaque scene, ends the camera's pass
 void occlusionCapture(uint32 tag);
@@ -386,6 +392,8 @@ void *destroyNativeData(void *object, int32, int32);
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
 // etc1 or etc2 rgb8, opaque. only where vkCaps.etcSupported
 void allocateETC(Raster *raster, int32 numLevels);
+// 16 bit pixels kept as they are, of the raster's format: C4444 (b4g4r4a4, a in the low bits), C1555 or C565
+void allocate16(Raster *raster, int32 numLevels, bool32 hasAlpha);
 bool32 rasterHasAlpha(Raster *raster);
 // shades 2x2 pixels at once, for what's smooth over the screen. ignored where the device can't
 void setCoarseShading(bool32 coarse);

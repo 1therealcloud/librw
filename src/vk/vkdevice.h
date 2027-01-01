@@ -102,6 +102,7 @@ struct VkGlobals
 	VkPhysicalDeviceProperties props;
 	uint32 apiVersion;	// major and minor, what both the loader and the device have
 	// what's core in 1.3, vkcompat.cpp does without
+	uint32 maxPushConstants;
 	bool32 dynamicRendering;
 	bool32 synchronization2;
 	bool32 extendedDynamicState;	// else they are in the pipeline key
@@ -110,6 +111,8 @@ struct VkGlobals
 	bool32 vertexInputDynamic;	// VK_EXT_vertex_input_dynamic_state
 	// one array of all textures and buffer device addresses, for the batched draws and the ray queries
 	bool32 bindless;
+	// the batched draws go without it and indirect draws (QUIRK_DIRECT_DRAWS)
+	bool32 batchDirect;
 	// VK_KHR_acceleration_structure and VK_KHR_ray_query, with bindless, see vkrt.h
 	bool32 rayQuery;
 	bool32 memoryBudget;	// VK_EXT_memory_budget

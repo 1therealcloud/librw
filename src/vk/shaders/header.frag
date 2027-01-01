@@ -2,12 +2,18 @@
 
 #include "header_ubo.glsl"
 
-layout(set = 1, binding = 0) uniform sampler2D tex0;
-layout(set = 1, binding = 1) uniform sampler2D tex1;
+// optimisation: the colours and the fog are mediump, half floats on the mobile gpus: twice as many at once. the
+// positions and the uvs stay whole. a shader with more than a colour in tex1 defines its precision before
+#ifndef TEX1_PRECISION
+#define TEX1_PRECISION mediump
+#endif
 
-layout(location = 0) out vec4 fragColor;
+layout(set = 1, binding = 0) uniform mediump sampler2D tex0;
+layout(set = 1, binding = 1) uniform TEX1_PRECISION sampler2D tex1;
 
-void DoAlphaTest(float a)
+layout(location = 0) out mediump vec4 fragColor;
+
+void DoAlphaTest(mediump float a)
 {
 #ifndef NO_ALPHATEST
 	if(a < u_alphaRef.x || a >= u_alphaRef.y)

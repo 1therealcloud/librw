@@ -271,7 +271,8 @@ void drawInstTess(InstanceDataHeader *header, InstanceData *inst);
 // the batched draws (batchSupported in rwvk.h): a pass's opaque meshes as records, drawn by shader, a pipe_batch
 // shader, at batchFlush or batchEnd. the state it draws them with is the pass's when batchFlush is called but the
 // cull mode, which is each mesh's, and blending, which is off. false if it can't, they're drawn as usual then
-bool32 batchBegin(Shader *shader);
+// without bindless the meshes of a batchGroup are drawn by merged, pipe_batch's MERGED variant
+bool32 batchBegin(Shader *shader, Shader *merged = nil);
 // the app's choice for a mesh: drawn as it sets mesh, left out, or the atomic isn't batched
 enum { BATCH_MESH_DRAW, BATCH_MESH_SKIP, BATCH_MESH_NONE };
 struct BatchMesh
@@ -286,6 +287,8 @@ struct BatchMesh
 	// batchMesh's alone, for the app's shader: in the world matrix's last row and the free surface properties
 	float32 envXform[4];
 	float32 specular, specularPower;
+	// batchMesh's alone: the shader doesn't sample it, any texture may be bound
+	bool32 noTexture, noEnvTexture;
 };
 typedef int32 (*BatchMeshCB)(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, BatchMesh *mesh);
 // an atomic's meshes with its world matrix and the lights of the last lightingCB. the header keeps what cb chose and
@@ -293,16 +296,24 @@ typedef int32 (*BatchMeshCB)(const DrawItem *item, InstanceDataHeader *header, I
 // surface properties change. false if it isn't batched, skipped whether meshes were left out
 bool32 batchAtomic(const DrawItem *item, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, bool32 *skipped);
 // one mesh, with the lights of the last lightingCB and the material's surface properties: drawn at batchFlush, or, for a
-// blended one, only its record is made, to be drawn in its order by batchDrawRecord with the state then. false if it
+// blended one, only its record is made, to be drawn in its order by batchDrawRecords with the state then. false if it
 // can't. the instance header has to stay until then
 struct BatchRecord
 {
 	InstanceDataHeader *header;
 	InstanceData *inst;
 	uint32 index;
+	// without bindless. the lights are the context's it was made in, the draws may be another's
+	Texture *texture, *envTexture;
+	const struct BatchPass *pass;
+	int32 lights;
 };
 bool32 batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, BatchRecord *record = nil);
-void batchDrawRecord(Shader *shader, const BatchRecord *record);
+// without bindless: the meshes until the next one or the pass' end are a model's parts, the ones with the same textures
+// are one draw. key is the model's, what was drawn with it stays in a vertex buffer. nothing else
+void batchGroup(uint32 key);
+// how many of the n were drawn, stride bytes apart: the first ones that need the same textures and buffers
+int32 batchDrawRecords(Shader *shader, const BatchRecord *records, int32 stride, int32 n);
 void batchFlush(void);
 void batchEnd(void);
 // the current lights (lightingCB(void)) as a light set of this frame's batched and scene draws, none (black) if not

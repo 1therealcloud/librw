@@ -350,9 +350,11 @@ drawInst_simple(InstanceDataHeader *header, InstanceData *inst)
 		streamBindIndexBuffer(dc->bindIbo, 0);
 		return;
 	}
-	if(dc->batchRecord)
-		bindBatchSet();
-	streamDrawIndexed(inst->numIndex, dc->indexBase + inst->offset/2, dc->vertexBase, dc->batchRecord ? dc->batchRecord-1 : 0);
+	if(dc->batchRun){
+		batchDrawRun();
+		return;
+	}
+	streamDrawIndexed(inst->numIndex, dc->indexBase + inst->offset/2, dc->vertexBase);
 }
 
 // emulate ps2 alpha test FB_ONLY: failed alpha writes to frame but not depth buffer

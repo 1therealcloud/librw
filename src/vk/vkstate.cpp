@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <algorithm>
 #include <thread>
 #include <atomic>
 #include <system_error>
@@ -31,6 +32,7 @@
 #include "vkrt.h"
 #include "vkprofile.h"
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 #include <tracy/Tracy.hpp>
 
@@ -187,7 +189,12 @@ uniformStages(void)
 
 // shaders read all of pos..tex1, attributes a layout doesn't have come from a stride 0 buffer of zeroes
 #define ZERO_BINDING 7
+// the batched draws' records without bindless
+#define INSTANCE_BINDING 6
 #define NUM_SHADER_INPUTS 7
+// a merged draw's records' uniform block, and the merged draws' indices of a frame, in bytes
+static const uint32 mergeTableSize = 16384;
+static const VkDeviceSize mergeIndexSize = 2<<20;
 static VkBuffer zeroBuffer;
 static VmaAllocation zeroAlloc;
 
@@ -1427,6 +1434,9 @@ setFogPlanes(float32 start, float32 end)
  * pipelines
  */
 
+static const uint64 INSTANCE_LAYOUT_HASH = 0x9E3779B97F4A7C15ull;
+static void addInstanceLayout(void);
+
 void
 setVertexLayout(const VkVertexInputBindingDescription *bindings, int numBindings,
 	const VkVertexInputAttributeDescription *attribs, int numAttribs)
@@ -1460,6 +1470,10 @@ setVertexLayout(const VkVertexInputBindingDescription *bindings, int numBindings
 	h = fnv1a(bindings, numBindings*sizeof(*bindings), h);
 	h = fnv1a(&numAttribs, sizeof(numAttribs), h);
 	dc->curLayoutHash = fnv1a(attribs, numAttribs*sizeof(*attribs), h);
+	if(dc->batchInstances){
+		addInstanceLayout();
+		dc->curLayoutHash ^= INSTANCE_LAYOUT_HASH;
+	}
 	dc->vertexInputDirty = 1;
 }
 
@@ -1475,7 +1489,7 @@ hashVertexLayout(VertexLayout *l)
 bool32
 setVertexLayoutCached(const VertexLayout *l)
 {
-	if(l->hash == dc->curLayoutHash)
+	if((dc->batchInstances ? l->hash ^ INSTANCE_LAYOUT_HASH : l->hash) == dc->curLayoutHash)
 		return 0;
 	setVertexLayout(l->bindings, l->numBindings, l->attribs, l->numAttribs);
 	return 1;
@@ -1519,6 +1533,7 @@ checkCommandBuffer(void)
 	dc->rtSetsDirty = 1;
 	dc->boundTexSet = VK_NULL_HANDLE;
 	dc->boundBatchSet = VK_NULL_HANDLE;
+	dc->boundInstances = 0;
 	dc->pushDirty = 1;
 	dc->vertexInputDirty = 1;
 }
@@ -1905,12 +1920,20 @@ setMaterial(const RGBA &color, const SurfaceProperties &surfaceprops, float extr
 	setUniform(U_SURFPROPS, surfProps);
 }
 
+// the merged draws' records are there too
+static uint32
+bonesRange(void)
+{
+	return mergeTableSize;
+}
+
 static void
 createRing(UniformRing *ring, uint32 size)
 {
 	VkBufferCreateInfo binfo = {};
 	binfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-	binfo.size = size;
+	// the bones' range may go past the last of them
+	binfo.size = size + bonesRange();
 	binfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 	VmaAllocationCreateInfo ainfo = {};
 	ainfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -1940,7 +1963,7 @@ createRing(UniformRing *ring, uint32 size)
 		{ ring->buf, 0, sizeof(UniformState) },
 		{ ring->buf, 0, sizeof(UniformScene) },
 		{ ring->buf, 0, sizeof(UniformObject) },
-		{ ring->buf, 0, sizeof(UniformBones) },
+		{ ring->buf, 0, bonesRange() },
 		{ ring->buf, 0, sizeof(UniformUser) },
 	};
 	VkWriteDescriptorSet writes[NUM_UNIFORM_BINDINGS] = {};
@@ -2208,14 +2231,17 @@ getTextureSet(Raster **rasters, VkImageView *views, VkSampler *samplers)
 		images[i].sampler = samplers[i];
 		images[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	}
-	VkWriteDescriptorSet write = {};
-	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	write.dstSet = e->set;
-	write.dstBinding = 0;
-	write.descriptorCount = NUM_TEXTURE_BINDINGS;
-	write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	write.pImageInfo = images;
-	vkUpdateDescriptorSets(vkGlobals.device, 1, &write, 0, nil);
+	// one each: a write that goes on over the next bindings only sets the first with adreno's 2021 drivers
+	VkWriteDescriptorSet writes[NUM_TEXTURE_BINDINGS] = {};
+	for(int i = 0; i < NUM_TEXTURE_BINDINGS; i++){
+		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[i].dstSet = e->set;
+		writes[i].dstBinding = i;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writes[i].pImageInfo = &images[i];
+	}
+	vkUpdateDescriptorSets(vkGlobals.device, NUM_TEXTURE_BINDINGS, writes, 0, nil);
 	return e->set;
 }
 
@@ -2411,7 +2437,10 @@ flushUniforms(void)
  * batched draws: a pass's opaque meshes are records in a host buffer and indirect draws, by their vertex input and
  * cull mode, drawn at batchFlush. a record is a mesh's world matrix, material, texture and sampler slots and light
  * set, the shader finds it by its instance. with multi draw indirect, the textures' array and
- * device addresses
+ * device addresses.
+ * without the two latter (mobile gpus) a bucket is its textures' and lights' too, they're bound for it, and its
+ * meshes are direct draws, the same ones one instanced: on adreno 6xx an indirect draw took longer than what it
+ * saved, and so did lights read from a storage buffer. the records are instanced vertex attributes
  */
 
 // keep in sync with source/Pipes/MBR/vk/pipe_batch.vert
@@ -2437,8 +2466,9 @@ enum {
 	BATCH_DRAWS = 16384,
 	BATCH_LIGHT_SETS = 1024,
 	BATCH_SAMPLERS = 64,	// keep in sync with vkrt.cpp
-	// a flush's vertex inputs and cull modes
-	BATCH_BUCKETS = 64
+	// a flush's vertex inputs, cull modes and bound textures
+	BATCH_BUCKETS = 1024,
+	BATCH_BUCKET_HASH = BATCH_BUCKETS*2
 };
 // the texture slot of no texture, white in the shader
 static const uint32 BATCH_NO_TEXTURE = 0xFFFFFFFF;
@@ -2449,6 +2479,9 @@ struct BatchBucket
 	uint64 layoutHash;
 	uint32 primType;
 	VkCullModeFlags cullMode;
+	// without bindless
+	Texture *texture, *envTexture;
+	int32 lights;	// BatchPass::lightSets
 	uint32 numDraws;
 	uint32 next;	// at the flush, where its next command goes
 };
@@ -2456,6 +2489,33 @@ struct BatchCmd
 {
 	VkDrawIndexedIndirectCommand cmd;
 	uint32 bucket;
+};
+struct BatchLightSet
+{
+	BatchLights lights;
+	int32 num;
+};
+// the merged meshes', see flushMerged
+// keep in sync with the app's shader
+struct MergeRecord
+{
+	float32 world[3][4];	// right, up and at, the position in w
+	uint32 color;
+	uint32 surfProps[2];	// halves as BatchDraw's: ambient, specular, diffuse, its power
+	uint32 flags;
+	uint32 envFactor[2];
+	uint32 envXform[2];
+};
+struct MergeModel;
+struct MergeDraw
+{
+	MergeModel *model;
+	uint32 slot;
+	VkCullModeFlags cullMode;
+	Texture *texture, *envTexture;
+	bool32 noTexture, noEnvTexture;
+	int32 lights;
+	MergeRecord record;
 };
 // a context's pass and its buckets and commands since the last flush
 struct BatchPass
@@ -2465,10 +2525,23 @@ struct BatchPass
 	int32 lastNumLights = -1;	// -1 for none this frame
 	uint32 lastLightSet;
 	BatchBucket buckets[BATCH_BUCKETS];
+	int16 bucketHash[BATCH_BUCKET_HASH];	// index+1, 0 free
 	int32 numBuckets;
 	int32 lastBucket;
 	BatchCmd *cmds;
 	uint32 numPending, maxPending;
+	// without bindless
+	BatchDraw *draws;	// the cmds' records, written at the flush in their order
+	uint64 *order;
+	BatchLightSet *lightSets;	// since batchBegin
+	int32 numLightSets, maxLightSets;
+	// the merged meshes, a group's are from groups' on
+	int32 mergeShader = -1;
+	MergeModel *group = nil;	// nil they're not merged
+	uint32 groupStamp = 0;
+	uint32 slotStamps[256] = {};	// the group the slot was last drawn in
+	std::vector<MergeDraw> merged;
+	std::vector<uint32> groups;
 };
 struct BatchIndirect
 {
@@ -2476,6 +2549,37 @@ struct BatchIndirect
 	VkDeviceSize offset;
 	uint32 count;
 };
+
+// else the meshes are direct draws with their textures bound, and merged where they can be
+static bool32
+batchIndirect(void)
+{
+	return vkGlobals.bindless && !vkGlobals.batchDirect;
+}
+
+// BatchDraw as attributes past the meshes' own, keep in sync with the app's shader
+static void
+addInstanceLayout(void)
+{
+	// the coordinates past the shaders' two aren't used
+	int32 n = 0;
+	for(int32 i = 0; i < dc->curNumAttribs; i++)
+		if(dc->curAttribs[i].location < NUM_SHADER_INPUTS)
+			dc->curAttribs[n++] = dc->curAttribs[i];
+	VkVertexInputBindingDescription *b = &dc->curBindings[dc->curNumBindings++];
+	b->binding = INSTANCE_BINDING;
+	b->stride = sizeof(BatchDraw);
+	b->inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+	static_assert(sizeof(BatchDraw) == 8*16 && NUM_SHADER_INPUTS + 8 <= MAX_VTX_ATTRIBS, "the record's attributes");
+	for(uint32 i = 0; i < 8; i++){
+		VkVertexInputAttributeDescription *a = &dc->curAttribs[n++];
+		a->location = MAX_VTX_ATTRIBS - 8 + i;
+		a->binding = INSTANCE_BINDING;
+		a->format = i*16 == offsetof(BatchDraw, lights) ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT;
+		a->offset = i*16;
+	}
+	dc->curNumAttribs = n;
+}
 
 static VkBuffer batchBuf;
 static VmaAllocation batchAlloc;
@@ -2485,6 +2589,16 @@ static uint32 batchAddr[4];
 static VkDeviceSize batchLightsOffset, batchCmdsOffset;
 // the frame's records, light sets and commands, the parts' too
 static std::atomic<uint32> batchNumDraws, batchNumLights, batchNumCmds;
+
+static void
+destroyBatchBuffer(void)
+{
+	if(batchBuf)
+		vmaDestroyBuffer(vkGlobals.allocator, batchBuf, batchAlloc);
+	batchBuf = VK_NULL_HANDLE;
+	batchData = nil;
+	batchFailed = 0;
+}
 
 static bool32
 createBatchBuffer(void)
@@ -2496,6 +2610,12 @@ createBatchBuffer(void)
 	info.size = drawsSize + lightsSize + cmdsSize;
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
 		VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+	if(!batchIndirect()){
+		// the merged draws' indices in place of the commands
+		lightsSize = 0;
+		info.size = drawsSize + VK_MAX_FRAMES*mergeIndexSize;
+		info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+	}
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	VmaAllocationCreateInfo ainfo = {};
 	ainfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -2508,6 +2628,8 @@ createBatchBuffer(void)
 	batchData = (uint8*)allocInfo.pMappedData;
 	batchLightsOffset = drawsSize;
 	batchCmdsOffset = drawsSize + lightsSize;
+	if(!batchIndirect())
+		return 1;
 	VkBufferDeviceAddressInfo dinfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
 	dinfo.buffer = batchBuf;
 	VkDeviceAddress draws = vkGetBufferDeviceAddress(vkGlobals.device, &dinfo);
@@ -2519,20 +2641,30 @@ createBatchBuffer(void)
 	return 1;
 }
 
-static void
-destroyBatchBuffer(void)
-{
-	if(batchBuf)
-		vmaDestroyBuffer(vkGlobals.allocator, batchBuf, batchAlloc);
-	batchBuf = VK_NULL_HANDLE;
-	batchData = nil;
-	batchFailed = 0;
-}
-
 bool32
 batchSupported(void)
 {
-	return vkGlobals.bindless && vkGlobals.multiDrawIndirect;
+	return vkGlobals.multiDrawIndirect || !batchIndirect();
+}
+
+bool32
+batchBindsTextures(void)
+{
+	return !batchIndirect();
+}
+
+static void clearMerged(BatchPass *bp);
+
+// the next flush's
+static void
+clearBuckets(BatchPass *bp)
+{
+	if(bp->numBuckets)
+		memset(bp->bucketHash, 0, sizeof(bp->bucketHash));
+	bp->numBuckets = 0;
+	bp->lastBucket = -1;
+	bp->numPending = 0;
+	clearMerged(bp);
 }
 
 // the buffer's made
@@ -2540,7 +2672,7 @@ static bool32
 batchReady(void)
 {
 	// the set may come later
-	if(!batchSupported() || rtTextureSet() == VK_NULL_HANDLE)
+	if(!batchSupported() || (batchIndirect() && rtTextureSet() == VK_NULL_HANDLE))
 		return 0;
 	if(batchData == nil){
 		if(batchFailed)
@@ -2554,7 +2686,7 @@ batchReady(void)
 }
 
 bool32
-batchBegin(Shader *shader)
+batchBegin(Shader *shader, Shader *merged)
 {
 	if(dc->batch == nil)
 		dc->batch = new BatchPass();
@@ -2563,9 +2695,13 @@ batchBegin(Shader *shader)
 	if(shader == nil || !batchReady())
 		return 0;
 	bp->shader = shader->id;
-	bp->numBuckets = 0;
-	bp->lastBucket = -1;
-	bp->numPending = 0;
+	clearBuckets(bp);
+	if(!batchIndirect()){
+		bp->lastNumLights = -1;
+		bp->numLightSets = 0;
+		bp->mergeShader = merged ? merged->id : -1;
+		return 1;
+	}
 	if(memcmp(dc->uniformScene.batchAddr, batchAddr, sizeof(batchAddr)) != 0){
 		memcpy(dc->uniformScene.batchAddr, batchAddr, sizeof(batchAddr));
 		dc->sceneDirty = 1;
@@ -2578,12 +2714,14 @@ struct BatchCacheMesh
 {
 	// the material's, checked each time
 	Texture *texture;
+	Raster *raster;	// without bindless, nothing else tells it's another
 	RGBA color;
 	SurfaceProperties surfProps;
 	int32 kind;	// BATCH_MESH_*
 	RGBAf matColor;
 	float32 recSurfProps[4];
 	uint32 slot, samplers, envSlot, flags;
+	Texture *drawTexture, *envTexture;	// the bucket's
 	float32 envFactor[4];
 	uint32 numIndex, firstIndex;
 	int32 vertexOffset;
@@ -2629,22 +2767,36 @@ batchFreeCache(InstanceDataHeader *header)
 }
 
 static int32
-findBucket(InstanceDataHeader *header)
+findBucket(InstanceDataHeader *header, Texture *texture, Texture *envTexture, int32 lights)
 {
 	InstanceDataHeaderVk *h = getVkHeader(header);
 	VkCullModeFlags cull = dc->curDynState.cullMode;
 	BatchPass *bp = dc->batch;
-	// mostly the last one's
-	if(bp->lastBucket >= 0){
-		BatchBucket *b = &bp->buckets[bp->lastBucket];
-		if(b->vbo == h->vbo.buffer && b->ibo == h->ibo.buffer && b->layoutHash == h->layout.hash &&
-		   b->primType == header->primType && b->cullMode == cull)
-			return bp->lastBucket;
+	// the records have them
+	if(batchIndirect()){
+		texture = envTexture = nil;
+		lights = 0;
 	}
-	for(int32 i = 0; i < bp->numBuckets; i++){
-		BatchBucket *b = &bp->buckets[i];
-		if(b->vbo == h->vbo.buffer && b->ibo == h->ibo.buffer && b->layoutHash == h->layout.hash &&
-		   b->primType == header->primType && b->cullMode == cull)
+	auto is = [&](const BatchBucket *b){
+		return b->vbo == h->vbo.buffer && b->ibo == h->ibo.buffer && b->layoutHash == h->layout.hash &&
+			b->primType == header->primType && b->cullMode == cull && b->texture == texture && b->envTexture == envTexture &&
+			b->lights == lights;
+	};
+	// mostly the last one's
+	if(bp->lastBucket >= 0 && is(&bp->buckets[bp->lastBucket]))
+		return bp->lastBucket;
+	uint64 key = h->layout.hash ^ (uint64)lights<<16 ^ (uint64)header->primType<<8 ^ cull;
+	key = key*31 + ((uintptr)h->vbo.buffer >> 4);
+	key = key*31 + ((uintptr)h->ibo.buffer >> 4);
+	key = key*31 + ((uintptr)texture >> 4);
+	key = key*31 + ((uintptr)envTexture >> 4);
+	uint32 slot = (key*0x9E3779B97F4A7C15ull) >> 32;
+	for(;; slot++){
+		slot %= BATCH_BUCKET_HASH;
+		int32 i = bp->bucketHash[slot] - 1;
+		if(i < 0)
+			break;
+		if(is(&bp->buckets[i]))
 			return bp->lastBucket = i;
 	}
 	if(bp->numBuckets >= BATCH_BUCKETS)
@@ -2656,7 +2808,11 @@ findBucket(InstanceDataHeader *header)
 	b->layoutHash = h->layout.hash;
 	b->primType = header->primType;
 	b->cullMode = cull;
+	b->texture = texture;
+	b->envTexture = envTexture;
+	b->lights = lights;
 	b->numDraws = 0;
+	bp->bucketHash[slot] = bp->numBuckets + 1;
 	return bp->lastBucket = bp->numBuckets++;
 }
 
@@ -2667,7 +2823,8 @@ batchTexture(Texture *tex, uint32 *slot, uint32 *sampler)
 	*slot = BATCH_NO_TEXTURE;
 	*sampler = 0;
 	Raster *r = tex ? tex->raster : nil;
-	if(r == nil)
+	// bound without bindless
+	if(r == nil || !batchIndirect())
 		return 1;
 	VkRaster *natras = GETVKRASTEREXT(r);
 	if(natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
@@ -2741,6 +2898,7 @@ buildCache(BatchCache **cache, const DrawItem *item, InstanceDataHeader *header,
 		InstanceData *inst = &header->inst[i];
 		BatchCacheMesh *cm = &c->meshes[i];
 		cm->texture = item->meshes[i].texture;
+		cm->raster = cm->texture ? cm->texture->raster : nil;
 		cm->color = item->meshes[i].color;
 		cm->surfProps = item->meshes[i].surfaceProps;
 		BatchMesh bm;
@@ -2766,6 +2924,8 @@ buildCache(BatchCache **cache, const DrawItem *item, InstanceDataHeader *header,
 			return nil;
 		cm->samplers = sampler | envSampler<<16;
 		cm->flags = bm.flags<<24;
+		cm->drawTexture = bm.texture;
+		cm->envTexture = bm.envTexture;
 		memcpy(cm->envFactor, bm.envFactor, sizeof(cm->envFactor));
 		convColor(&cm->matColor, &bm.color);
 		cm->recSurfProps[0] = cm->surfProps.ambient;
@@ -2798,6 +2958,8 @@ cacheValid(BatchCache *c, const DrawItem *item, InstanceDataHeader *header, uint
 		if(m->texture != cm->texture || memcmp(&m->color, &cm->color, sizeof(RGBA)) != 0 ||
 		   memcmp(&m->surfaceProps, &cm->surfProps, sizeof(SurfaceProperties)) != 0)
 			return 0;
+		if(!batchIndirect() && m->texture && m->texture->raster != cm->raster)
+			return 0;
 	}
 	return 1;
 }
@@ -2811,6 +2973,38 @@ batchReserve(uint32 n)
 	while(bp->numPending + n > bp->maxPending)
 		bp->maxPending = bp->maxPending ? bp->maxPending*2 : 1024;
 	bp->cmds = (BatchCmd*)realloc(bp->cmds, bp->maxPending*sizeof(BatchCmd));
+	if(!batchIndirect()){
+		bp->draws = (BatchDraw*)realloc(bp->draws, bp->maxPending*sizeof(BatchDraw));
+		bp->order = (uint64*)realloc(bp->order, bp->maxPending*sizeof(uint64));
+	}
+}
+
+static bool
+sameLights(const BatchLights *a, const BatchLights *b, int32 n)
+{
+	return memcmp(&a->ambLight, &b->ambLight, sizeof(RGBAf)) == 0 &&
+		memcmp(a->lightParams, b->lightParams, n*sizeof(V4d)) == 0 &&
+		memcmp(a->lightPosition, b->lightPosition, n*sizeof(V4d)) == 0 &&
+		memcmp(a->lightDirection, b->lightDirection, n*sizeof(V4d)) == 0 &&
+		memcmp(a->lightColor, b->lightColor, n*sizeof(RGBAf)) == 0;
+}
+
+// the pass's set of them, the fewer there are the fewer buckets
+static int32
+findLightSet(const BatchLights *l, int32 n)
+{
+	BatchPass *bp = dc->batch;
+	for(int32 i = bp->numLightSets-1; i >= 0; i--)
+		if(bp->lightSets[i].num == n && sameLights(&bp->lightSets[i].lights, l, n))
+			return i;
+	if(bp->numLightSets >= bp->maxLightSets){
+		bp->maxLightSets = bp->maxLightSets ? bp->maxLightSets*2 : 64;
+		bp->lightSets = (BatchLightSet*)realloc(bp->lightSets, bp->maxLightSets*sizeof(BatchLightSet));
+	}
+	BatchLightSet *s = &bp->lightSets[bp->numLightSets];
+	s->lights = *l;
+	s->num = n;
+	return bp->numLightSets++;
 }
 
 // the last setLights' as a set, -1 when the frame's are used up
@@ -2821,12 +3015,12 @@ batchCurLights(void)
 	BatchPass *bp = dc->batch;
 	const BatchLights *cur = (const BatchLights*)&dc->uniformObject;
 	int32 n = dc->numLights;
-	if(n != bp->lastNumLights ||
-	   memcmp(&cur->ambLight, &bp->lastLights.ambLight, sizeof(RGBAf)) != 0 ||
-	   memcmp(cur->lightParams, bp->lastLights.lightParams, n*sizeof(V4d)) != 0 ||
-	   memcmp(cur->lightPosition, bp->lastLights.lightPosition, n*sizeof(V4d)) != 0 ||
-	   memcmp(cur->lightDirection, bp->lastLights.lightDirection, n*sizeof(V4d)) != 0 ||
-	   memcmp(cur->lightColor, bp->lastLights.lightColor, n*sizeof(RGBAf)) != 0){
+	if(n != bp->lastNumLights || !sameLights(cur, &bp->lastLights, n)){
+		if(!batchIndirect()){
+			bp->lastLights = *cur;
+			bp->lastNumLights = n;
+			return bp->lastLightSet = findLightSet(cur, n);
+		}
 		uint32 set = batchNumLights.fetch_add(1);
 		if(set >= BATCH_LIGHT_SETS)
 			return -1;
@@ -2858,8 +3052,13 @@ batchAtomic(const DrawItem *item, InstanceDataHeader *header, BatchMeshCB cb, ui
 	int32 lights = batchCurLights();
 	if(lights < 0)
 		return 0;
-	int32 bucket = findBucket(header);
-	if(bucket < 0)
+	// each mesh has its textures' without bindless
+	int32 bucket = -1;
+	if(batchIndirect()){
+		bucket = findBucket(header, nil, nil, 0);
+		if(bucket < 0)
+			return 0;
+	}else if(dc->batch->numBuckets + c->numDraws > BATCH_BUCKETS)
 		return 0;
 	uint32 first = batchNumDraws.fetch_add(c->numDraws);
 	if(first + c->numDraws > BATCH_DRAWS)
@@ -2875,7 +3074,8 @@ batchAtomic(const DrawItem *item, InstanceDataHeader *header, BatchMeshCB cb, ui
 		if(cm->kind != BATCH_MESH_DRAW)
 			continue;
 		uint32 index = vkGlobals.frame*BATCH_DRAWS + first++;
-		BatchDraw *d = (BatchDraw*)(batchData + (VkDeviceSize)index*sizeof(BatchDraw));
+		BatchDraw *d = batchIndirect() ? (BatchDraw*)(batchData + (VkDeviceSize)index*sizeof(BatchDraw)) :
+			&bp->draws[bp->numPending];
 		d->world = world;
 		d->matColor = cm->matColor;
 		memcpy(d->surfProps, cm->recSurfProps, sizeof(d->surfProps));
@@ -2890,12 +3090,16 @@ batchAtomic(const DrawItem *item, InstanceDataHeader *header, BatchMeshCB cb, ui
 		bc->cmd.firstIndex = cm->firstIndex;
 		bc->cmd.vertexOffset = cm->vertexOffset;
 		bc->cmd.firstInstance = index;
+		if(!batchIndirect())
+			bucket = findBucket(header, cm->drawTexture, cm->envTexture, lights);
 		bc->bucket = bucket;
+		bp->buckets[bucket].numDraws++;
 	}
-	bp->buckets[bucket].numDraws += c->numDraws;
 	dc->curFrameStats.numBatched += c->numDraws;
 	return 1;
 }
+
+static bool32 mergeMesh(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, int32 lights);
 
 bool32
 batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, BatchRecord *record)
@@ -2909,15 +3113,23 @@ batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, 
 	if(!batchTexture(mesh->texture, &slot, &sampler) || !batchTexture(mesh->envTexture, &envSlot, &envSampler))
 		return 0;
 	int32 lights = batchCurLights();
-	int32 bucket = record ? 0 : findBucket(header);
+	if(bp->group && !record && mergeMesh(bp, item, header, inst, mesh, lights))
+		return 1;
+	int32 bucket = record ? 0 : findBucket(header, mesh->texture, mesh->envTexture, lights);
 	if(lights < 0 || bucket < 0)
 		return 0;
 	uint32 index = batchNumDraws.fetch_add(1);
 	if(index >= BATCH_DRAWS)
 		return 0;
+	// without bindless the records' places are given at the flush, a blended one's now. there are no more of them
+	if(!batchIndirect() && record)
+		index = batchNumCmds.fetch_add(1);
 	index += vkGlobals.frame*BATCH_DRAWS;
+	if(!record)
+		batchReserve(1);
 
-	BatchDraw *d = (BatchDraw*)(batchData + (VkDeviceSize)index*sizeof(BatchDraw));
+	BatchDraw *d = batchIndirect() || record ? (BatchDraw*)(batchData + (VkDeviceSize)index*sizeof(BatchDraw)) :
+		&bp->draws[bp->numPending];
 	RawMatrix world;
 	convMatrix(&world, (Matrix*)&item->world);
 	world.rightw = mesh->envXform[0];
@@ -2943,10 +3155,13 @@ batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, 
 		record->header = header;
 		record->inst = inst;
 		record->index = index;
+		record->texture = mesh->texture;
+		record->envTexture = mesh->envTexture;
+		record->pass = bp;
+		record->lights = lights;
 		return 1;
 	}
 
-	batchReserve(1);
 	uint32 stride = h->layout.bindings[0].stride;
 	BatchCmd *bc = &bp->cmds[bp->numPending++];
 	bc->cmd.indexCount = inst->numIndex;
@@ -2959,28 +3174,23 @@ batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, 
 	return 1;
 }
 
+// what the batched draws' records are read from
 void
 bindBatchSet(void)
 {
+	if(!batchIndirect()){
+		if(!dc->boundInstances){
+			dc->boundInstances = 1;
+			VkDeviceSize offset = 0;
+			streamBindVertexBuffers(INSTANCE_BINDING, 1, &batchBuf, &offset);
+		}
+		return;
+	}
 	VkDescriptorSet set = rtTextureSet();
 	if(dc->boundBatchSet != set){
 		dc->boundBatchSet = set;
 		streamBindSets(pipelineLayout, SET_RT_TEXTURES, 1, &set, 0, nil);
 	}
-}
-
-void
-batchDrawRecord(Shader *shader, const BatchRecord *record)
-{
-	setupVertexInput(record->header);
-	setRasterStage(0, nil);
-	setVertexAlpha(1);
-	int32 cur = dc->curShader;
-	setCurrentShader(shader->id);
-	dc->batchRecord = record->index + 1;
-	drawInst(record->header, record->inst);
-	dc->batchRecord = 0;
-	setCurrentShader(cur);
 }
 
 static void
@@ -2990,27 +3200,643 @@ drawIndirectCB(VkCommandBuffer cmd, const void *data)
 	vkCmdDrawIndexedIndirect(cmd, d->buffer, d->offset, d->count, sizeof(VkDrawIndexedIndirectCommand));
 }
 
+// the frame's indirect draws from first on, the state is set
+static void
+batchDrawIndirect(uint32 first, uint32 count)
+{
+	BatchIndirect ind;
+	ind.buffer = batchBuf;
+	ind.offset = batchCmdsOffset + ((VkDeviceSize)vkGlobals.frame*BATCH_DRAWS + first)*sizeof(VkDrawIndexedIndirectCommand);
+	ind.count = count;
+	streamCall(drawIndirectCB, &ind, sizeof(ind));
+	dc->curFrameStats.numDraws += count - 1;
+}
+
+static const BatchRecord*
+runRecord(uint32 i)
+{
+	return (const BatchRecord*)((const uint8*)dc->batchRecords + i*dc->batchRecordStride);
+}
+
+static void
+recordCmd(const BatchRecord *r, VkDrawIndexedIndirectCommand *c)
+{
+	InstanceDataHeaderVk *h = getVkHeader(r->header);
+	uint32 stride = h->layout.bindings[0].stride;
+	c->indexCount = r->inst->numIndex;
+	c->instanceCount = 1;
+	c->firstIndex = h->ibo.offset/2 + r->inst->offset/2;
+	c->vertexOffset = stride ? h->vbo.offset/stride : 0;
+	c->firstInstance = r->index;
+}
+
+// drawInst's of batchDrawRecords, the state is set
+void
+batchDrawRun(void)
+{
+	bindBatchSet();
+	if(batchIndirect() && dc->batchRun > 1){
+		batchDrawIndirect(dc->batchRunFirst, dc->batchRun);
+		return;
+	}
+	for(uint32 i = 0; i < dc->batchRun; i++){
+		VkDrawIndexedIndirectCommand c;
+		recordCmd(runRecord(i), &c);
+		streamDrawIndexed(c.indexCount, c.firstIndex, c.vertexOffset, c.firstInstance);
+	}
+	dc->curFrameStats.numDraws += dc->batchRun - 1;
+}
+
+// without bindless what the records don't have: the textures, and of the object's uniforms the lights
+static void
+setBatchBucket(Texture *texture, Texture *envTexture, const BatchPass *bp, int32 lights)
+{
+	if(batchIndirect()){
+		setRasterStage(0, nil);
+		return;
+	}
+	setTexture(0, texture);
+	setTexture(1, envTexture);
+	const BatchLightSet *s = &bp->lightSets[lights];
+	BatchLights *cur = (BatchLights*)&dc->uniformObject;
+	if(s->num != dc->numLights || !sameLights(cur, &s->lights, s->num)){
+		*cur = s->lights;
+		dc->numLights = s->num;
+		dc->objectDirty = 1;
+	}
+}
+
+int32
+batchDrawRecords(Shader *shader, const BatchRecord *records, int32 stride, int32 n)
+{
+	// optimisation: the state is set once for the ones one after another with the same vertex input and textures, and
+	// with bindless they're one indirect draw
+	dc->batchRecords = records;
+	dc->batchRecordStride = stride;
+	InstanceDataHeader *header = records->header;
+	InstanceDataHeaderVk *h = getVkHeader(header);
+	int32 run = 1;
+	for(; run < n; run++){
+		const BatchRecord *r = runRecord(run);
+		InstanceDataHeaderVk *rh = getVkHeader(r->header);
+		if(rh->vbo.buffer != h->vbo.buffer || rh->ibo.buffer != h->ibo.buffer || rh->layout.hash != h->layout.hash ||
+		   r->header->primType != header->primType)
+			break;
+		if(!batchIndirect() && (r->texture != records->texture || r->envTexture != records->envTexture ||
+		   r->pass != records->pass || r->lights != records->lights))
+			break;
+	}
+	dc->batchRun = run;
+	if(batchIndirect() && run > 1){
+		// each record is a command once, there's room
+		dc->batchRunFirst = batchNumCmds.fetch_add(run);
+		VkDrawIndexedIndirectCommand *cmds = (VkDrawIndexedIndirectCommand*)(batchData + batchCmdsOffset) +
+			(VkDeviceSize)vkGlobals.frame*BATCH_DRAWS + dc->batchRunFirst;
+		for(int32 i = 0; i < run; i++)
+			recordCmd(runRecord(i), &cmds[i]);
+	}
+
+	dc->batchInstances = !batchIndirect();
+	setupVertexInput(header);
+	setBatchBucket(records->texture, records->envTexture, records->pass, records->lights);
+	setVertexAlpha(1);
+	int32 cur = dc->curShader;
+	setCurrentShader(shader->id);
+	drawInst(header, records->inst);
+	dc->batchRun = 0;
+	dc->batchInstances = 0;
+	setCurrentShader(cur);
+	if(!batchIndirect())
+		setRasterStage(1, nil);
+	return run;
+}
+
+// without bindless
+static void
+flushBuckets(BatchPass *bp)
+{
+	// fewer changes of the pipeline, the buffers and the lights
+	int32 buckets[BATCH_BUCKETS];
+	uint32 rank[BATCH_BUCKETS];
+	for(int32 i = 0; i < bp->numBuckets; i++)
+		buckets[i] = i;
+	std::sort(buckets, buckets + bp->numBuckets, [bp](int32 i, int32 j){
+		const BatchBucket *a = &bp->buckets[i], *b = &bp->buckets[j];
+		if(a->cullMode != b->cullMode) return a->cullMode < b->cullMode;
+		if(a->primType != b->primType) return a->primType < b->primType;
+		if(a->layoutHash != b->layoutHash) return a->layoutHash < b->layoutHash;
+		if(a->vbo != b->vbo) return a->vbo < b->vbo;
+		if(a->lights != b->lights) return a->lights < b->lights;
+		return i < j;
+	});
+	for(int32 i = 0; i < bp->numBuckets; i++)
+		rank[buckets[i]] = i;
+	// by bucket, the same meshes one after another
+	static_assert(BATCH_BUCKETS <= 1<<12 && BATCH_DRAWS <= 1<<16, "the order's bits");
+	for(uint32 i = 0; i < bp->numPending; i++)
+		bp->order[i] = (uint64)rank[bp->cmds[i].bucket]<<48 | (uint64)bp->cmds[i].cmd.firstIndex<<16 | i;
+	std::sort(bp->order, bp->order + bp->numPending);
+
+	uint32 first = vkGlobals.frame*BATCH_DRAWS + batchNumCmds.fetch_add(bp->numPending);
+	BatchDraw *draws = (BatchDraw*)batchData + first;
+	dc->batchInstances = 1;
+	uint32 numDraws = 0;
+	for(uint32 i = 0; i < bp->numPending;){
+		BatchBucket *b = &bp->buckets[buckets[bp->order[i]>>48]];
+		dc->curDynState.cullMode = b->cullMode;
+		setBatchBucket(b->texture, b->envTexture, bp, b->lights);
+		setupVertexInput(b->header);
+		bindPipeline(bp->shader);
+		flushUniforms();
+		// a new recording binds the buffers again
+		setupVertexInput(b->header);
+		bindBatchSet();
+		for(uint32 end = i + b->numDraws; i < end;){
+			const VkDrawIndexedIndirectCommand *c = &bp->cmds[bp->order[i] & 0xFFFF].cmd;
+			uint32 n = 0;
+			for(; i + n < end; n++){
+				uint32 k = bp->order[i + n] & 0xFFFF;
+				const VkDrawIndexedIndirectCommand *d = &bp->cmds[k].cmd;
+				if(d->firstIndex != c->firstIndex || d->indexCount != c->indexCount || d->vertexOffset != c->vertexOffset)
+					break;
+				draws[i + n] = bp->draws[k];
+			}
+			streamDrawIndexed(c->indexCount, c->firstIndex, c->vertexOffset, first + i, n);
+			i += n;
+			numDraws++;
+		}
+		// bindPipeline counted one
+		numDraws--;
+	}
+	dc->curFrameStats.numDraws += numDraws;
+	dc->batchInstances = 0;
+	setRasterStage(1, nil);
+}
+
+/*
+ * merged meshes: without bindless a group's (batchGroup) opaque meshes with the same textures are one draw, draws are
+ * what took longest on adreno 6xx. a model's vertex buffer has the meshes drawn with its key so far, each vertex with its
+ * mesh's slot, where its record is in the group's table, a uniform block in place of the bones. a mesh drawn
+ * more than once in a group (the wheels) is there as often. the indices of what's drawn are copied for every draw
+ */
+
+struct MergeVertex
+{
+	V3d pos, normal;
+	uint8 color[4];
+	float32 tex[2][2];
+	uint8 slot[4];
+};
+enum {
+	// as much of a uniform block as any device has
+	MERGE_TABLE = mergeTableSize,
+	MERGE_SLOTS = MERGE_TABLE/sizeof(MergeRecord),
+	MERGE_VERTICES = 65536,
+	MERGE_INDICES = mergeIndexSize/2,	// a frame's
+	MERGE_KEEP = 600	// frames without a draw until it's freed
+};
+static_assert(MERGE_SLOTS <= 256, "the slots are bytes");
+struct MergeMesh
+{
+	uint32 firstIndex, numIndices;
+};
+struct MergeModel
+{
+	VkBuffer buf;
+	VmaAllocation alloc;
+	MergeVertex *data;
+	uint32 numVertices, maxVertices;	// the buffer's
+	std::vector<MergeVertex> added;	// not in it yet
+	std::vector<uint16> indices;
+	std::vector<MergeMesh> meshes;	// by slot
+	std::unordered_map<uint64, uint8> slots;	// by the vertex buffer, mesh and which one in the group
+	uint32 made, used;	// frames
+	bool32 full;
+};
+struct MergeBucket
+{
+	VkCullModeFlags cullMode;
+	Texture *texture, *envTexture;
+	bool32 noTexture, noEnvTexture;
+	int32 lights;
+	uint32 numIndices;
+	uint32 first;
+};
+
+static std::unordered_map<uint32, MergeModel*> mergeModels;
+// of these, two parts may have the same model
+static std::mutex mergeLock;
+static uint32 mergeFrame;
+static std::atomic<uint32> mergeReserved, mergeNumIndices;
+static VertexLayout mergeLayout;
+
+static void
+clearMerged(BatchPass *bp)
+{
+	bp->merged.clear();
+	bp->groups.clear();
+	bp->group = nil;
+}
+
+static uint32
+floatToHalf(float32 f)
+{
+	uint32 u;
+	memcpy(&u, &f, 4);
+	uint32 sign = u>>16 & 0x8000;
+	u &= 0x7FFFFFFF;
+	if(u < 0x38800000) return sign;	// less than the least normal one
+	if(u >= 0x477FF000) return sign | 0x7BFF;
+	return sign | ((u - 0x38000000 + 0x1000) >> 13);
+}
+
+static uint32
+packHalves(float32 x, float32 y)
+{
+	return floatToHalf(x) | floatToHalf(y)<<16;
+}
+
+struct MergeOldBuffer
+{
+	VkBuffer buf;
+	VmaAllocation alloc;
+};
+
+static void
+freeMergeBufferCB(void *arg)
+{
+	MergeOldBuffer *b = (MergeOldBuffer*)arg;
+	vmaDestroyBuffer(vkGlobals.allocator, b->buf, b->alloc);
+	delete b;
+}
+
+static void
+retireMergeBuffer(MergeModel *m)
+{
+	if(m->buf)
+		deferDestroy(freeMergeBufferCB, new MergeOldBuffer{ m->buf, m->alloc });
+	m->buf = VK_NULL_HANDLE;
+}
+
+// before the frame's parts
+static void
+beginMergeFrame(void)
+{
+	mergeReserved = 0;
+	mergeNumIndices = 0;
+	mergeFrame++;
+	for(auto it = mergeModels.begin(); it != mergeModels.end();){
+		MergeModel *m = it->second;
+		// a full one is made again of what's drawn now
+		if(mergeFrame - m->used > MERGE_KEEP || m->full && mergeFrame - m->made > MERGE_KEEP){
+			retireMergeBuffer(m);
+			delete m;
+			it = mergeModels.erase(it);
+		}else
+			++it;
+	}
+}
+
+static void
+closeMerge(void)
+{
+	for(auto &it : mergeModels){
+		if(it.second->buf)
+			vmaDestroyBuffer(vkGlobals.allocator, it.second->buf, it.second->alloc);
+		delete it.second;
+	}
+	mergeModels.clear();
+}
+
+static void
+buildMergeLayout(void)
+{
+	static const struct { uint32 location; VkFormat format; uint32 offset; } attribs[] = {
+		{ ATTRIB_POS, VK_FORMAT_R32G32B32_SFLOAT, offsetof(MergeVertex, pos) },
+		{ ATTRIB_NORMAL, VK_FORMAT_R32G32B32_SFLOAT, offsetof(MergeVertex, normal) },
+		{ ATTRIB_COLOR, VK_FORMAT_R8G8B8A8_UNORM, offsetof(MergeVertex, color) },
+		{ ATTRIB_INDICES, VK_FORMAT_R8G8B8A8_UINT, offsetof(MergeVertex, slot) },
+		{ ATTRIB_TEXCOORDS0, VK_FORMAT_R32G32_SFLOAT, offsetof(MergeVertex, tex[0]) },
+		{ ATTRIB_TEXCOORDS1, VK_FORMAT_R32G32_SFLOAT, offsetof(MergeVertex, tex[1]) },
+	};
+	VertexLayout *l = &mergeLayout;
+	memset(l, 0, sizeof(*l));
+	l->bindings[0].stride = sizeof(MergeVertex);
+	l->bindings[0].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	l->numBindings = 1;
+	for(uint32 i = 0; i < nelem(attribs); i++){
+		l->attribs[i].location = attribs[i].location;
+		l->attribs[i].format = attribs[i].format;
+		l->attribs[i].offset = attribs[i].offset;
+	}
+	l->numAttribs = nelem(attribs);
+	hashVertexLayout(l);
+}
+
+// the mesh's vertices and triangles as the slot's, false if there's no room or they're of another kind
+static bool32
+addMergeMesh(MergeModel *m, InstanceDataHeader *header, InstanceData *inst)
+{
+	if(header->vertexBuffer == nil || header->indexBuffer == nil || m->meshes.size() >= MERGE_SLOTS)
+		return 0;
+	const AttribDesc *pos = nil, *normal = nil, *color = nil, *tex[2] = {};
+	for(int32 i = 0; i < header->numAttribs; i++){
+		const AttribDesc *a = &header->attribDesc[i];
+		uint32 format = VK_FORMAT_R32G32B32_SFLOAT;
+		switch(a->index){
+		case ATTRIB_POS: pos = a; break;
+		case ATTRIB_NORMAL: normal = a; break;
+		case ATTRIB_COLOR: color = a; format = VK_FORMAT_R8G8B8A8_UNORM; break;
+		case ATTRIB_TEXCOORDS0: tex[0] = a; format = VK_FORMAT_R32G32_SFLOAT; break;
+		case ATTRIB_TEXCOORDS1: tex[1] = a; format = VK_FORMAT_R32G32_SFLOAT; break;
+		default: continue;
+		}
+		if(a->format != format)
+			return 0;
+	}
+	bool32 strip = header->primType == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+	if(pos == nil || !strip && header->primType != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+		return 0;
+
+	static thread_local std::vector<int32> remap;
+	remap.assign(header->totalNumVertex, -1);
+	uint32 first = m->numVertices + m->added.size();
+	uint32 n = first;
+	const uint16 *idx = (const uint16*)((uint8*)header->indexBuffer + inst->offset);
+	for(uint32 i = 0; i < inst->numIndex; i++)
+		if(remap[idx[i]] < 0)
+			remap[idx[i]] = n++;
+	if(n > MERGE_VERTICES)
+		return 0;
+
+	MergeMesh mesh;
+	mesh.firstIndex = m->indices.size();
+	if(strip){
+		for(uint32 i = 0; i+2 < inst->numIndex; i++){
+			uint16 a = idx[i], b = idx[i+1], c = idx[i+2];
+			if(a == b || b == c || a == c)
+				continue;
+			if(i & 1)
+				std::swap(a, b);
+			m->indices.push_back(remap[a]);
+			m->indices.push_back(remap[b]);
+			m->indices.push_back(remap[c]);
+		}
+	}else
+		for(uint32 i = 0; i < inst->numIndex/3*3; i++)
+			m->indices.push_back(remap[idx[i]]);
+	mesh.numIndices = m->indices.size() - mesh.firstIndex;
+
+	m->added.resize(n - m->numVertices);
+	MergeVertex *dst = &m->added[0] - m->numVertices;
+	for(uint32 i = 0; i < header->totalNumVertex; i++){
+		if(remap[i] < 0)
+			continue;
+		MergeVertex *v = &dst[remap[i]];
+		// what's missing as the unmerged draws read it
+		memset(v, 0, sizeof(*v));
+		v->color[3] = 255;
+		v->slot[0] = m->meshes.size();
+		const uint8 *src = header->vertexBuffer + i*pos->stride;
+		memcpy(&v->pos, src + pos->offset, sizeof(V3d));
+		if(normal) memcpy(&v->normal, src + normal->offset, sizeof(V3d));
+		if(color) memcpy(v->color, src + color->offset, 4);
+		for(int32 j = 0; j < 2; j++)
+			if(tex[j]) memcpy(v->tex[j], src + tex[j]->offset, 8);
+	}
+	m->meshes.push_back(mesh);
+	return 1;
+}
+
+// what was added goes to the buffer, past what frames in flight read
+static bool32
+updateMergeBuffer(MergeModel *m)
+{
+	if(m->added.empty())
+		return m->buf != VK_NULL_HANDLE;
+	uint32 n = m->numVertices + m->added.size();
+	if(n > m->maxVertices || m->buf == VK_NULL_HANDLE){
+		VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+		uint32 max = n + n/4;
+		info.size = (VkDeviceSize)max*sizeof(MergeVertex);
+		info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+		VmaAllocationCreateInfo ainfo = {};
+		ainfo.usage = VMA_MEMORY_USAGE_AUTO;
+		ainfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VkBuffer buf;
+		VmaAllocation alloc;
+		VmaAllocationInfo allocInfo;
+		if(vmaCreateBuffer(vkGlobals.allocator, &info, &ainfo, &buf, &alloc, &allocInfo) != VK_SUCCESS)
+			return 0;
+		MergeVertex *data = (MergeVertex*)allocInfo.pMappedData;
+		if(m->numVertices)
+			memcpy(data, m->data, m->numVertices*sizeof(MergeVertex));
+		retireMergeBuffer(m);
+		m->buf = buf;
+		m->alloc = alloc;
+		m->data = data;
+		m->maxVertices = max;
+	}
+	memcpy(m->data + m->numVertices, &m->added[0], m->added.size()*sizeof(MergeVertex));
+	vmaFlushAllocation(vkGlobals.allocator, m->alloc, m->numVertices*sizeof(MergeVertex), m->added.size()*sizeof(MergeVertex));
+	m->numVertices = n;
+	std::vector<MergeVertex>().swap(m->added);
+	return 1;
+}
+
+void
+batchGroup(uint32 key)
+{
+	BatchPass *bp = dc->batch;
+	if(batchIndirect() || bp == nil || bp->shader < 0 || bp->mergeShader < 0)
+		return;
+	std::lock_guard<std::mutex> l(mergeLock);
+	MergeModel *&m = mergeModels[key];
+	if(m == nil){
+		m = new MergeModel();
+		m->made = mergeFrame;
+	}
+	m->used = mergeFrame;
+	if(mergeLayout.hash == 0)
+		buildMergeLayout();
+	bp->group = m;
+	bp->groupStamp++;
+	bp->groups.push_back(bp->merged.size());
+}
+
+// the mesh as one of the group's, false if it's drawn on its own
+static bool32
+mergeMesh(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, int32 lights)
+{
+	MergeModel *m = bp->group;
+	uint32 numIndices = header->primType == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ? inst->numIndex*3 : inst->numIndex;
+	if(mergeReserved.fetch_add(numIndices) + numIndices > MERGE_INDICES)
+		return 0;
+	int32 slot = -1;
+	{
+		std::lock_guard<std::mutex> l(mergeLock);
+		uint64 key = (uint64)getVkHeader(header)->rtSerial<<32 | (uint64)(inst - header->inst)<<8;
+		for(; slot < 0; key++){
+			auto it = m->slots.find(key);
+			if(it == m->slots.end()){
+				if(m->full)
+					return 0;
+				if(!addMergeMesh(m, header, inst)){
+					m->full = 1;
+					return 0;
+				}
+				slot = m->meshes.size()-1;
+				m->slots[key] = slot;
+			}else if(bp->slotStamps[it->second] != bp->groupStamp)
+				slot = it->second;
+		}
+	}
+	bp->slotStamps[slot] = bp->groupStamp;
+
+	bp->merged.emplace_back();
+	MergeDraw *d = &bp->merged.back();
+	d->model = m;
+	d->slot = slot;
+	d->cullMode = dc->curDynState.cullMode;
+	d->texture = mesh->texture;
+	d->envTexture = mesh->envTexture;
+	d->noTexture = mesh->noTexture;
+	d->noEnvTexture = mesh->noEnvTexture;
+	d->lights = lights;
+	MergeRecord *r = &d->record;
+	const Matrix *w = &item->world;
+	*(V3d*)r->world[0] = w->right;
+	*(V3d*)r->world[1] = w->up;
+	*(V3d*)r->world[2] = w->at;
+	r->world[0][3] = w->pos.x;
+	r->world[1][3] = w->pos.y;
+	r->world[2][3] = w->pos.z;
+	memcpy(&r->color, &mesh->color, 4);
+	const SurfaceProperties &surfProps = drawMesh(item, header, inst)->surfaceProps;
+	r->surfProps[0] = packHalves(surfProps.ambient, mesh->specular);
+	r->surfProps[1] = packHalves(surfProps.diffuse, mesh->specularPower);
+	r->flags = mesh->flags;
+	r->envFactor[0] = packHalves(mesh->envFactor[0], mesh->envFactor[1]);
+	r->envFactor[1] = packHalves(mesh->envFactor[2], mesh->envFactor[3]);
+	r->envXform[0] = packHalves(mesh->envXform[0], mesh->envXform[1]);
+	r->envXform[1] = packHalves(mesh->envXform[2], mesh->envXform[3]);
+	dc->curFrameStats.numBatched++;
+	return 1;
+}
+
+static int32
+findMergeBucket(std::vector<MergeBucket> &buckets, const MergeDraw *d)
+{
+	for(MergeBucket &b : buckets){
+		if(b.cullMode != d->cullMode || b.lights != d->lights ||
+		   !b.noTexture && !d->noTexture && b.texture != d->texture ||
+		   !b.noEnvTexture && !d->noEnvTexture && b.envTexture != d->envTexture)
+			continue;
+		if(b.noTexture && !d->noTexture){
+			b.texture = d->texture;
+			b.noTexture = 0;
+		}
+		if(b.noEnvTexture && !d->noEnvTexture){
+			b.envTexture = d->envTexture;
+			b.noEnvTexture = 0;
+		}
+		return &b - &buckets[0];
+	}
+	buckets.push_back({ d->cullMode, d->texture, d->envTexture, d->noTexture, d->noEnvTexture, d->lights, 0, 0 });
+	return buckets.size()-1;
+}
+
+static void
+flushMergedGroup(BatchPass *bp, const MergeDraw *draws, uint32 n)
+{
+	static thread_local std::vector<MergeBucket> buckets;
+	static thread_local std::vector<int32> bucketOf;
+	MergeModel *m = draws->model;
+	buckets.clear();
+	bucketOf.assign(n, -1);
+	// the ones without a texture go with any, after the ones that need theirs
+	uint32 maxSlot = 0;
+	for(int32 pass = 0; pass < 2; pass++)
+		for(uint32 i = 0; i < n; i++){
+			const MergeDraw *d = &draws[i];
+			if((d->noTexture || d->noEnvTexture) != pass)
+				continue;
+			bucketOf[i] = findMergeBucket(buckets, d);
+			if(d->slot > maxSlot)
+				maxSlot = d->slot;
+		}
+
+	uint32 offset;
+	MergeRecord *table = (MergeRecord*)allocUniform((maxSlot+1)*sizeof(MergeRecord), &offset);
+	for(uint32 i = 0; i < n; i++)
+		table[draws[i].slot] = draws[i].record;
+
+	VkBuffer buf;
+	uint32 base = 0;
+	{
+		std::lock_guard<std::mutex> l(mergeLock);
+		if(!updateMergeBuffer(m))
+			return;
+		buf = m->buf;
+		uint32 total = 0;
+		for(uint32 i = 0; i < n; i++)
+			buckets[bucketOf[i]].numIndices += m->meshes[draws[i].slot].numIndices;
+		for(MergeBucket &b : buckets){
+			b.first = total;
+			total += b.numIndices;
+			b.numIndices = 0;
+		}
+		// mergeMesh made sure there's room
+		base = batchCmdsOffset/2 + vkGlobals.frame*MERGE_INDICES + mergeNumIndices.fetch_add(total);
+		uint16 *indices = (uint16*)batchData + base;
+		for(uint32 i = 0; i < n; i++){
+			MergeBucket &b = buckets[bucketOf[i]];
+			const MergeMesh &mesh = m->meshes[draws[i].slot];
+			memcpy(indices + b.first + b.numIndices, m->indices.data() + mesh.firstIndex, mesh.numIndices*2);
+			b.numIndices += mesh.numIndices;
+		}
+	}
+
+	setBoneMatrices(offset);
+	for(const MergeBucket &b : buckets){
+		if(b.numIndices == 0)
+			continue;
+		dc->curDynState.cullMode = b.cullMode;
+		setBatchBucket(b.texture, b.envTexture, bp, b.lights);
+		setupVertexInputRaw(&mergeLayout, buf, batchBuf, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+		bindPipeline(bp->mergeShader);
+		flushUniforms();
+		// a new recording binds the buffers again
+		setupVertexInputRaw(&mergeLayout, buf, batchBuf, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+		streamDrawIndexed(b.numIndices, base + b.first, 0);
+	}
+}
+
+static void
+flushMerged(BatchPass *bp)
+{
+	if(bp->merged.empty())
+		return;
+	ZoneScopedN("vk merged");
+	uint32 bones = dc->dynOffsets[BINDING_BONES];
+	setCurrentShader(bp->mergeShader);
+	bp->groups.push_back(bp->merged.size());
+	for(size_t i = 0; i+1 < bp->groups.size(); i++)
+		if(bp->groups[i+1] > bp->groups[i])
+			flushMergedGroup(bp, &bp->merged[bp->groups[i]], bp->groups[i+1] - bp->groups[i]);
+	setBoneMatrices(bones);
+	setCurrentShader(bp->shader);
+}
+
 void
 batchFlush(void)
 {
 	BatchPass *bp = dc->batch;
-	if(bp == nil || bp->shader < 0 || bp->numPending == 0)
+	if(bp == nil || bp->shader < 0 || bp->numPending == 0 && bp->merged.empty())
 		return;
 	ZoneScopedN("vk batchFlush");
 
-	// the commands by bucket into the frame's
-	VkDrawIndexedIndirectCommand *cmds = (VkDrawIndexedIndirectCommand*)(batchData + batchCmdsOffset) +
-		(VkDeviceSize)vkGlobals.frame*BATCH_DRAWS;
-	uint32 first = batchNumCmds.fetch_add(bp->numPending);
-	uint32 pos = first;
-	for(int32 i = 0; i < bp->numBuckets; i++){
-		bp->buckets[i].next = pos;
-		pos += bp->buckets[i].numDraws;
-	}
-	for(uint32 i = 0; i < bp->numPending; i++)
-		cmds[bp->buckets[bp->cmds[i].bucket].next++] = bp->cmds[i].cmd;
-
-	// opaque, the texture is the record's
+	// opaque, the texture is the record's or the bucket's
 	Raster *raster = dc->rwStateCache.texstage[0].raster;
 	bool32 vertexAlpha = dc->rwStateCache.vertexAlpha;
 	VkCullModeFlags cull = dc->curDynState.cullMode;
@@ -3018,34 +3844,42 @@ batchFlush(void)
 	setRasterStage(0, nil);
 	setVertexAlpha(0);
 	setCurrentShader(bp->shader);
-	pos = first;
-	for(int32 i = 0; i < bp->numBuckets; i++){
-		BatchBucket *b = &bp->buckets[i];
-		if(b->numDraws == 0)
-			continue;
-		dc->curDynState.cullMode = b->cullMode;
-		setupVertexInput(b->header);
-		bindPipeline(bp->shader);
-		flushUniforms();
-		// a new recording binds the buffers again
-		setupVertexInput(b->header);
-		bindBatchSet();
-		BatchIndirect ind;
-		ind.buffer = batchBuf;
-		ind.offset = batchCmdsOffset + ((VkDeviceSize)vkGlobals.frame*BATCH_DRAWS + pos)*sizeof(VkDrawIndexedIndirectCommand);
-		ind.count = b->numDraws;
-		streamCall(drawIndirectCB, &ind, sizeof(ind));
-		pos += b->numDraws;
-		dc->curFrameStats.numDraws += b->numDraws - 1;
+	if(!batchIndirect()){
+		flushMerged(bp);
+		flushBuckets(bp);
+	}else{
+		// the commands by bucket into the frame's
+		VkDrawIndexedIndirectCommand *cmds = (VkDrawIndexedIndirectCommand*)(batchData + batchCmdsOffset) +
+			(VkDeviceSize)vkGlobals.frame*BATCH_DRAWS;
+		uint32 first = batchNumCmds.fetch_add(bp->numPending);
+		uint32 pos = first;
+		for(int32 i = 0; i < bp->numBuckets; i++){
+			bp->buckets[i].next = pos;
+			pos += bp->buckets[i].numDraws;
+		}
+		for(uint32 i = 0; i < bp->numPending; i++)
+			cmds[bp->buckets[bp->cmds[i].bucket].next++] = bp->cmds[i].cmd;
+		pos = first;
+		for(int32 i = 0; i < bp->numBuckets; i++){
+			BatchBucket *b = &bp->buckets[i];
+			if(b->numDraws == 0)
+				continue;
+			dc->curDynState.cullMode = b->cullMode;
+			setupVertexInput(b->header);
+			bindPipeline(bp->shader);
+			flushUniforms();
+			// a new recording binds the buffers again
+			setupVertexInput(b->header);
+			bindBatchSet();
+			batchDrawIndirect(pos, b->numDraws);
+			pos += b->numDraws;
+		}
 	}
 	dc->curDynState.cullMode = cull;
 	setCurrentShader(shader);
 	setRasterStage(0, raster);
 	setVertexAlpha(vertexAlpha);
-
-	bp->numBuckets = 0;
-	bp->lastBucket = -1;
-	bp->numPending = 0;
+	clearBuckets(bp);
 }
 
 void
@@ -3059,7 +3893,7 @@ batchEnd(void)
 int32
 batchLightSet(bool32 lit)
 {
-	if(!vkGlobals.frameStarted || !batchReady())
+	if(!batchIndirect() || !vkGlobals.frameStarted || !batchReady())
 		return -1;
 	uint32 lightSet = batchNumLights.fetch_add(1);
 	if(lightSet >= BATCH_LIGHT_SETS)
@@ -3483,7 +4317,7 @@ sceneClose(void)
 bool32
 sceneSupported(void)
 {
-	return batchSupported() && vkGlobals.drawIndirectCount;
+	return batchSupported() && batchIndirect() && vkGlobals.drawIndirectCount;
 }
 
 bool32
@@ -4262,6 +5096,7 @@ beginFrameState(void)
 	batchNumDraws = 0;
 	batchNumLights = 0;
 	batchNumCmds = 0;
+	beginMergeFrame();
 	if(mainContext.batch)
 		mainContext.batch->lastNumLights = -1;
 	sceneResetDraws();
@@ -4410,6 +5245,7 @@ closeState(void)
 	numPendingRecs = 0;
 	sceneClose();
 	destroyBatchBuffer();
+	closeMerge();
 	destroyPipelines();
 	vkDestroyPipelineCache(dev, pipelineCache, nil);
 	pipelineCache = VK_NULL_HANDLE;
@@ -4442,8 +5278,12 @@ closeState(void)
 		if(parts[i]){
 			destroyUniformRings(&parts[i]->uniforms);
 			streamDestroyPart(parts[i]->context.stream);
-			if(parts[i]->batch)
+			if(parts[i]->batch){
 				free(parts[i]->batch->cmds);
+				free(parts[i]->batch->draws);
+				free(parts[i]->batch->order);
+				free(parts[i]->batch->lightSets);
+			}
 			delete parts[i]->batch;
 			delete parts[i];
 			parts[i] = nil;

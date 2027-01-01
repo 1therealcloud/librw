@@ -30,7 +30,7 @@ int32 nativeRasterOffset;
 
 #ifdef RW_VULKAN
 
-// all uncompressed textures are kept as RGBA8, like gl3 on gles
+// all uncompressed textures but allocate16's are kept as RGBA8, like gl3 on gles
 #define TEXFORMAT VK_FORMAT_R8G8B8A8_UNORM
 
 static int32
@@ -631,6 +631,38 @@ allocateETC(Raster *raster, int32 numLevels)
 #endif
 }
 
+void
+allocate16(Raster *raster, int32 numLevels, bool32 hasAlpha)
+{
+#ifdef RW_VULKAN
+	assert(raster->type == Raster::TEXTURE);
+
+	VkRaster *natras = GETVKRASTEREXT(raster);
+	switch(raster->format & 0xF00){
+	case Raster::C4444: natras->format = VK_FORMAT_B4G4R4A4_UNORM_PACK16; break;
+	case Raster::C1555: natras->format = VK_FORMAT_A1R5G5B5_UNORM_PACK16; break;
+	case Raster::C565: natras->format = VK_FORMAT_R5G6B5_UNORM_PACK16; break;
+	default: assert(0 && "not a 16 bit format");
+	}
+	natras->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+	natras->hasAlpha = hasAlpha;
+	natras->bpp = 2;
+	raster->depth = 16;
+	raster->stride = raster->width*2;
+
+	if(raster->format & Raster::MIPMAP)
+		natras->numLevels = numLevels;
+	natras->autogenMipmap = 0;
+	natras->numMips = natras->numLevels;
+
+	raster->originalStride = raster->stride;
+
+	if(createImage(raster, VK_IMAGE_USAGE_SAMPLED_BIT |
+	               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+		raster->flags &= ~Raster::DONTALLOCATE;
+#endif
+}
+
 Raster*
 rasterCreate(Raster *raster)
 {
@@ -1070,6 +1102,35 @@ rasterFromImage(Raster *raster, Image *image)
 	return 1;
 }
 
+// allocate16's pixels
+static void
+conv_RGBA8888_from_B4G4R4A4(uint8 *out, uint8 *in)
+{
+	out[0] = (in[0] >> 4)*17;
+	out[1] = (in[1] & 15)*17;
+	out[2] = (in[1] >> 4)*17;
+	out[3] = (in[0] & 15)*17;
+}
+
+static void
+conv_RGBA8888_from_A1R5G5B5(uint8 *out, uint8 *in)
+{
+	uint32 v = in[0] | in[1]<<8;
+	out[0] = (v>>10 & 31)*255/31;
+	out[1] = (v>>5 & 31)*255/31;
+	out[2] = (v & 31)*255/31;
+	out[3] = v>>15 ? 255 : 0;
+}
+
+static void
+conv_RGB888_from_R5G6B5(uint8 *out, uint8 *in)
+{
+	uint32 v = in[0] | in[1]<<8;
+	out[0] = (v>>11)*255/31;
+	out[1] = (v>>5 & 63)*255/63;
+	out[2] = (v & 31)*255/31;
+}
+
 Image*
 rasterToImage(Raster *raster)
 {
@@ -1115,8 +1176,17 @@ rasterToImage(Raster *raster)
 	void (*conv)(uint8 *out, uint8 *in) = nil;
 	switch(raster->format & 0xF00){
 	case Raster::C1555:
-		depth = 16;
-		conv = conv_ARGB1555_from_RGBA8888;
+		// either kept as it is or as rgba8
+		depth = natras->bpp == 2 ? 32 : 16;
+		conv = natras->bpp == 2 ? conv_RGBA8888_from_A1R5G5B5 : conv_ARGB1555_from_RGBA8888;
+		break;
+	case Raster::C4444:
+		depth = 32;
+		conv = conv_RGBA8888_from_B4G4R4A4;
+		break;
+	case Raster::C565:
+		depth = 24;
+		conv = conv_RGB888_from_R5G6B5;
 		break;
 	case Raster::C8888:
 		depth = 32;
@@ -1130,8 +1200,6 @@ rasterToImage(Raster *raster)
 
 	default:
 	case Raster::C555:
-	case Raster::C565:
-	case Raster::C4444:
 	case Raster::LUM8:
 		RWERROR((ERR_INVRASTER));
 		return nil;

@@ -52,7 +52,8 @@ void streamPushConstants(VkPipelineLayout layout, VkShaderStageFlags stages, uin
 void streamBindVertexBuffers(uint32 first, uint32 count, const VkBuffer *buffers, const VkDeviceSize *offsets);
 void streamBindIndexBuffer(VkBuffer buffer, VkDeviceSize offset);
 void streamDraw(uint32 numVertices, uint32 firstVertex);
-void streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset, uint32 instance = 0);
+void streamDrawIndexed(uint32 numIndices, uint32 firstIndex, int32 vertexOffset,
+	uint32 firstInstance = 0, uint32 numInstances = 1);
 void streamVertexInput(uint32 numBindings, const VkVertexInputBindingDescription2EXT *bindings,
 	uint32 numAttribs, const VkVertexInputAttributeDescription2EXT *attribs);
 void streamBarrier(const VkImageMemoryBarrier2 *barrier);

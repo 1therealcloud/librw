@@ -76,7 +76,7 @@ void flushUniforms(void);	// object/scene/state uniforms into ring buffer, binds
 void batchFreeCache(InstanceDataHeader *header);
 // a header got another vertex buffer, the models follow before the next dispatch
 void sceneMoveVertices(void);
-void bindBatchSet(void);
+void batchDrawRun(void);
 
 // textures
 void evictRaster(Raster *raster);
