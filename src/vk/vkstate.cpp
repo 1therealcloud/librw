@@ -3586,6 +3586,7 @@ struct MergeMesh
 	uint32 firstIndex, numIndices;
 	uint32 firstVertex, numVertices;
 	uint32 colorVersion;
+	uint32 used;	// a group's: the frame
 };
 struct MergeModel
 {
@@ -3702,6 +3703,19 @@ freeMergeBufferCB(void *arg)
 	delete b;
 }
 
+// a quarter of it wasn't drawn in the last frame, to either limit
+static bool32
+isMergeStale(const MergeModel *m)
+{
+	uint32 numMeshes = 0, numVertices = 0;
+	for(const MergeMesh &mesh : m->meshes)
+		if(mergeFrame - mesh.used <= 1){
+			numMeshes++;
+			numVertices += mesh.numVertices;
+		}
+	return numMeshes*4 <= m->meshes.size()*3 && numVertices*4 <= (m->numVertices + m->added.size())*3;
+}
+
 static void
 retireMergeBuffer(MergeModel *m)
 {
@@ -3724,10 +3738,13 @@ beginMergeFrame(void)
 	for(VkDescriptorPool pool : s->pools)
 		vkResetDescriptorPool(vkGlobals.device, pool, 0);
 	s->sets.clear();
+	bool32 remade = 0;
 	for(auto it = mergeModels.begin(); it != mergeModels.end();){
 		MergeModel *m = it->second;
-		// a full one is made again of what's drawn now
-		if(mergeFrame - m->used > MERGE_KEEP || m->full && mergeFrame - m->made > MERGE_KEEP){
+		// a full one is made again of what's drawn now, one a frame: the fading buildings' fill up as the camera moves
+		bool32 remake = m->full && (mergeFrame - m->made > MERGE_KEEP || !remade && isMergeStale(m));
+		if(remake || mergeFrame - m->used > MERGE_KEEP){
+			remade |= remake;
 			retireMergeBuffer(m);
 			delete m;
 			it = mergeModels.erase(it);
@@ -4102,6 +4119,7 @@ mergeMesh(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, Insta
 			}else if(bp->slotStamps[it->second] != bp->groupStamp)
 				slot = it->second;
 		}
+		m->meshes[slot].used = mergeFrame;
 	}
 	bp->slotStamps[slot] = bp->groupStamp;
 
