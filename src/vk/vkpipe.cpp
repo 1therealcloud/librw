@@ -107,6 +107,7 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	getVkHeader(header)->pnOffsets = nil;
 	getVkHeader(header)->pnState = 0;
 	getVkHeader(header)->batch = nil;
+	getVkHeader(header)->merged = nil;
 	rtInitHeader(header);
 
 	if(header->totalNumIndex){
@@ -333,7 +334,8 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 	}
 
 	if(reinstance)
-		uploadVertexBuffer(header, geo->lockedSinceInst&Geometry::LOCKVERTICES);
+		uploadVertexBuffer(header, geo->lockedSinceInst&Geometry::LOCKVERTICES,
+			(geo->lockedSinceInst & ~Geometry::LOCKPRELIGHT) == 0);
 	else
 		uploadBuffer(&getVkHeader(header)->vbo, header->vertexBuffer,
 			header->totalNumVertex*attribs[0].stride);
@@ -342,15 +344,17 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 // a reinstance may overwrite a buffer the gpu still reads,
 // so make a fresh one and retire the old
 void
-uploadVertexBuffer(InstanceDataHeader *header, bool32 moved)
+uploadVertexBuffer(InstanceDataHeader *header, bool32 moved, bool32 onlyColors)
 {
 	uint32 size = header->totalNumVertex*header->attribDesc[0].stride;
 	VkBuf vbo;
 	createBuffer(&vbo, size, header->attribDesc[0].stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
 	uploadBuffer(&vbo, header->vertexBuffer, size);
-	gpuUpload([header, vbo, moved] {
+	gpuUpload([header, vbo, moved, onlyColors] {
 		InstanceDataHeaderVk *h = getVkHeader(header);
 		rtReleaseHeader(header, moved);
+		if(!onlyColors)
+			h->shapeSerial = h->rtSerial;
 		deleteBuffer(&h->vbo);
 		h->vbo = vbo;
 		sceneMoveVertices();

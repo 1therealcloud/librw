@@ -90,7 +90,7 @@ struct StreamDynState
 	VkBool32 depthTest, depthWrite;
 	VkCompareOp depthCompare;
 	VkBool32 stencilTest;
-	VkStencilOp stencilFail, stencilPass, stencilZFail;
+	VkStencilOp stencilFail, stencilPass, stencilZFail, stencilBackZFail;
 	VkCompareOp stencilCompare;
 	uint32 stencilRef, stencilMask, stencilWriteMask;
 };

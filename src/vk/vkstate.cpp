@@ -77,8 +77,10 @@ lendStates(bool32 on)
 }
 
 VkPipelineLayout pipelineLayout;
+// its textures are NUM_MERGE_TEXTURES ones. set 0 and the push constants are the same as the other's
+static VkPipelineLayout mergePipelineLayout;
 uint32 recordSerial = 1;
-static VkDescriptorSetLayout uniformSetLayout, textureSetLayout;
+static VkDescriptorSetLayout uniformSetLayout, textureSetLayout, mergeSetLayout;
 static VkPipelineCache pipelineCache;
 static char cacheDir[1024];
 
@@ -333,9 +335,16 @@ packDynState(const VkDynState *s)
 	if(s->depthTest)
 		k |= 1<<7 | (s->depthWrite ? 1<<8 : 0) | s->depthCompare<<9;
 	if(s->stencilTest)
-		k |= 1<<12 | s->stencilFail<<13 | s->stencilPass<<16 | s->stencilZFail<<19 | s->stencilCompare<<22;
+		k |= 1<<12 | s->stencilFail<<13 | s->stencilPass<<16 | s->stencilZFail<<19 | s->stencilCompare<<22 |
+			s->stencilBackZFail<<25;
 	return k;
 }
+
+// in a key's blend: the colour stays as it is, and nothing's discarded either
+enum {
+	BLEND_KEEPS_COLOR = 1<<9,
+	BLEND_NO_FRAGMENTS = 1<<10
+};
 
 static VkResult
 createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipeline *pipeline)
@@ -419,8 +428,8 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	blendAttach.srcAlphaBlendFactor = blendAttach.srcColorBlendFactor;
 	blendAttach.dstAlphaBlendFactor = blendAttach.dstColorBlendFactor;
 	blendAttach.alphaBlendOp = VK_BLEND_OP_ADD;
-	blendAttach.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-		VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	blendAttach.colorWriteMask = (key->blend & BLEND_KEEPS_COLOR) ? 0 : VK_COLOR_COMPONENT_R_BIT |
+		VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 
 	VkPipelineColorBlendStateCreateInfo blend = {};
 	blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -460,6 +469,7 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 		depthStencil.front.depthFailOp = (VkStencilOp)(k>>19 & 7);
 		depthStencil.front.compareOp = (VkCompareOp)(k>>22 & 7);
 		depthStencil.back = depthStencil.front;
+		depthStencil.back.depthFailOp = (VkStencilOp)(k>>25 & 7);
 	}
 	if(vkGlobals.vertexInputDynamic)
 		dyn[numDyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
@@ -482,7 +492,8 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
 	info.pNext = &rendering;
 	info.flags = flags;
-	info.stageCount = tess ? 4 : 2;
+	// optimisation: only the depth and stencil are wanted, the fragment shader isn't run for them
+	info.stageCount = tess ? 4 : (key->blend & BLEND_NO_FRAGMENTS) ? 1 : 2;
 	info.pStages = stages;
 	info.pTessellationState = tess ? &tessState : nil;
 	info.pVertexInputState = vkGlobals.vertexInputDynamic ? nil : &vertexInput;
@@ -493,7 +504,7 @@ createPipeline(const PipelineRecord *rec, VkPipelineCreateFlags flags, VkPipelin
 	info.pDepthStencilState = &depthStencil;
 	info.pColorBlendState = &blend;
 	info.pDynamicState = &dynamic;
-	info.layout = pipelineLayout;
+	info.layout = isMergeShader(key->shader) ? mergePipelineLayout : pipelineLayout;
 
 	*pipeline = VK_NULL_HANDLE;
 	return vkCreateGraphicsPipelines(vkGlobals.device, pipelineCache, 1, &info, nil, pipeline);
@@ -1210,6 +1221,7 @@ setRenderState(int32 state, void *pvalue)
 	case STENCILZFAIL:
 		dc->rwStateCache.stencilzfail = value;
 		dc->curDynState.stencilZFail = stencilOpMap[value < nelem(stencilOpMap) ? value : 0];
+		dc->curDynState.stencilBackZFail = dc->curDynState.stencilZFail;
 		break;
 	case STENCILPASS:
 		dc->rwStateCache.stencilpass = value;
@@ -1381,6 +1393,7 @@ resetRenderState(void)
 	dc->curDynState.stencilFail = VK_STENCIL_OP_KEEP;
 	dc->rwStateCache.stencilzfail = STENCILKEEP;
 	dc->curDynState.stencilZFail = VK_STENCIL_OP_KEEP;
+	dc->curDynState.stencilBackZFail = VK_STENCIL_OP_KEEP;
 	dc->rwStateCache.stencilpass = STENCILKEEP;
 	dc->curDynState.stencilPass = VK_STENCIL_OP_KEEP;
 	dc->rwStateCache.stencilfunc = STENCILALWAYS;
@@ -1583,7 +1596,7 @@ flushDynamicState(void)
 	if(o->stencilTest != c->stencilTest)
 		mask |= DYN_STENCIL_TEST;
 	if(o->stencilFail != c->stencilFail || o->stencilPass != c->stencilPass ||
-	   o->stencilZFail != c->stencilZFail || o->stencilCompare != c->stencilCompare)
+	   o->stencilZFail != c->stencilZFail || o->stencilBackZFail != c->stencilBackZFail || o->stencilCompare != c->stencilCompare)
 		mask |= DYN_STENCIL_OP;
 	if(o->stencilRef != c->stencilRef)
 		mask |= DYN_STENCIL_REF;
@@ -1609,6 +1622,7 @@ flushDynamicState(void)
 	s.stencilFail = c->stencilFail;
 	s.stencilPass = c->stencilPass;
 	s.stencilZFail = c->stencilZFail;
+	s.stencilBackZFail = c->stencilBackZFail;
 	s.stencilCompare = c->stencilCompare;
 	s.stencilRef = c->stencilRef;
 	s.stencilMask = c->stencilMask;
@@ -1634,6 +1648,13 @@ setCoarseShading(bool32 coarse)
 	dc->curDynState.shadingRate = coarse ? 2 : 1;
 }
 
+// until the next STENCILZFAIL, which is for both sides
+void
+setStencilBackZFail(uint32 op)
+{
+	dc->curDynState.stencilBackZFail = stencilOpMap[op < nelem(stencilOpMap) ? op : 0];
+}
+
 void
 setFarDepthState(bool32 on)
 {
@@ -1654,6 +1675,9 @@ bindPipeline(int shader)
 	uint32 blend = 0;
 	if(dc->rwStateCache.blendEnable)
 		blend = 1 | dc->rwStateCache.srcblend<<1 | dc->rwStateCache.destblend<<5;
+	// optimisation: a blend that only puts the same colour back reads and writes the whole target for nothing
+	if(dc->rwStateCache.blendEnable && dc->rwStateCache.srcblend == BLENDZERO && dc->rwStateCache.destblend == BLENDONE)
+		blend = BLEND_KEEPS_COLOR | (dc->alphaFunc == ALPHAALWAYS ? BLEND_NO_FRAGMENTS : 0);
 	uint32 topo = topologyClass(dc->curDynState.topology);
 	uint32 dynState = vkGlobals.extendedDynamicState ? 0 : packDynState(&dc->curDynState);
 	// a dynamic vertex layout is set on the command buffer, not part of the pipeline
@@ -2246,11 +2270,11 @@ getTextureSet(Raster **rasters, VkImageView *views, VkSampler *samplers)
 }
 
 static void
-bindTextureSet(VkDescriptorSet set)
+bindTextureSet(VkDescriptorSet set, VkPipelineLayout layout = pipelineLayout)
 {
 	if(set != dc->boundTexSet){
 		dc->boundTexSet = set;
-		streamBindSets(pipelineLayout, SET_TEXTURES, 1, &set, 0, nil);
+		streamBindSets(layout, SET_TEXTURES, 1, &set, 0, nil);
 	}
 }
 
@@ -2325,6 +2349,35 @@ flushTextures(void)
 	bindTextureSet(set);
 }
 
+// the raster can be sampled by the next draw, false for a part that can't have it. it may restart the rendering
+static bool32
+makeReadable(Raster *r, int32 stage)
+{
+	VkRaster *natras = GETVKRASTEREXT(r);
+	if(dc->stream){
+		// preparePartRaster's were readable where the part is, the main thread may be past that
+		if(natras->useSerial == recordSerial)
+			return 1;
+		// a part can't leave the rendering it's in
+		if(natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
+			if(natras->image != VK_NULL_HANDLE)
+				fprintf(stderr, "a part's texture isn't readable: stage %d, type %d, format %X, %dx%d, layout %d, used %u, now %u\n",
+					stage, r->type, r->format, r->width, r->height, natras->layout, natras->useSerial, recordSerial);
+			assert(natras->image == VK_NULL_HANDLE);
+			return 0;
+		}
+		natras->useSerial = recordSerial;
+		return 1;
+	}
+	natras->useSerial = recordSerial;
+	if(natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
+		endRendering();
+		queueTransitionRaster(r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		beginRendering();
+	}
+	return 1;
+}
+
 void
 flushUniforms(void)
 {
@@ -2395,30 +2448,8 @@ flushUniforms(void)
 	if(dc->textureSetDirty || dc->texCheckDirty){
 		for(int i = 0; i < NUM_TEXTURE_BINDINGS; i++){
 			Raster *r = dc->rwStateCache.texstage[i].raster;
-			if(r == nil)
-				continue;
-			VkRaster *natras = GETVKRASTEREXT(r);
-			if(dc->stream){
-				// preparePartRaster's were readable where the part is, the main thread may be past that
-				if(natras->useSerial == recordSerial)
-					continue;
-				// a part can't leave the rendering it's in
-				if(natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
-					if(natras->image != VK_NULL_HANDLE)
-						fprintf(stderr, "a part's texture isn't readable: stage %d, type %d, format %X, %dx%d, layout %d, used %u, now %u\n",
-							i, r->type, r->format, r->width, r->height, natras->layout, natras->useSerial, recordSerial);
-					assert(natras->image == VK_NULL_HANDLE);
-					dc->rwStateCache.texstage[i].raster = nil;
-				}else
-					natras->useSerial = recordSerial;
-				continue;
-			}
-			natras->useSerial = recordSerial;
-			if(natras->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
-				endRendering();
-				queueTransitionRaster(r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-				beginRendering();
-			}
+			if(r && !makeReadable(r, i))
+				dc->rwStateCache.texstage[i].raster = nil;
 		}
 		dc->texCheckDirty = 0;
 	}
@@ -2502,7 +2533,7 @@ struct MergeRecord
 	float32 world[3][4];	// right, up and at, the position in w
 	uint32 color;
 	uint32 surfProps[2];	// halves as BatchDraw's: ambient, specular, diffuse, its power
-	uint32 flags;
+	uint32 flags;	// the app's, the texture's place in its draw's set <<8, the env map's <<12
 	uint32 envFactor[2];
 	uint32 envXform[2];
 };
@@ -2515,6 +2546,8 @@ struct MergeDraw
 	Texture *texture, *envTexture;
 	bool32 noTexture, noEnvTexture;
 	int32 lights;
+	uint32 group;	// batchGroup's count
+	int32 textures;	// a blended one's in mergeTable, once it's made
 	MergeRecord record;
 };
 // a context's pass and its buckets and commands since the last flush
@@ -2536,12 +2569,17 @@ struct BatchPass
 	BatchLightSet *lightSets;	// since batchBegin
 	int32 numLightSets, maxLightSets;
 	// the merged meshes, a group's are from groups' on
-	int32 mergeShader = -1;
+	int32 mergeShader = -1, mergeBlendedShader = -1;
+	int32 numDefaults = -1;	// batchDefaults' meshes, -1 it's off
 	MergeModel *group = nil;	// nil they're not merged
 	uint32 groupStamp = 0;
 	uint32 slotStamps[256] = {};	// the group the slot was last drawn in
 	std::vector<MergeDraw> merged;
 	std::vector<uint32> groups;
+	std::vector<MergeDraw> blended;	// since batchBegin
+	std::vector<MergeDraw> statics;	// batchAtomic's
+	MergeModel *staticPage;	// of the item batchAtomic is at
+	uint32 staticSerial;	// this flush's
 };
 struct BatchIndirect
 {
@@ -2686,7 +2724,7 @@ batchReady(void)
 }
 
 bool32
-batchBegin(Shader *shader, Shader *merged)
+batchBegin(Shader *shader, Shader *merged, Shader *mergedBlended)
 {
 	if(dc->batch == nil)
 		dc->batch = new BatchPass();
@@ -2695,11 +2733,14 @@ batchBegin(Shader *shader, Shader *merged)
 	if(shader == nil || !batchReady())
 		return 0;
 	bp->shader = shader->id;
+	bp->numDefaults = -1;
 	clearBuckets(bp);
 	if(!batchIndirect()){
 		bp->lastNumLights = -1;
 		bp->numLightSets = 0;
 		bp->mergeShader = merged ? merged->id : -1;
+		bp->mergeBlendedShader = mergedBlended ? mergedBlended->id : -1;
+		bp->blended.clear();
 		return 1;
 	}
 	if(memcmp(dc->uniformScene.batchAddr, batchAddr, sizeof(batchAddr)) != 0){
@@ -2725,6 +2766,8 @@ struct BatchCacheMesh
 	float32 envFactor[4];
 	uint32 numIndex, firstIndex;
 	int32 vertexOffset;
+	RGBA recColor;
+	bool32 noMerge;
 };
 struct BatchCache
 {
@@ -2743,6 +2786,7 @@ struct BatchCache
 	BatchCacheMesh meshes[1];
 };
 
+static void freeStatics(InstanceDataHeader *header);
 static void sceneUpdateModel(BatchCache *c, InstanceDataHeader *header);
 static void sceneFreeModel(int32 model);
 
@@ -2764,6 +2808,7 @@ void
 batchFreeCache(InstanceDataHeader *header)
 {
 	sceneFreeCache(&getVkHeader(header)->batch);
+	freeStatics(header);
 }
 
 static int32
@@ -2907,6 +2952,7 @@ buildCache(BatchCache **cache, const DrawItem *item, InstanceDataHeader *header,
 		bm.envTexture = nil;
 		memset(bm.envFactor, 0, sizeof(bm.envFactor));
 		bm.flags = 0;
+		bm.noMerge = 0;
 		cm->kind = cb(item, header, inst, &bm);
 		if(cm->kind == BATCH_MESH_SKIP){
 			c->skipped = 1;
@@ -2928,6 +2974,8 @@ buildCache(BatchCache **cache, const DrawItem *item, InstanceDataHeader *header,
 		cm->envTexture = bm.envTexture;
 		memcpy(cm->envFactor, bm.envFactor, sizeof(cm->envFactor));
 		convColor(&cm->matColor, &bm.color);
+		cm->recColor = bm.color;
+		cm->noMerge = bm.noMerge;
 		cm->recSurfProps[0] = cm->surfProps.ambient;
 		cm->recSurfProps[1] = cm->surfProps.specular;
 		cm->recSurfProps[2] = cm->surfProps.diffuse;
@@ -3007,6 +3055,49 @@ findLightSet(const BatchLights *l, int32 n)
 	return bp->numLightSets++;
 }
 
+// whether b is a but for its strength, k then
+static bool32
+scaledColor(const RGBAf *a, const RGBAf *b, float32 *k)
+{
+	const float32 *x = &a->red, *y = &b->red;
+	int32 m = x[0] > x[1] ? 0 : 1;
+	if(x[2] > x[m])
+		m = 2;
+	float32 s = *k >= 0.0f ? *k : x[m] > 0.0f ? y[m]/x[m] : 1.0f;
+	for(int32 i = 0; i < 3; i++)
+		if(fabsf(x[i]*s - y[i]) > 1.0f/2048.0f)
+			return 0;
+	*k = s;
+	return 1;
+}
+
+// the pass's set of the same lights but brighter or dimmer, which the record's surface properties make up for. as
+// objects are lit by where they stand, findLightSet has one for each of them
+static int32
+findScaledLightSet(const BatchLights *l, int32 n, float32 *ambient, float32 *diffuse)
+{
+	BatchPass *bp = dc->batch;
+	for(int32 i = 0; i < bp->numLightSets; i++){
+		const BatchLightSet *s = &bp->lightSets[i];
+		*ambient = *diffuse = -1.0f;
+		if(s->num != n || !scaledColor(&s->lights.ambLight, &l->ambLight, ambient) ||
+		   memcmp(s->lights.lightParams, l->lightParams, n*sizeof(V4d)) != 0 ||
+		   memcmp(s->lights.lightPosition, l->lightPosition, n*sizeof(V4d)) != 0 ||
+		   memcmp(s->lights.lightDirection, l->lightDirection, n*sizeof(V4d)) != 0)
+			continue;
+		int32 j = 0;
+		while(j < n && scaledColor(&s->lights.lightColor[j], &l->lightColor[j], diffuse))
+			j++;
+		if(j < n || *ambient > 4.0f || *diffuse > 4.0f)
+			continue;
+		if(n == 0)
+			*diffuse = 1.0f;
+		return i;
+	}
+	*ambient = *diffuse = 1.0f;
+	return findLightSet(l, n);
+}
+
 // the last setLights' as a set, -1 when the frame's are used up
 static int32
 batchCurLights(void)
@@ -3031,6 +3122,10 @@ batchCurLights(void)
 	}
 	return bp->lastLightSet;
 }
+
+struct MergeStatics;
+static const MergeStatics *getStatics(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, const BatchCache *c);
+static bool32 mergeStatic(BatchPass *bp, const MergeStatics *s, int32 i, const DrawItem *item, const BatchCacheMesh *cm, int32 lights);
 
 bool32
 batchAtomic(const DrawItem *item, InstanceDataHeader *header, BatchMeshCB cb, uint32 gen, bool32 *skipped)
@@ -3069,9 +3164,12 @@ batchAtomic(const DrawItem *item, InstanceDataHeader *header, BatchMeshCB cb, ui
 	// upload mid frame is all that would go out before its draws
 	RawMatrix world;
 	convMatrix(&world, (Matrix*)&item->world);
+	const MergeStatics *statics = getStatics(bp, item, header, c);
 	for(int32 i = 0; i < c->numMeshes; i++){
 		BatchCacheMesh *cm = &c->meshes[i];
 		if(cm->kind != BATCH_MESH_DRAW)
+			continue;
+		if(statics && mergeStatic(bp, statics, i, item, cm, lights))
 			continue;
 		uint32 index = vkGlobals.frame*BATCH_DRAWS + first++;
 		BatchDraw *d = batchIndirect() ? (BatchDraw*)(batchData + (VkDeviceSize)index*sizeof(BatchDraw)) :
@@ -3099,7 +3197,7 @@ batchAtomic(const DrawItem *item, InstanceDataHeader *header, BatchMeshCB cb, ui
 	return 1;
 }
 
-static bool32 mergeMesh(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, int32 lights);
+static bool32 mergeMesh(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, int32 lights, bool32 blended);
 
 bool32
 batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, BatchRecord *record)
@@ -3113,8 +3211,22 @@ batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, 
 	if(!batchTexture(mesh->texture, &slot, &sampler) || !batchTexture(mesh->envTexture, &envSlot, &envSampler))
 		return 0;
 	int32 lights = batchCurLights();
-	if(bp->group && !record && mergeMesh(bp, item, header, inst, mesh, lights))
+	if(record){
+		record->header = header;
+		record->inst = inst;
+		record->index = 0;
+		record->texture = mesh->texture;
+		record->envTexture = mesh->envTexture;
+		record->pass = bp;
+		record->lights = lights;
+		record->merged = -1;
+	}
+	if(bp->group && !mesh->noMerge && (!record || bp->mergeBlendedShader >= 0) &&
+	   mergeMesh(bp, item, header, inst, mesh, lights, record != nil)){
+		if(record)
+			record->merged = bp->blended.size()-1;
 		return 1;
+	}
 	int32 bucket = record ? 0 : findBucket(header, mesh->texture, mesh->envTexture, lights);
 	if(lights < 0 || bucket < 0)
 		return 0;
@@ -3152,13 +3264,7 @@ batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, 
 	memcpy(d->envFactor, mesh->envFactor, sizeof(d->envFactor));
 	dc->curFrameStats.numBatched++;
 	if(record){
-		record->header = header;
-		record->inst = inst;
 		record->index = index;
-		record->texture = mesh->texture;
-		record->envTexture = mesh->envTexture;
-		record->pass = bp;
-		record->lights = lights;
 		return 1;
 	}
 
@@ -3171,6 +3277,62 @@ batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, 
 	bc->cmd.firstInstance = index;
 	bc->bucket = bucket;
 	bp->buckets[bucket].numDraws++;
+	return 1;
+}
+
+static uint32 packHalves(float32 x, float32 y);
+
+void
+batchDefaults(void)
+{
+	if(dc->batch && dc->batch->shader >= 0)
+		dc->batch->numDefaults = 0;
+}
+
+// optimisation: what peds carry and wear, mostly
+bool32
+batchDefault(const DrawItem *item, InstanceDataHeader *header)
+{
+	enum { GROUP = 0x80000000, GROUP_MESHES = 100 };
+	BatchPass *bp = dc->batch;
+	if(bp == nil || bp->shader < 0 || bp->numDefaults < 0 || !rw::GetRenderState(ZWRITEENABLE) || !rw::GetRenderState(ZTESTENABLE))
+		return 0;
+	int32 n = header->numMeshes;
+	for(int32 i = 0; i < n; i++){
+		const DrawMesh *mesh = &item->meshes[i];
+		if(header->inst[i].vertexAlpha || mesh->color.alpha != 0xFF ||
+		   mesh->texture && mesh->texture->raster && rasterHasAlpha(mesh->texture->raster))
+			return 0;
+	}
+	// a flush ends the group
+	if(bp->group == nil || bp->numDefaults/GROUP_MESHES != (bp->numDefaults+n)/GROUP_MESHES)
+		batchGroup(GROUP + (bp->numDefaults+n)/GROUP_MESHES);
+	bp->numDefaults += n;
+	size_t firstMerged = bp->merged.size();
+	for(int32 i = 0; i < n; i++){
+		static const RGBA white = { 255, 255, 255, 255 };
+		BatchMesh bm = {};
+		bm.color = item->flags & Geometry::MODULATE ? item->meshes[i].color : white;
+		bm.texture = item->meshes[i].texture;
+		bm.noEnvTexture = 1;
+		// the plain shader takes the world matrix as it is
+		bm.envXform[3] = 1.0f;
+		// drawn again as usual the ones before are the same
+		if(!batchMesh(item, header, &header->inst[i], &bm))
+			return 0;
+	}
+	if(bp->merged.size() < firstMerged + n)
+		return 1;
+	// all of them merged, as the same light where it's only its strength that isn't
+	float32 ambient, diffuse;
+	int32 lights = findScaledLightSet((const BatchLights*)&dc->uniformObject, dc->numLights, &ambient, &diffuse);
+	for(int32 i = 0; i < n; i++){
+		MergeDraw *d = &bp->merged[firstMerged + i];
+		const SurfaceProperties &surfProps = item->meshes[i].surfaceProps;
+		d->lights = lights;
+		d->record.surfProps[0] = packHalves(surfProps.ambient*ambient, 0.0f);
+		d->record.surfProps[1] = packHalves(surfProps.diffuse*diffuse, 0.0f);
+	}
 	return 1;
 }
 
@@ -3234,6 +3396,11 @@ recordCmd(const BatchRecord *r, VkDrawIndexedIndirectCommand *c)
 void
 batchDrawRun(void)
 {
+	if(dc->mergeSet){
+		bindTextureSet(dc->mergeSet, mergePipelineLayout);
+		streamDrawIndexed(dc->mergeNum, dc->mergeFirst, 0);
+		return;
+	}
 	bindBatchSet();
 	if(batchIndirect() && dc->batchRun > 1){
 		batchDrawIndirect(dc->batchRunFirst, dc->batchRun);
@@ -3247,6 +3414,18 @@ batchDrawRun(void)
 	dc->curFrameStats.numDraws += dc->batchRun - 1;
 }
 
+static void
+setPassLights(const BatchPass *bp, int32 lights)
+{
+	const BatchLightSet *s = &bp->lightSets[lights];
+	BatchLights *cur = (BatchLights*)&dc->uniformObject;
+	if(s->num != dc->numLights || !sameLights(cur, &s->lights, s->num)){
+		*cur = s->lights;
+		dc->numLights = s->num;
+		dc->objectDirty = 1;
+	}
+}
+
 // without bindless what the records don't have: the textures, and of the object's uniforms the lights
 static void
 setBatchBucket(Texture *texture, Texture *envTexture, const BatchPass *bp, int32 lights)
@@ -3257,14 +3436,10 @@ setBatchBucket(Texture *texture, Texture *envTexture, const BatchPass *bp, int32
 	}
 	setTexture(0, texture);
 	setTexture(1, envTexture);
-	const BatchLightSet *s = &bp->lightSets[lights];
-	BatchLights *cur = (BatchLights*)&dc->uniformObject;
-	if(s->num != dc->numLights || !sameLights(cur, &s->lights, s->num)){
-		*cur = s->lights;
-		dc->numLights = s->num;
-		dc->objectDirty = 1;
-	}
+	setPassLights(bp, lights);
 }
+
+static int32 drawMergedRecords(const BatchRecord *records, int32 n);
 
 int32
 batchDrawRecords(Shader *shader, const BatchRecord *records, int32 stride, int32 n)
@@ -3273,11 +3448,15 @@ batchDrawRecords(Shader *shader, const BatchRecord *records, int32 stride, int32
 	// with bindless they're one indirect draw
 	dc->batchRecords = records;
 	dc->batchRecordStride = stride;
+	if(records->merged >= 0)
+		return drawMergedRecords(records, n);
 	InstanceDataHeader *header = records->header;
 	InstanceDataHeaderVk *h = getVkHeader(header);
 	int32 run = 1;
 	for(; run < n; run++){
 		const BatchRecord *r = runRecord(run);
+		if(r->merged >= 0)
+			break;
 		InstanceDataHeaderVk *rh = getVkHeader(r->header);
 		if(rh->vbo.buffer != h->vbo.buffer || rh->ibo.buffer != h->ibo.buffer || rh->layout.hash != h->layout.hash ||
 		   r->header->primType != header->primType)
@@ -3374,9 +3553,11 @@ flushBuckets(BatchPass *bp)
 }
 
 /*
- * merged meshes: without bindless a group's (batchGroup) opaque meshes with the same textures are one draw, draws are
- * what took longest on adreno 6xx. a model's vertex buffer has the meshes drawn with its key so far, each vertex with its
- * mesh's slot, where its record is in the group's table, a uniform block in place of the bones. a mesh drawn
+ * merged meshes: without bindless a group's (batchGroup) opaque meshes are one draw, draws are what took longest on
+ * adreno 6xx. so are its blended ones one after another with the same state. a draw has a set of up to
+ * NUM_MERGE_TEXTURES textures, a mesh's record which of them it samples, and the shader branches on that.
+ * batchAtomic's are merged by where they stand, see getStatics. a model's vertex buffer has the meshes drawn with its
+ * key so far, each vertex with its mesh's slot, where its record is in the group's table, a uniform block in place of the bones. a mesh drawn
  * more than once in a group (the wheels) is there as often. the indices of what's drawn are copied for every draw
  */
 
@@ -3393,12 +3574,18 @@ enum {
 	MERGE_SLOTS = MERGE_TABLE/sizeof(MergeRecord),
 	MERGE_VERTICES = 65536,
 	MERGE_INDICES = mergeIndexSize/2,	// a frame's
-	MERGE_KEEP = 600	// frames without a draw until it's freed
+	MERGE_KEEP = 600,	// frames without a draw until it's freed
+	// the static pages'
+	STATIC_VERTICES = 16384,
+	STATIC_ADDED = 8192,	// a frame's, the others wait unmerged
+	STATIC_CELL = 256	// units
 };
 static_assert(MERGE_SLOTS <= 256, "the slots are bytes");
 struct MergeMesh
 {
 	uint32 firstIndex, numIndices;
+	uint32 firstVertex, numVertices;
+	uint32 colorVersion;
 };
 struct MergeModel
 {
@@ -3412,23 +3599,66 @@ struct MergeModel
 	std::unordered_map<uint64, uint8> slots;	// by the vertex buffer, mesh and which one in the group
 	uint32 made, used;	// frames
 	bool32 full;
+	// a static page's colours are apart, the day and night ones change often: a copy for each frame in flight
+	uint32 id;	// 0 it isn't one
+	std::vector<uint32> colors;
+	std::vector<uint16> sources;	// the vertices' in their headers
+	uint32 colorVersion, colorVersions[VK_MAX_FRAMES];
+	VkBuffer colorBuf;
+	VmaAllocation colorAlloc;
+	uint8 *colorData;
+};
+// a header's meshes in a page
+struct MergeStatics
+{
+	uint32 page;
+	uint32 shapeSerial, colorSerial;
+	uint32 drawn;	// BatchPass::staticSerial
+	int32 numMeshes;
+	int16 slots[1];	// -1 none
+};
+// a draw's
+struct MergeTextures
+{
+	Texture *tex[NUM_MERGE_TEXTURES];
+	int32 num;
 };
 struct MergeBucket
 {
 	VkCullModeFlags cullMode;
-	Texture *texture, *envTexture;
-	bool32 noTexture, noEnvTexture;
 	int32 lights;
+	MergeTextures textures;
 	uint32 numIndices;
 	uint32 first;
 };
 
 static std::unordered_map<uint32, MergeModel*> mergeModels;
+static std::unordered_map<uint32, MergeModel*> staticPages;	// by id
+static std::unordered_map<uint32, uint32> staticCells;	// the cell's page with room
+static uint32 lastStaticPage, staticAdded;
+static std::atomic<uint32> lastStaticSerial;
 // of these, two parts may have the same model
 static std::mutex mergeLock;
 static uint32 mergeFrame;
 static std::atomic<uint32> mergeReserved, mergeNumIndices;
-static VertexLayout mergeLayout;
+static VertexLayout mergeLayout, staticLayout;
+
+// a frame's sets, made again each time: a raster's view may be another then
+struct MergeSet
+{
+	uint64 hash;
+	VkImageView views[NUM_MERGE_TEXTURES];
+	VkSampler samplers[NUM_MERGE_TEXTURES];
+	VkDescriptorSet set;
+};
+struct MergeSets
+{
+	std::vector<VkDescriptorPool> pools;
+	std::vector<MergeSet> sets;
+};
+static MergeSets mergeSets[VK_MAX_FRAMES];
+static std::mutex mergeSetLock;
+enum { MERGE_SETS_PER_POOL = 128 };
 
 static void
 clearMerged(BatchPass *bp)
@@ -3436,6 +3666,8 @@ clearMerged(BatchPass *bp)
 	bp->merged.clear();
 	bp->groups.clear();
 	bp->group = nil;
+	bp->statics.clear();
+	bp->staticSerial = ++lastStaticSerial;
 }
 
 static uint32
@@ -3476,6 +3708,9 @@ retireMergeBuffer(MergeModel *m)
 	if(m->buf)
 		deferDestroy(freeMergeBufferCB, new MergeOldBuffer{ m->buf, m->alloc });
 	m->buf = VK_NULL_HANDLE;
+	if(m->colorBuf)
+		deferDestroy(freeMergeBufferCB, new MergeOldBuffer{ m->colorBuf, m->colorAlloc });
+	m->colorBuf = VK_NULL_HANDLE;
 }
 
 // before the frame's parts
@@ -3485,6 +3720,10 @@ beginMergeFrame(void)
 	mergeReserved = 0;
 	mergeNumIndices = 0;
 	mergeFrame++;
+	MergeSets *s = &mergeSets[vkGlobals.frame];
+	for(VkDescriptorPool pool : s->pools)
+		vkResetDescriptorPool(vkGlobals.device, pool, 0);
+	s->sets.clear();
 	for(auto it = mergeModels.begin(); it != mergeModels.end();){
 		MergeModel *m = it->second;
 		// a full one is made again of what's drawn now
@@ -3492,6 +3731,16 @@ beginMergeFrame(void)
 			retireMergeBuffer(m);
 			delete m;
 			it = mergeModels.erase(it);
+		}else
+			++it;
+	}
+	staticAdded = 0;
+	for(auto it = staticPages.begin(); it != staticPages.end();){
+		MergeModel *m = it->second;
+		if(mergeFrame - m->used > MERGE_KEEP){
+			retireMergeBuffer(m);
+			delete m;
+			it = staticPages.erase(it);
 		}else
 			++it;
 	}
@@ -3506,6 +3755,113 @@ closeMerge(void)
 		delete it.second;
 	}
 	mergeModels.clear();
+	for(auto &it : staticPages){
+		MergeModel *m = it.second;
+		if(m->buf)
+			vmaDestroyBuffer(vkGlobals.allocator, m->buf, m->alloc);
+		if(m->colorBuf)
+			vmaDestroyBuffer(vkGlobals.allocator, m->colorBuf, m->colorAlloc);
+		delete m;
+	}
+	staticPages.clear();
+	staticCells.clear();
+	for(MergeSets &s : mergeSets){
+		for(VkDescriptorPool pool : s.pools)
+			vkDestroyDescriptorPool(vkGlobals.device, pool, nil);
+		s.pools.clear();
+		s.sets.clear();
+	}
+}
+
+// before the draw's state: it may restart the rendering. null if there's no room for it
+static VkDescriptorSet
+getMergeSet(const MergeTextures *t)
+{
+	MergeSet key;
+	for(int32 i = 0; i < NUM_MERGE_TEXTURES; i++){
+		Texture *tex = i < t->num ? t->tex[i] : nil;
+		Raster *r = tex ? tex->raster : nil;
+		if(r && makeReadable(r, i)){
+			VkRaster *natras = GETVKRASTEREXT(r);
+			key.views[i] = natras->view;
+			key.samplers[i] = getSampler(tex->getFilter(), tex->getAddressU(), tex->getAddressV(),
+				tex->getMaxAnisotropy(), natras->numMips > 1);
+		}else{
+			key.views[i] = whiteView;
+			key.samplers[i] = getSampler(Texture::NEAREST, Texture::WRAP, Texture::WRAP, 1, 0);
+		}
+	}
+	key.hash = fnv1a(key.samplers, sizeof(key.samplers), fnv1a(key.views, sizeof(key.views)));
+
+	std::lock_guard<std::mutex> l(mergeSetLock);
+	MergeSets *s = &mergeSets[vkGlobals.frame];
+	for(const MergeSet &e : s->sets)
+		if(e.hash == key.hash && memcmp(e.views, key.views, sizeof(key.views)) == 0 &&
+		   memcmp(e.samplers, key.samplers, sizeof(key.samplers)) == 0)
+			return e.set;
+	size_t pool = s->sets.size()/MERGE_SETS_PER_POOL;
+	if(pool >= s->pools.size()){
+		VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MERGE_SETS_PER_POOL*NUM_MERGE_TEXTURES };
+		VkDescriptorPoolCreateInfo pinfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+		pinfo.maxSets = MERGE_SETS_PER_POOL;
+		pinfo.poolSizeCount = 1;
+		pinfo.pPoolSizes = &size;
+		VkDescriptorPool p;
+		if(vkCreateDescriptorPool(vkGlobals.device, &pinfo, nil, &p) != VK_SUCCESS)
+			return VK_NULL_HANDLE;
+		s->pools.push_back(p);
+	}
+	VkDescriptorSetAllocateInfo info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	info.descriptorPool = s->pools[pool];
+	info.descriptorSetCount = 1;
+	info.pSetLayouts = &mergeSetLayout;
+	if(vkAllocateDescriptorSets(vkGlobals.device, &info, &key.set) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	VkDescriptorImageInfo images[NUM_MERGE_TEXTURES];
+	for(int32 i = 0; i < NUM_MERGE_TEXTURES; i++)
+		images[i] = { key.samplers[i], key.views[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	write.dstSet = key.set;
+	write.descriptorCount = NUM_MERGE_TEXTURES;
+	write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	write.pImageInfo = images;
+	vkUpdateDescriptorSets(vkGlobals.device, 1, &write, 0, nil);
+	s->sets.push_back(key);
+	return key.set;
+}
+
+// the mesh's textures as some of the draw's and their places in the record, false if they don't fit
+static bool32
+addMergeTextures(MergeTextures *t, MergeDraw *d)
+{
+	Texture *tex[2] = { d->texture, d->envTexture };
+	bool32 none[2] = { d->noTexture, d->noEnvTexture };
+	int32 num = t->num;
+	uint32 flags = d->record.flags & 0xFF;
+	for(int32 i = 0; i < 2; i++){
+		if(none[i])
+			continue;
+		int32 j = 0;
+		while(j < num && t->tex[j] != tex[i])
+			j++;
+		if(j == NUM_MERGE_TEXTURES)
+			return 0;
+		if(j == num)
+			t->tex[num++] = tex[i];
+		flags |= j << (8 + i*4);
+	}
+	t->num = num;
+	d->record.flags = flags;
+	return 1;
+}
+
+// the merged draws' textures aren't the other ones', which are bound again
+static void
+endMergedDraws(void)
+{
+	dc->textureSetDirty = 1;
+	dc->rtSetsDirty = 1;
+	dc->boundBatchSet = VK_NULL_HANDLE;
 }
 
 static void
@@ -3530,6 +3886,19 @@ buildMergeLayout(void)
 		l->attribs[i].offset = attribs[i].offset;
 	}
 	l->numAttribs = nelem(attribs);
+	hashVertexLayout(l);
+
+	staticLayout = *l;
+	l = &staticLayout;
+	l->bindings[1].binding = 1;
+	l->bindings[1].stride = 4;
+	l->bindings[1].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	l->numBindings = 2;
+	for(int32 i = 0; i < l->numAttribs; i++)
+		if(l->attribs[i].location == ATTRIB_COLOR){
+			l->attribs[i].binding = 1;
+			l->attribs[i].offset = 0;
+		}
 	hashVertexLayout(l);
 }
 
@@ -3566,7 +3935,7 @@ addMergeMesh(MergeModel *m, InstanceDataHeader *header, InstanceData *inst)
 	for(uint32 i = 0; i < inst->numIndex; i++)
 		if(remap[idx[i]] < 0)
 			remap[idx[i]] = n++;
-	if(n > MERGE_VERTICES)
+	if(n > (m->id ? STATIC_VERTICES : MERGE_VERTICES))
 		return 0;
 
 	MergeMesh mesh;
@@ -3586,6 +3955,14 @@ addMergeMesh(MergeModel *m, InstanceDataHeader *header, InstanceData *inst)
 		for(uint32 i = 0; i < inst->numIndex/3*3; i++)
 			m->indices.push_back(remap[idx[i]]);
 	mesh.numIndices = m->indices.size() - mesh.firstIndex;
+	mesh.firstVertex = first;
+	mesh.numVertices = n - first;
+	mesh.colorVersion = 0;
+	if(m->id){
+		m->colors.resize(n);
+		m->sources.resize(n);
+		mesh.colorVersion = ++m->colorVersion;
+	}
 
 	m->added.resize(n - m->numVertices);
 	MergeVertex *dst = &m->added[0] - m->numVertices;
@@ -3603,8 +3980,43 @@ addMergeMesh(MergeModel *m, InstanceDataHeader *header, InstanceData *inst)
 		if(color) memcpy(v->color, src + color->offset, 4);
 		for(int32 j = 0; j < 2; j++)
 			if(tex[j]) memcpy(v->tex[j], src + tex[j]->offset, 8);
+		if(m->id){
+			memcpy(&m->colors[remap[i]], v->color, 4);
+			m->sources[remap[i]] = i;
+		}
 	}
 	m->meshes.push_back(mesh);
+	return 1;
+}
+
+// this frame's copy of a page's colours
+static bool32
+updateStaticColors(MergeModel *m)
+{
+	if(m->colorBuf == VK_NULL_HANDLE){
+		VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+		info.size = (VkDeviceSize)VK_MAX_FRAMES*STATIC_VERTICES*4;
+		info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+		VmaAllocationCreateInfo ainfo = {};
+		ainfo.usage = VMA_MEMORY_USAGE_AUTO;
+		ainfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo allocInfo;
+		if(vmaCreateBuffer(vkGlobals.allocator, &info, &ainfo, &m->colorBuf, &m->colorAlloc, &allocInfo) != VK_SUCCESS){
+			m->colorBuf = VK_NULL_HANDLE;
+			return 0;
+		}
+		m->colorData = (uint8*)allocInfo.pMappedData;
+		memset(m->colorVersions, 0, sizeof(m->colorVersions));
+	}
+	uint32 *version = &m->colorVersions[vkGlobals.frame];
+	if(*version == m->colorVersion)
+		return 1;
+	VkDeviceSize start = (VkDeviceSize)vkGlobals.frame*STATIC_VERTICES*4;
+	for(const MergeMesh &mesh : m->meshes)
+		if(mesh.colorVersion > *version)
+			memcpy(m->colorData + start + mesh.firstVertex*4, &m->colors[mesh.firstVertex], mesh.numVertices*4);
+	vmaFlushAllocation(vkGlobals.allocator, m->colorAlloc, start, STATIC_VERTICES*4);
+	*version = m->colorVersion;
 	return 1;
 }
 
@@ -3617,7 +4029,7 @@ updateMergeBuffer(MergeModel *m)
 	uint32 n = m->numVertices + m->added.size();
 	if(n > m->maxVertices || m->buf == VK_NULL_HANDLE){
 		VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-		uint32 max = n + n/4;
+		uint32 max = m->id ? STATIC_VERTICES : n + n/4;
 		info.size = (VkDeviceSize)max*sizeof(MergeVertex);
 		info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 		VmaAllocationCreateInfo ainfo = {};
@@ -3666,7 +4078,7 @@ batchGroup(uint32 key)
 
 // the mesh as one of the group's, false if it's drawn on its own
 static bool32
-mergeMesh(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, int32 lights)
+mergeMesh(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, int32 lights, bool32 blended)
 {
 	MergeModel *m = bp->group;
 	uint32 numIndices = header->primType == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ? inst->numIndex*3 : inst->numIndex;
@@ -3693,9 +4105,11 @@ mergeMesh(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, Insta
 	}
 	bp->slotStamps[slot] = bp->groupStamp;
 
-	bp->merged.emplace_back();
-	MergeDraw *d = &bp->merged.back();
+	std::vector<MergeDraw> &draws = blended ? bp->blended : bp->merged;
+	draws.emplace_back();
+	MergeDraw *d = &draws.back();
 	d->model = m;
+	d->group = bp->groupStamp;
 	d->slot = slot;
 	d->cullMode = dc->curDynState.cullMode;
 	d->texture = mesh->texture;
@@ -3724,47 +4138,179 @@ mergeMesh(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, Insta
 	return 1;
 }
 
-static int32
-findMergeBucket(std::vector<MergeBucket> &buckets, const MergeDraw *d)
+// the header's colours changed
+static void
+updateStatics(MergeModel *m, const MergeStatics *s, InstanceDataHeader *header)
 {
-	for(MergeBucket &b : buckets){
-		if(b.cullMode != d->cullMode || b.lights != d->lights ||
-		   !b.noTexture && !d->noTexture && b.texture != d->texture ||
-		   !b.noEnvTexture && !d->noEnvTexture && b.envTexture != d->envTexture)
+	const AttribDesc *color = nil;
+	for(int32 i = 0; i < header->numAttribs; i++)
+		if(header->attribDesc[i].index == ATTRIB_COLOR)
+			color = &header->attribDesc[i];
+	if(color == nil || header->vertexBuffer == nil)
+		return;
+	const uint8 *src = header->vertexBuffer + color->offset;
+	m->colorVersion++;
+	for(int32 i = 0; i < s->numMeshes; i++){
+		if(s->slots[i] < 0)
 			continue;
-		if(b.noTexture && !d->noTexture){
-			b.texture = d->texture;
-			b.noTexture = 0;
-		}
-		if(b.noEnvTexture && !d->noEnvTexture){
-			b.envTexture = d->envTexture;
-			b.noEnvTexture = 0;
-		}
-		return &b - &buckets[0];
+		MergeMesh *mesh = &m->meshes[s->slots[i]];
+		mesh->colorVersion = m->colorVersion;
+		for(uint32 j = mesh->firstVertex; j < mesh->firstVertex + mesh->numVertices; j++)
+			memcpy(&m->colors[j], src + m->sources[j]*color->stride, 4);
 	}
-	buckets.push_back({ d->cullMode, d->texture, d->envTexture, d->noTexture, d->noEnvTexture, d->lights, 0, 0 });
+}
+
+static void
+freeStatics(InstanceDataHeader *header)
+{
+	MergeStatics *s = getVkHeader(header)->merged;
+	getVkHeader(header)->merged = nil;
+	if(s)
+		gpuDelete([s] { rwFree(s); });
+}
+
+// optimisation: batchAtomic's meshes that stand in the same cell are a page, drawn as a group. they're copied to it when
+// they're first drawn, a few each frame, and stay for as long as any of the page is drawn. nil they're drawn unmerged:
+// not copied yet, or drawn in this pass before, which is an instance more of the same draw
+static const MergeStatics*
+getStatics(BatchPass *bp, const DrawItem *item, InstanceDataHeader *header, const BatchCache *c)
+{
+	if(batchIndirect() || bp->mergeShader < 0)
+		return nil;
+	InstanceDataHeaderVk *h = getVkHeader(header);
+	std::lock_guard<std::mutex> l(mergeLock);
+	MergeStatics *s = h->merged;
+	MergeModel *m = nil;
+	if(s && s->shapeSerial == h->shapeSerial){
+		if(s->page == 0)	// it doesn't fit in one
+			return nil;
+		auto it = staticPages.find(s->page);
+		if(it != staticPages.end())
+			m = it->second;
+	}
+	if(m == nil){
+		if(staticAdded >= STATIC_ADDED)
+			return nil;
+		staticAdded += header->totalNumVertex;
+		if(mergeLayout.hash == 0)
+			buildMergeLayout();
+		if(s == nil){
+			int32 n = header->numMeshes;
+			s = (MergeStatics*)rwMalloc(sizeof(MergeStatics) + n*sizeof(int16), MEMDUR_EVENT | ID_DRIVER);
+			if(s == nil)
+				return nil;
+			s->numMeshes = n;
+			s->drawn = 0;
+			h->merged = s;
+		}
+		s->page = 0;
+		s->shapeSerial = h->shapeSerial;
+		s->colorSerial = h->rtSerial;
+		const V3d *pos = &item->world.pos;
+		uint32 cell = ((int32)floorf(pos->x/STATIC_CELL) & 0xFFFF) | ((int32)floorf(pos->y/STATIC_CELL) & 0xFFFF)<<16;
+		// the cell's page, or a new one when it's full
+		for(int32 tries = 0; tries < 2 && s->page == 0; tries++){
+			uint32 *id = &staticCells[cell];
+			auto it = staticPages.find(*id);
+			if(it == staticPages.end() || tries == 1){
+				m = new MergeModel();
+				m->id = *id = ++lastStaticPage;
+				staticPages[m->id] = m;
+			}else
+				m = it->second;
+			s->page = m->id;
+			for(int32 i = 0; i < s->numMeshes; i++){
+				s->slots[i] = -1;
+				if(c->meshes[i].kind != BATCH_MESH_DRAW || c->meshes[i].noMerge)
+					continue;
+				if(!addMergeMesh(m, header, &header->inst[i])){
+					s->page = 0;
+					break;
+				}
+				s->slots[i] = m->meshes.size()-1;
+			}
+			m->used = mergeFrame;
+		}
+		if(s->page == 0)
+			return nil;
+	}
+	m->used = mergeFrame;
+	if(s->colorSerial != h->rtSerial){
+		updateStatics(m, s, header);
+		s->colorSerial = h->rtSerial;
+	}
+	if(s->drawn == bp->staticSerial)
+		return nil;
+	s->drawn = bp->staticSerial;
+	bp->staticPage = m;
+	return s;
+}
+
+// one of batchAtomic's meshes as its page's, false if it's drawn on its own
+static bool32
+mergeStatic(BatchPass *bp, const MergeStatics *s, int32 i, const DrawItem *item, const BatchCacheMesh *cm, int32 lights)
+{
+	if(s->slots[i] < 0 || cm->noMerge)
+		return 0;
+	uint32 numIndices = cm->numIndex*3;
+	if(mergeReserved.fetch_add(numIndices) + numIndices > MERGE_INDICES)
+		return 0;
+	bp->statics.emplace_back();
+	MergeDraw *d = &bp->statics.back();
+	d->model = bp->staticPage;
+	d->slot = s->slots[i];
+	d->cullMode = dc->curDynState.cullMode;
+	d->texture = cm->drawTexture;
+	d->envTexture = cm->envTexture;
+	d->noTexture = 0;
+	d->noEnvTexture = cm->envFactor[0] == 0.0f && cm->envFactor[1] == 0.0f && cm->envFactor[2] == 0.0f && cm->envFactor[3] == 0.0f;
+	d->lights = lights;
+	MergeRecord *r = &d->record;
+	const Matrix *w = &item->world;
+	*(V3d*)r->world[0] = w->right;
+	*(V3d*)r->world[1] = w->up;
+	*(V3d*)r->world[2] = w->at;
+	r->world[0][3] = w->pos.x;
+	r->world[1][3] = w->pos.y;
+	r->world[2][3] = w->pos.z;
+	memcpy(&r->color, &cm->recColor, 4);
+	r->surfProps[0] = packHalves(cm->recSurfProps[0], cm->recSurfProps[1]);
+	r->surfProps[1] = packHalves(cm->recSurfProps[2], cm->recSurfProps[3]);
+	r->flags = cm->flags>>24;
+	r->envFactor[0] = packHalves(cm->envFactor[0], cm->envFactor[1]);
+	r->envFactor[1] = packHalves(cm->envFactor[2], cm->envFactor[3]);
+	r->envXform[0] = r->envXform[1] = 0;
+	return 1;
+}
+
+static int32
+findMergeBucket(std::vector<MergeBucket> &buckets, MergeDraw *d)
+{
+	for(MergeBucket &b : buckets)
+		if(b.cullMode == d->cullMode && b.lights == d->lights && addMergeTextures(&b.textures, d))
+			return &b - &buckets[0];
+	buckets.push_back({});
+	MergeBucket &b = buckets.back();
+	b.cullMode = d->cullMode;
+	b.lights = d->lights;
+	addMergeTextures(&b.textures, d);
 	return buckets.size()-1;
 }
 
 static void
-flushMergedGroup(BatchPass *bp, const MergeDraw *draws, uint32 n)
+flushMergedGroup(BatchPass *bp, MergeDraw *draws, uint32 n)
 {
 	static thread_local std::vector<MergeBucket> buckets;
 	static thread_local std::vector<int32> bucketOf;
 	MergeModel *m = draws->model;
 	buckets.clear();
 	bucketOf.assign(n, -1);
-	// the ones without a texture go with any, after the ones that need theirs
 	uint32 maxSlot = 0;
-	for(int32 pass = 0; pass < 2; pass++)
-		for(uint32 i = 0; i < n; i++){
-			const MergeDraw *d = &draws[i];
-			if((d->noTexture || d->noEnvTexture) != pass)
-				continue;
-			bucketOf[i] = findMergeBucket(buckets, d);
-			if(d->slot > maxSlot)
-				maxSlot = d->slot;
-		}
+	for(uint32 i = 0; i < n; i++){
+		bucketOf[i] = findMergeBucket(buckets, &draws[i]);
+		if(draws[i].slot > maxSlot)
+			maxSlot = draws[i].slot;
+	}
 
 	uint32 offset;
 	MergeRecord *table = (MergeRecord*)allocUniform((maxSlot+1)*sizeof(MergeRecord), &offset);
@@ -3775,7 +4321,8 @@ flushMergedGroup(BatchPass *bp, const MergeDraw *draws, uint32 n)
 	uint32 base = 0;
 	{
 		std::lock_guard<std::mutex> l(mergeLock);
-		if(!updateMergeBuffer(m))
+		// the colours last, the first vertices make a new buffer
+		if(!updateMergeBuffer(m) || m->id && !updateStaticColors(m))
 			return;
 		buf = m->buf;
 		uint32 total = 0;
@@ -3797,25 +4344,138 @@ flushMergedGroup(BatchPass *bp, const MergeDraw *draws, uint32 n)
 		}
 	}
 
+	const VertexLayout *layout = m->id ? &staticLayout : &mergeLayout;
+	VkBuffer colors = m->id ? m->colorBuf : VK_NULL_HANDLE;
+	VkDeviceSize colorStart = m->id ? (VkDeviceSize)vkGlobals.frame*STATIC_VERTICES*4 : 0;
 	setBoneMatrices(offset);
 	for(const MergeBucket &b : buckets){
 		if(b.numIndices == 0)
 			continue;
+		VkDescriptorSet set = getMergeSet(&b.textures);
+		if(set == VK_NULL_HANDLE)
+			continue;
 		dc->curDynState.cullMode = b.cullMode;
-		setBatchBucket(b.texture, b.envTexture, bp, b.lights);
-		setupVertexInputRaw(&mergeLayout, buf, batchBuf, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+		setPassLights(bp, b.lights);
+		setupVertexInputRaw(layout, buf, batchBuf, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, colors, colorStart);
 		bindPipeline(bp->mergeShader);
 		flushUniforms();
 		// a new recording binds the buffers again
-		setupVertexInputRaw(&mergeLayout, buf, batchBuf, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+		setupVertexInputRaw(layout, buf, batchBuf, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, colors, colorStart);
+		bindTextureSet(set, mergePipelineLayout);
 		streamDrawIndexed(b.numIndices, base + b.first, 0);
 	}
+}
+
+// the group's blended meshes' records and textures, made at the first of its draws for all of them
+struct MergeTable
+{
+	const BatchPass *pass;
+	const UniformRings *uniforms;
+	uint32 group, frame;
+	uint32 offset;
+	std::vector<MergeTextures> textures;
+};
+static thread_local MergeTable mergeTable;
+
+static void
+makeMergeTable(BatchPass *bp, int32 i)
+{
+	MergeTable *t = &mergeTable;
+	uint32 group = bp->blended[i].group;
+	if(t->pass == bp && t->uniforms == dc->uniforms && t->group == group && t->frame == mergeFrame)
+		return;
+	t->pass = bp;
+	t->uniforms = dc->uniforms;
+	t->group = group;
+	t->frame = mergeFrame;
+	t->textures.clear();
+	int32 first = i, end = i+1;
+	while(first > 0 && bp->blended[first-1].group == group)
+		first--;
+	while(end < (int32)bp->blended.size() && bp->blended[end].group == group)
+		end++;
+	uint32 maxSlot = 0;
+	for(int32 j = first; j < end; j++){
+		MergeDraw *d = &bp->blended[j];
+		if(t->textures.empty() || !addMergeTextures(&t->textures.back(), d)){
+			t->textures.push_back({});
+			addMergeTextures(&t->textures.back(), d);
+		}
+		d->textures = t->textures.size()-1;
+		if(d->slot > maxSlot)
+			maxSlot = d->slot;
+	}
+	MergeRecord *table = (MergeRecord*)allocUniform((maxSlot+1)*sizeof(MergeRecord), &t->offset);
+	for(int32 j = first; j < end; j++)
+		table[bp->blended[j].slot] = bp->blended[j].record;
+}
+
+// batchDrawRecords' merged ones, in their order
+static int32
+drawMergedRecords(const BatchRecord *records, int32 n)
+{
+	BatchPass *bp = records->pass;
+	makeMergeTable(bp, records->merged);
+	const MergeDraw *first = &bp->blended[records->merged];
+	int32 run = 1;
+	for(; run < n; run++){
+		const BatchRecord *r = runRecord(run);
+		if(r->merged < 0 || r->pass != bp)
+			break;
+		const MergeDraw *d = &bp->blended[r->merged];
+		if(d->group != first->group || d->lights != first->lights || d->textures != first->textures)
+			break;
+	}
+
+	MergeModel *m = first->model;
+	VkBuffer buf;
+	uint32 num = 0, base;
+	{
+		std::lock_guard<std::mutex> l(mergeLock);
+		if(!updateMergeBuffer(m))
+			return run;
+		buf = m->buf;
+		for(int32 i = 0; i < run; i++)
+			num += m->meshes[bp->blended[runRecord(i)->merged].slot].numIndices;
+		// mergeMesh made sure there's room
+		base = batchCmdsOffset/2 + vkGlobals.frame*MERGE_INDICES + mergeNumIndices.fetch_add(num);
+		uint16 *indices = (uint16*)batchData + base;
+		for(int32 i = 0; i < run; i++){
+			const MergeMesh &mesh = m->meshes[bp->blended[runRecord(i)->merged].slot];
+			memcpy(indices, m->indices.data() + mesh.firstIndex, mesh.numIndices*2);
+			indices += mesh.numIndices;
+		}
+	}
+	VkDescriptorSet set = num ? getMergeSet(&mergeTable.textures[first->textures]) : VK_NULL_HANDLE;
+	if(set == VK_NULL_HANDLE)
+		return run;
+
+	uint32 bones = dc->dynOffsets[BINDING_BONES];
+	setBoneMatrices(mergeTable.offset);
+	setPassLights(bp, first->lights);
+	setRasterStage(0, nil);
+	setRasterStage(1, nil);
+	setVertexAlpha(1);
+	int32 cur = dc->curShader;
+	setCurrentShader(bp->mergeBlendedShader);
+	setupVertexInputRaw(&mergeLayout, buf, batchBuf, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+	dc->mergeSet = set;
+	dc->mergeFirst = base;
+	dc->mergeNum = num;
+	dc->batchRun = 1;
+	drawInst(records->header, records->inst);
+	dc->batchRun = 0;
+	dc->mergeSet = VK_NULL_HANDLE;
+	setCurrentShader(cur);
+	setBoneMatrices(bones);
+	endMergedDraws();
+	return run;
 }
 
 static void
 flushMerged(BatchPass *bp)
 {
-	if(bp->merged.empty())
+	if(bp->merged.empty() && bp->statics.empty())
 		return;
 	ZoneScopedN("vk merged");
 	uint32 bones = dc->dynOffsets[BINDING_BONES];
@@ -3824,15 +4484,35 @@ flushMerged(BatchPass *bp)
 	for(size_t i = 0; i+1 < bp->groups.size(); i++)
 		if(bp->groups[i+1] > bp->groups[i])
 			flushMergedGroup(bp, &bp->merged[bp->groups[i]], bp->groups[i+1] - bp->groups[i]);
+	// by page, the same textures in the same draws
+	static thread_local std::vector<uint32> order;
+	static thread_local std::vector<MergeDraw> draws;
+	order.resize(bp->statics.size());
+	for(uint32 i = 0; i < order.size(); i++)
+		order[i] = i;
+	std::sort(order.begin(), order.end(), [bp](uint32 i, uint32 j){
+		const MergeDraw *a = &bp->statics[i], *b = &bp->statics[j];
+		if(a->model != b->model) return a->model->id < b->model->id;
+		if(a->texture != b->texture) return a->texture < b->texture;
+		return i < j;
+	});
+	for(size_t i = 0; i < order.size();){
+		MergeModel *m = bp->statics[order[i]].model;
+		draws.clear();
+		for(; i < order.size() && bp->statics[order[i]].model == m; i++)
+			draws.push_back(bp->statics[order[i]]);
+		flushMergedGroup(bp, &draws[0], draws.size());
+	}
 	setBoneMatrices(bones);
 	setCurrentShader(bp->shader);
+	endMergedDraws();
 }
 
 void
 batchFlush(void)
 {
 	BatchPass *bp = dc->batch;
-	if(bp == nil || bp->shader < 0 || bp->numPending == 0 && bp->merged.empty())
+	if(bp == nil || bp->shader < 0 || bp->numPending == 0 && bp->merged.empty() && bp->statics.empty())
 		return;
 	ZoneScopedN("vk batchFlush");
 
@@ -4942,6 +5622,14 @@ createLayouts(void)
 	linfo.pBindings = tbinds;
 	vkCreateDescriptorSetLayout(vkGlobals.device, &linfo, nil, &textureSetLayout);
 
+	VkDescriptorSetLayoutBinding mbind = {};
+	mbind.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	mbind.descriptorCount = NUM_MERGE_TEXTURES;
+	mbind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	linfo.bindingCount = 1;
+	linfo.pBindings = &mbind;
+	vkCreateDescriptorSetLayout(vkGlobals.device, &linfo, nil, &mergeSetLayout);
+
 	// the reflections' set, empty without ray queries, and the textures' array
 	VkDescriptorSetLayout setLayouts[4] = { uniformSetLayout, textureSetLayout };
 	VkPipelineLayoutCreateInfo pinfo = {};
@@ -4952,6 +5640,9 @@ createLayouts(void)
 	pinfo.pushConstantRangeCount = 1;
 	pinfo.pPushConstantRanges = &push;
 	vkCreatePipelineLayout(vkGlobals.device, &pinfo, nil, &pipelineLayout);
+	setLayouts[SET_TEXTURES] = mergeSetLayout;
+	pinfo.setLayoutCount = 2;
+	vkCreatePipelineLayout(vkGlobals.device, &pinfo, nil, &mergePipelineLayout);
 }
 
 static void
@@ -5293,8 +5984,10 @@ closeState(void)
 	vkDestroyImageView(dev, whiteView, nil);
 	vmaDestroyImage(vkGlobals.allocator, whiteImage, whiteAlloc);
 	vkDestroyPipelineLayout(dev, pipelineLayout, nil);
+	vkDestroyPipelineLayout(dev, mergePipelineLayout, nil);
 	vkDestroyDescriptorSetLayout(dev, uniformSetLayout, nil);
 	vkDestroyDescriptorSetLayout(dev, textureSetLayout, nil);
+	vkDestroyDescriptorSetLayout(dev, mergeSetLayout, nil);
 	rtDestroyLayouts();
 	dc->lastCmd = VK_NULL_HANDLE;
 }

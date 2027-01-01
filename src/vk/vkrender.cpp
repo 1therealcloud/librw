@@ -292,7 +292,7 @@ setupVertexInput(InstanceDataHeader *header)
 	VkBuffer vbo = getVkHeader(header)->vbo.buffer;
 	VkBuffer nrm = l->numBindings > 1 ? getZeroBuffer() : VK_NULL_HANDLE;
 	if(!dirty && dc->bindSerial == recordSerial && dc->bindNum == l->numBindings &&
-	   dc->bindBufs[0] == vbo && dc->bindBufs[1] == nrm && dc->bindIbo == getVkHeader(header)->ibo.buffer)
+	   dc->bindBufs[0] == vbo && dc->bindBufs[1] == nrm && dc->bindOffsets[1] == 0 && dc->bindIbo == getVkHeader(header)->ibo.buffer)
 		return;
 	dc->bindBufs[0] = vbo;
 	dc->bindBufs[1] = nrm;
@@ -305,20 +305,21 @@ setupVertexInput(InstanceDataHeader *header)
 
 // as setupVertexInput without a header, the draws' first index and vertex are their own
 void
-setupVertexInputRaw(const VertexLayout *l, VkBuffer vbo, VkBuffer ibo, uint32 primType)
+setupVertexInputRaw(const VertexLayout *l, VkBuffer vbo, VkBuffer ibo, uint32 primType, VkBuffer second, VkDeviceSize secondOffset)
 {
 	bool32 dirty = setVertexLayoutCached(l);
 	setPrimitiveTopology((VkPrimitiveTopology)primType);
 	dc->vertexBase = 0;
 	dc->indexBase = 0;
-	VkBuffer nrm = l->numBindings > 1 ? getZeroBuffer() : VK_NULL_HANDLE;
+	if(second == VK_NULL_HANDLE && l->numBindings > 1)
+		second = getZeroBuffer();
 	if(!dirty && dc->bindSerial == recordSerial && dc->bindNum == l->numBindings &&
-	   dc->bindBufs[0] == vbo && dc->bindBufs[1] == nrm && dc->bindIbo == ibo)
+	   dc->bindBufs[0] == vbo && dc->bindBufs[1] == second && dc->bindOffsets[1] == secondOffset && dc->bindIbo == ibo)
 		return;
 	dc->bindBufs[0] = vbo;
-	dc->bindBufs[1] = nrm;
+	dc->bindBufs[1] = second;
 	dc->bindOffsets[0] = 0;
-	dc->bindOffsets[1] = 0;
+	dc->bindOffsets[1] = secondOffset;
 	dc->bindNum = l->numBindings;
 	dc->bindIbo = ibo;
 	bindVertexInput();
@@ -619,6 +620,8 @@ defaultRenderCB(const DrawItem *item, InstanceDataHeader *header)
 	uint32 flags = item->flags;
 	setWorldMatrix(&item->world);
 	int32 vsBits = lightingCB(item);
+	if(batchDefault(item, header))
+		return;
 
 	setupVertexInput(header);
 

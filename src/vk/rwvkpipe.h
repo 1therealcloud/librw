@@ -71,6 +71,8 @@ struct Shader
 	int32 id;	// >= NUM_SHADERS, for setCurrentShader and bindPipeline
 
 	static Shader *create(const uint32 *vsCode, uint32 vsSize, const uint32 *fsCode, uint32 fsSize);
+	// for batchBegin's merged meshes: its set 1 is their textures, sampler2D[8] at binding 0
+	static Shader *createMerged(const uint32 *vsCode, uint32 vsSize, const uint32 *fsCode, uint32 fsSize);
 	// with tessellation control and evaluation stages, for drawInstTess. nil without tessellationSupported
 	static Shader *createTess(const uint32 *vsCode, uint32 vsSize, const uint32 *tcsCode, uint32 tcsSize,
 		const uint32 *tesCode, uint32 tesSize, const uint32 *fsCode, uint32 fsSize);
@@ -255,7 +257,7 @@ void lendStates(bool32 on);
 const DrawItem *listItem(const DrawList *list, int32 i);
 
 // re-uploads header->vertexBuffer (fresh buffer, old one deferred), moved if the positions changed
-void uploadVertexBuffer(InstanceDataHeader *header, bool32 moved);
+void uploadVertexBuffer(InstanceDataHeader *header, bool32 moved, bool32 onlyColors = 0);
 void setupVertexInput(InstanceDataHeader *header);
 // im2d and im3d bind their own buffers, the next header binds its own again
 void resetVertexInput(void);
@@ -271,8 +273,11 @@ void drawInstTess(InstanceDataHeader *header, InstanceData *inst);
 // the batched draws (batchSupported in rwvk.h): a pass's opaque meshes as records, drawn by shader, a pipe_batch
 // shader, at batchFlush or batchEnd. the state it draws them with is the pass's when batchFlush is called but the
 // cull mode, which is each mesh's, and blending, which is off. false if it can't, they're drawn as usual then
-// without bindless the meshes of a batchGroup are drawn by merged, pipe_batch's MERGED variant
-bool32 batchBegin(Shader *shader, Shader *merged = nil);
+// without bindless batchAtomic's meshes and the ones of a batchGroup are drawn by merged, the blended ones by
+// mergedBlended, pipe_batch's MERGED variants
+bool32 batchBegin(Shader *shader, Shader *merged = nil, Shader *mergedBlended = nil);
+// the default pipeline's opaque atomics until the pass' end are batched too
+void batchDefaults(void);
 // the app's choice for a mesh: drawn as it sets mesh, left out, or the atomic isn't batched
 enum { BATCH_MESH_DRAW, BATCH_MESH_SKIP, BATCH_MESH_NONE };
 struct BatchMesh
@@ -289,6 +294,7 @@ struct BatchMesh
 	float32 specular, specularPower;
 	// batchMesh's alone: the shader doesn't sample it, any texture may be bound
 	bool32 noTexture, noEnvTexture;
+	bool32 noMerge;	// the merged shader can't draw it
 };
 typedef int32 (*BatchMeshCB)(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, BatchMesh *mesh);
 // an atomic's meshes with its world matrix and the lights of the last lightingCB. the header keeps what cb chose and
@@ -305,13 +311,14 @@ struct BatchRecord
 	uint32 index;
 	// without bindless. the lights are the context's it was made in, the draws may be another's
 	Texture *texture, *envTexture;
-	const struct BatchPass *pass;
+	struct BatchPass *pass;
 	int32 lights;
+	int32 merged;	// the pass' merged one, -1 none
 };
 bool32 batchMesh(const DrawItem *item, InstanceDataHeader *header, InstanceData *inst, const BatchMesh *mesh, BatchRecord *record = nil);
-// without bindless: the meshes until the next one or the pass' end are a model's parts, the ones with the same textures
-// are one draw. key is the model's, what was drawn with it stays in a vertex buffer. nothing else
-void batchGroup(uint32 key);
+// without bindless: the meshes until the next one or the pass' end are a model's parts, as many as
+// their textures allow are one draw. key is the model's, what was drawn with it stays in a vertex buffer. nothing else
+void batchGroup(uint32 key);	// the high bit is librw's
 // how many of the n were drawn, stride bytes apart: the first ones that need the same textures and buffers
 int32 batchDrawRecords(Shader *shader, const BatchRecord *records, int32 stride, int32 n);
 void batchFlush(void);

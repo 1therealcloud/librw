@@ -8,8 +8,11 @@
 #define TEX1_PRECISION mediump
 #endif
 
+// a merged shader has its own
+#ifndef NO_TEXTURES
 layout(set = 1, binding = 0) uniform mediump sampler2D tex0;
 layout(set = 1, binding = 1) uniform TEX1_PRECISION sampler2D tex1;
+#endif
 
 layout(location = 0) out mediump vec4 fragColor;
 

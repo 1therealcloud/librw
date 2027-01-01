@@ -139,6 +139,7 @@ struct ExtShader
 	VkShaderModule tcs, tes;	// null without tessellation
 	uint64 hash;
 	Shader *shader;
+	bool32 merged;	// its textures are NUM_MERGE_TEXTURES
 };
 static ExtShader *extShaders;
 static int32 numExtShaders;
@@ -263,6 +264,13 @@ getShaderHash(int shader)
 	return extShaders[shader].hash;
 }
 
+bool32
+isMergeShader(int shader)
+{
+	shader -= NUM_SHADERS;
+	return shader >= 0 && shader < numExtShaders && extShaders[shader].merged;
+}
+
 // fnv-1a
 static uint64
 hashCode(uint64 h, const uint32 *code, uint32 size)
@@ -277,9 +285,10 @@ hashCode(uint64 h, const uint32 *code, uint32 size)
 
 static Shader*
 createShader(const uint32 *vsCode, uint32 vsSize, const uint32 *tcsCode, uint32 tcsSize,
-	const uint32 *tesCode, uint32 tesSize, const uint32 *fsCode, uint32 fsSize)
+	const uint32 *tesCode, uint32 tesSize, const uint32 *fsCode, uint32 fsSize, bool32 merged = 0)
 {
 	ExtShader e = {};
+	e.merged = merged;
 	if(!createModule(vsCode, vsSize, &e.vs))
 		return nil;
 	if(!createModule(fsCode, fsSize, &e.fs) ||
@@ -304,6 +313,12 @@ Shader*
 Shader::create(const uint32 *vsCode, uint32 vsSize, const uint32 *fsCode, uint32 fsSize)
 {
 	return createShader(vsCode, vsSize, nil, 0, nil, 0, fsCode, fsSize);
+}
+
+Shader*
+Shader::createMerged(const uint32 *vsCode, uint32 vsSize, const uint32 *fsCode, uint32 fsSize)
+{
+	return createShader(vsCode, vsSize, nil, 0, nil, 0, fsCode, fsSize, 1);
 }
 
 Shader*

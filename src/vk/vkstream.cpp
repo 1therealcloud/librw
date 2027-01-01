@@ -360,9 +360,13 @@ execute(VkCommandBuffer cmd, const Packet *p)
 			vkCmdSetDepthCompareOp(cmd, c->depthCompare);
 		if(m & DYN_STENCIL_TEST)
 			vkCmdSetStencilTestEnable(cmd, c->stencilTest);
-		if(m & DYN_STENCIL_OP)
+		if(m & DYN_STENCIL_OP){
 			vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
 				c->stencilFail, c->stencilPass, c->stencilZFail, c->stencilCompare);
+			if(c->stencilBackZFail != c->stencilZFail)
+				vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_BACK_BIT,
+					c->stencilFail, c->stencilPass, c->stencilBackZFail, c->stencilCompare);
+		}
 		if(m & DYN_STENCIL_REF)
 			vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->stencilRef);
 		if(m & DYN_STENCIL_MASK)

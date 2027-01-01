@@ -53,6 +53,7 @@ struct VkDynState {
 	VkCompareOp depthCompare;
 	VkBool32 stencilTest;
 	VkStencilOp stencilFail, stencilPass, stencilZFail;
+	VkStencilOp stencilBackZFail;	// setStencilBackZFail, else the same
 	VkCompareOp stencilCompare;
 	uint32 stencilRef, stencilMask, stencilWriteMask;
 	VkPrimitiveTopology topology;
@@ -135,6 +136,9 @@ struct DrawContext
 	uint32 batchRun, batchRunFirst;
 	const struct BatchRecord *batchRecords;
 	int32 batchRecordStride;
+	// or the merged ones as this draw, no set none
+	VkDescriptorSet mergeSet;
+	uint32 mergeFirst, mergeNum;
 	VkDescriptorSet boundBatchSet;	// the textures' of the batched draws
 	bool32 batchInstances;	// the vertex layouts are with the records
 	bool32 boundInstances;	// their buffer

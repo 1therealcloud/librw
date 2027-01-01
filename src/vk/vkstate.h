@@ -62,7 +62,8 @@ struct VertexLayout
 };
 void hashVertexLayout(VertexLayout *layout);
 bool32 setVertexLayoutCached(const VertexLayout *layout);	// false if already current
-void setupVertexInputRaw(const VertexLayout *layout, VkBuffer vbo, VkBuffer ibo, uint32 primType);
+void setupVertexInputRaw(const VertexLayout *layout, VkBuffer vbo, VkBuffer ibo, uint32 primType,
+	VkBuffer second = VK_NULL_HANDLE, VkDeviceSize secondOffset = 0);	// of the layout's second binding, else the zero buffer
 void warmUpShader(int shader, uint64 hash);	// makes the pipelines the keys file has for a new shader
 void bindPipeline(int shader);	// builds key from rw render states + current target formats, binds
 

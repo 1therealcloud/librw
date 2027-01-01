@@ -1,6 +1,7 @@
 // vulkan ports of the gl3 shaders
 // set 0: dynamic uniform buffers State, Scene, Object, Bones, User
 // set 1: tex0 and tex1 (env map)
+//	a merged shader's (Shader::createMerged) is an array of NUM_MERGE_TEXTURES
 // sets 2 and 3: the ray traced reflections' and their textures, with ray queries (shaders/rtreflect.glsl)
 // gl clip space and texcoords are converted in the shaders as gl3 samples them
 //
@@ -113,7 +114,10 @@ enum {
 	BINDING_TEX0 = 0,
 	BINDING_TEX1 = 1,
 	BINDING_TEX2 = 2,	// the scene copy's depth levels of the screen space reflections
-	NUM_TEXTURE_BINDINGS = 3
+	NUM_TEXTURE_BINDINGS = 3,
+
+	// in place of SET_TEXTURES' with the merged meshes' shaders (Shader::createMerged), keep in sync with the app's
+	NUM_MERGE_TEXTURES = 8
 };
 
 bool32 openShaders(void);
@@ -125,6 +129,8 @@ bool32 getShaderTessModules(int shader, VkShaderModule *tcs, VkShaderModule *tes
 bool32 isShaderValid(int shader);
 // stable over runs: the id of a built-in shader, a hash of the spir-v with the top bit set otherwise
 uint64 getShaderHash(int shader);
+// its textures are the merged meshes'
+bool32 isMergeShader(int shader);
 
 }
 }

@@ -941,6 +941,7 @@ rtInitHeader(InstanceDataHeader *header)
 {
 	getVkHeader(header)->blas = nil;
 	getVkHeader(header)->rtSerial = getVkHeader(header)->rtId = ++headerSerial;
+	getVkHeader(header)->shapeSerial = headerSerial;
 }
 
 void

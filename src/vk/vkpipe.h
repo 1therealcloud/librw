@@ -34,6 +34,8 @@ struct InstanceDataHeaderVk : InstanceDataHeader
 	int32       pnState;	// 0 not made yet, 1 made, -1 none
 	// the batched draws' meshes (vkstate.cpp), nil until it's batched
 	struct BatchCache *batch;
+	uint32      shapeSerial;	// rtSerial when anything but the colours last changed
+	struct MergeStatics *merged;	// its meshes in a merged page (vkstate.cpp), nil until they are
 };
 
 // a pn triangle's control points: the triangle, then for each edge i to i+1 the vertices of
@@ -51,6 +53,8 @@ void listAtomic(ObjPipeline *pipe, Atomic *atomic, InstanceDataHeader *header);
 void listIm3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
 void listIm3DRender(PrimitiveType primType, void *indices, int32 numIndices);
 void listIm2DRender(PrimitiveType primType, void *vertices, int32 numVertices, void *indices, int32 numIndices);
+// a batchDefaults pass', false it's drawn as usual
+bool32 batchDefault(const DrawItem *item, InstanceDataHeader *header);
 // until no other thread draws
 void waitDrawn(void);
 // what a raster or a geometry does to the gpu, now or with the next list of a frame

@@ -41,6 +41,8 @@ void initMatFX(void);
 // exponent of the curve the finished frame goes through before it is shown, 1 leaves it alone.
 // screenshots are read before it
 void setGamma(float32 exponent);
+// what back faces do to the stencil where the depth test fails, a STENCIL* op. STENCILZFAIL sets it for both sides again
+void setStencilBackZFail(uint32 op);
 
 #ifdef RW_VULKAN
 // an overlay over the finished frame (dear imgui's vulkan backend): drawn after the gamma curve on the
