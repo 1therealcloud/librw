@@ -9,8 +9,16 @@
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
 #include <immintrin.h>
 #define cpuRelax() _mm_pause()
+#define cpuYield() _mm_pause()
+#else
+// a pause as long as x86's. a yield is a call into the kernel, STREAM_SPIN of them are milliseconds of a core for nothing
+#if defined(__aarch64__)
+#define cpuRelax() __asm__ __volatile__("isb")
 #else
 #define cpuRelax() std::this_thread::yield()
+#endif
+// where the wait has no end: the one waited for may need this core
+#define cpuYield() std::this_thread::yield()
 #endif
 
 #include "../rwbase.h"
@@ -196,6 +204,10 @@ static uint64 writePos;	// main thread's
 static uint64 publishedPos;	// main thread's copy of what it handed over last
 alignas(64) static std::atomic<uint64> handedPos;	// what the worker may record up to
 alignas(64) static std::atomic<uint64> donePos;	// what the worker has recorded
+// the present thread sleeps until the frame is recorded
+static std::atomic<bool> recordWaited;
+static std::mutex recordLock;
+static std::condition_variable recordCond;
 alignas(64) static std::atomic<bool> sleeping;
 static std::mutex sleepLock;
 static std::condition_variable sleepCond;
@@ -513,7 +525,11 @@ workerMain(void)
 			}
 		}
 		workerCmd = cmd;
-		donePos.store(pos, std::memory_order_release);
+		donePos.store(pos, std::memory_order_seq_cst);
+		if(recordWaited.load(std::memory_order_seq_cst)){
+			std::lock_guard<std::mutex> l(recordLock);
+			recordCond.notify_one();
+		}
 	}
 }
 
@@ -567,7 +583,7 @@ allocPacket(uint32 op, uint32 size)
 		ZoneScopedN("vk stream full");
 		publish();
 		while(writePos + skip + size - donePos.load(std::memory_order_acquire) > STREAM_SIZE)
-			cpuRelax();
+			cpuYield();
 	}
 	if(skip){
 		Packet *w = (Packet*)(ring + off);
@@ -650,7 +666,7 @@ waitStream(void)
 	if(publishedPos != writePos)
 		publish();
 	while(donePos.load(std::memory_order_acquire) != writePos)
-		cpuRelax();
+		cpuYield();
 }
 
 // a command buffer of the main thread's own after what's queued, nil when there's none left
@@ -767,8 +783,15 @@ streamEndTail(void)
 void
 streamWaitRecorded(uint64 pos)
 {
-	while(donePos.load(std::memory_order_acquire) < pos)
+	for(int spin = 0; spin < STREAM_SPIN; spin++){
+		if(donePos.load(std::memory_order_acquire) >= pos)
+			return;
 		cpuRelax();
+	}
+	std::unique_lock<std::mutex> l(recordLock);
+	recordWaited.store(true, std::memory_order_seq_cst);
+	recordCond.wait(l, [&]{ return donePos.load(std::memory_order_seq_cst) >= pos; });
+	recordWaited.store(false);
 }
 
 uint32
