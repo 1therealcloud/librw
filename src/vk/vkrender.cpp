@@ -670,6 +670,7 @@ struct DrawState
 	uint32 alphaFunc;
 	uint32 gsalpha, gsalpharef;
 	uint32 stencil[8];
+	uint32 stencilBackZFail;	// setStencilBackZFail's, a VkStencilOp
 	float32 alphaRef;
 	RGBAf fogColor;
 	bool32 farDepth;
@@ -860,6 +861,7 @@ getState(DrawState *s)
 	s->stencil[5] = c->stencilref;
 	s->stencil[6] = c->stencilmask;
 	s->stencil[7] = c->stencilwritemask;
+	s->stencilBackZFail = dc->curDynState.stencilBackZFail;
 	s->alphaRef = dc->alphaRef;
 	s->fogColor = dc->uniformState.fogColor;
 	s->farDepth = dc->farDepth;
@@ -887,6 +889,8 @@ setState(const DrawState *s)
 	for(int32 i = 0; i < 8; i++)
 		if(cur.stencil[i] != s->stencil[i])
 			SetRenderState(stencil[i], s->stencil[i]);
+	// STENCILZFAIL sets it too
+	dc->curDynState.stencilBackZFail = (VkStencilOp)s->stencilBackZFail;
 	if(dc->alphaRef != s->alphaRef){
 		dc->alphaRef = s->alphaRef;
 		dc->stateDirty = 1;
