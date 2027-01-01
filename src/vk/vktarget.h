@@ -13,6 +13,8 @@ bool32 rasterRenderFast(Raster *raster, int32 x, int32 y);
 void beginRendering(void);
 void endRendering(void);
 bool inRendering(void);
+// the camera's own target again, after what's under it changed. outside a pass
+void setScreenTarget(Camera *cam);
 // the multisampled colour into the swapchain image, before that is read, ends the rendering. nothing when it has it all
 void resolveColor(void);
 // vkstate's depth test for setFarDepth

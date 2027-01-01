@@ -21,6 +21,7 @@
 #include "vkshader.h"
 #include "vkcontext.h"
 #include "vktarget.h"
+#include "vkscene.h"
 #include "vkrt.h"
 #include "vkmotion.h"
 #include "vktaa.h"
@@ -134,8 +135,10 @@ taaJitter(const Camera *cam, float32 *proj)
 {
 	if(!taaActive || cam->projection != Camera::PERSPECTIVE || cam->frameBuffer->parent->type != Raster::CAMERA)
 		return 0;
-	proj[8] += 2.0f*taaOffset[0]/cam->frameBuffer->width;
-	proj[9] -= 2.0f*taaOffset[1]/cam->frameBuffer->height;
+	// the world's pixels, the camera has the screen's
+	const VkExtent2D screen = getScreenExtent();
+	proj[8] += 2.0f*taaOffset[0]*vkGlobals.extent.width/((float32)cam->frameBuffer->width*screen.width);
+	proj[9] -= 2.0f*taaOffset[1]*vkGlobals.extent.height/((float32)cam->frameBuffer->height*screen.height);
 	return 1;
 }
 
@@ -504,7 +507,8 @@ taa(void)
 		taaFailed = 1;
 		return;
 	}
-	bool32 fresh = taaTarget.extent.width != vkGlobals.extent.width || taaTarget.extent.height != vkGlobals.extent.height;
+	const VkExtent2D screen = getScreenExtent();
+	bool32 fresh = taaTarget.extent.width != screen.width || taaTarget.extent.height != screen.height;
 	if(fresh){
 		if(taaTarget.images[0]){
 			TaaTarget *old = rwNewT(TaaTarget, 1, MEMDUR_EVENT | ID_DRIVER);
@@ -512,7 +516,7 @@ taa(void)
 			deferDestroy(destroyTaaTargetCB, old);
 		}
 		// no memory for it now, maybe the next frame
-		if(!createTaaTarget(&taaTarget, vkGlobals.extent))
+		if(!createTaaTarget(&taaTarget, screen))
 			return;
 	}
 	const VkPipelineStageFlags2 readers = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;

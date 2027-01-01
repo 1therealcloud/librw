@@ -157,6 +157,9 @@ extern VkGlobals vkGlobals;
 
 // runs when the current frame is retired
 void deferDestroy(void (*fn)(void*), void *arg);
+// a full screen triangle with v_uv over the swapchain's format. without a depth test, depthFormat is what its pass has
+bool32 makeScreenPipeline(VkPipelineLayout layout, const uint32 *frag, size_t fragSize, VkPipeline *pipeline,
+	VkFormat depthFormat = VK_FORMAT_UNDEFINED);
 // blocking commands, for readbacks. queued uploads go first
 VkCommandBuffer beginOneTimeCmd(void);
 void endOneTimeCmd(VkCommandBuffer cmd);

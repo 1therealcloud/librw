@@ -22,6 +22,7 @@
 #include "vkcontext.h"
 #ifdef RW_VULKAN
 #include "vktaa.h"
+#include "vkscene.h"
 #include "vkprofile.h"
 #include <tracy/Tracy.hpp>
 #endif
@@ -46,6 +47,7 @@ struct Target
 	VkExtent2D extent;
 	Rect rect;		// viewport in the image's rows
 	bool bottomUp;	// camera textures keep gl's row order, row 0 is the bottom
+	bool overlay;	// over the smaller world, without a z raster but with a depth view
 };
 
 static Target target;
@@ -188,6 +190,14 @@ getFramebufferRect(Raster *frameBuffer, VkExtent2D extent)
 		r.y = frameBuffer->offsetY;
 		r.w = frameBuffer->width;
 		r.h = frameBuffer->height;
+		if(inScene() && frameBuffer->parent->type == Raster::CAMERA){
+			const float32 sx = (float32)getScreenExtent().width/vkGlobals.extent.width;
+			const float32 sy = (float32)getScreenExtent().height/vkGlobals.extent.height;
+			r.x = (int32)(r.x*sx);
+			r.y = (int32)(r.y*sy);
+			r.w = (int32)(r.w*sx);
+			r.h = (int32)(r.h*sy);
+		}
 	}
 	// gl's rows count from the bottom
 	if(frameBuffer->parent->type == Raster::CAMERATEXTURE)
@@ -203,19 +213,28 @@ setFrameBuffer(Camera *cam)
 	assert(fb);
 	assert(fb->type == Raster::CAMERA || fb->type == Raster::CAMERATEXTURE);
 
-	// the window was resized since the z raster's image was made
-	bool32 resized = zb && resizeZbuffer(zb);
+	// the z raster is the smaller world's
+	const bool overlay = fb->type == Raster::CAMERA && sceneScaled() && !inScene();
+	if(overlay)
+		zb = nil;
+	// the window or the world was resized since the z raster's image was made
+	bool32 resized = 0;
+	if(zb && fb->type == Raster::CAMERA && inScene())
+		resized = resizeZbuffer(zb, getScreenExtent().width, getScreenExtent().height);
+	else if(zb)
+		resized = resizeZbuffer(zb, zb->width, zb->height);
 	if(rendering && (resized || target.fb == nil || target.fb->parent != fb || target.zb != zb))
 		endRendering();
 
 	target.fb = cam->frameBuffer;
 	target.zb = zb;
+	target.overlay = false;
 	if(fb->type == Raster::CAMERA){
 		target.colorImage = getSwapchainImage();
 		target.colorView = getSwapchainView();
 		target.colorFormat = vkGlobals.colorFormat;
-		target.extent = vkGlobals.extent;
-		target.samples = vkGlobals.msaaSamples > 1 ? vkGlobals.msaaSamples : 1;
+		target.extent = getScreenExtent();
+		target.samples = vkGlobals.msaaSamples > 1 && !overlay ? vkGlobals.msaaSamples : 1;
 	}else{
 		VkRaster *natfb = GETVKRASTEREXT(fb);
 		target.colorImage = natfb->image;
@@ -233,14 +252,23 @@ setFrameBuffer(Camera *cam)
 		target.depthView = target.samples > 1 ? vkGlobals.msaaDepthView : natzb->view;
 		target.depthFormat = natzb->format;
 		// a z-buffer smaller than the color target limits the render area
-		if((uint32)zb->width < target.extent.width) target.extent.width = zb->width;
-		if((uint32)zb->height < target.extent.height) target.extent.height = zb->height;
+		if((uint32)natzb->imageWidth < target.extent.width) target.extent.width = natzb->imageWidth;
+		if((uint32)natzb->imageHeight < target.extent.height) target.extent.height = natzb->imageHeight;
+	}else if(overlay && (target.depthView = getOverlayDepthView()) != VK_NULL_HANDLE){
+		target.overlay = true;
+		target.depthFormat = vkGlobals.depthFormat;
 	}else{
 		target.depthView = VK_NULL_HANDLE;
 		target.depthFormat = VK_FORMAT_UNDEFINED;
 	}
 	target.rect = getFramebufferRect(cam->frameBuffer, target.extent);
 	target.bottomUp = fb->type == Raster::CAMERATEXTURE;
+}
+
+void
+setScreenTarget(Camera *cam)
+{
+	setFrameBuffer(cam);
 }
 
 static void
@@ -280,6 +308,27 @@ queueViewport(void)
 	streamViewport(&vp, &sc);
 }
 
+// a barrier without the masks of a layout
+static void
+queueImageBarrier(VkImage image, VkImageAspectFlags aspect, VkImageLayout oldLayout, VkImageLayout newLayout,
+	VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
+{
+	VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+	b.srcStageMask = srcStage;
+	b.srcAccessMask = srcAccess;
+	b.dstStageMask = dstStage;
+	b.dstAccessMask = dstAccess;
+	b.oldLayout = oldLayout;
+	b.newLayout = newLayout;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = image;
+	b.subresourceRange.aspectMask = aspect;
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.layerCount = 1;
+	streamBarrier(&b);
+}
+
 // the clears the next pass begins with, as load ops (see clearCamera)
 static uint32 loadClear;
 static VkClearValue loadClearColor, loadClearDepth;
@@ -303,6 +352,19 @@ beginRendering(void)
 	queueTransitionColor(fb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	if(target.zb && target.samples == 1)
 		queueTransitionRaster(target.zb, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	if(target.overlay){
+		const VkPipelineStageFlags2 tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+		const VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT |
+			(hasStencil(target.depthFormat) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+		queueImageBarrier(getOverlayDepth(), aspect,
+			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+			tests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			tests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+		loadClear |= aspect;
+		loadClearDepth.depthStencil.depth = 1.0f;
+		loadClearDepth.depthStencil.stencil = 0;
+	}
 
 	VkRenderingAttachmentInfo color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 	color.imageView = target.colorView;
@@ -318,7 +380,7 @@ beginRendering(void)
 	depth.imageView = target.depthView;
 	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 	depth.loadOp = loadClear & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-	depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	depth.storeOp = target.overlay ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
 	depth.clearValue = loadClearDepth;
 	VkRenderingAttachmentInfo stencil = depth;
 	stencil.loadOp = loadClear & VK_IMAGE_ASPECT_STENCIL_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -330,7 +392,7 @@ beginRendering(void)
 	info.colorAttachmentCount = 1;
 	setRenderTargetFormats(target.colorFormat, target.depthFormat, target.samples, target.bottomUp);
 	info.pColorAttachments = &color;
-	if(target.zb){
+	if(target.depthView){
 		info.pDepthAttachment = &depth;
 		if(hasStencil(target.depthFormat))
 			info.pStencilAttachment = &stencil;
@@ -350,27 +412,6 @@ endRendering(void)
 }
 
 bool inRendering(void) { return rendering; }
-
-// a barrier without the masks of a layout
-static void
-queueImageBarrier(VkImage image, VkImageAspectFlags aspect, VkImageLayout oldLayout, VkImageLayout newLayout,
-	VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
-{
-	VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	b.srcStageMask = srcStage;
-	b.srcAccessMask = srcAccess;
-	b.dstStageMask = dstStage;
-	b.dstAccessMask = dstAccess;
-	b.oldLayout = oldLayout;
-	b.newLayout = newLayout;
-	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	b.image = image;
-	b.subresourceRange.aspectMask = aspect;
-	b.subresourceRange.levelCount = 1;
-	b.subresourceRange.layerCount = 1;
-	streamBarrier(&b);
-}
 
 #ifdef __ANDROID__
 static void
@@ -1063,7 +1104,7 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 		att[n].clearValue.color.float32[3] = colf.alpha;
 		n++;
 	}
-	if(target.zb && mode & (Camera::CLEARZ|Camera::CLEARSTENCIL)){
+	if(target.depthView && mode & (Camera::CLEARZ|Camera::CLEARSTENCIL)){
 		VkImageAspectFlags aspect = 0;
 		if(mode & Camera::CLEARZ)
 			aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -1146,8 +1187,9 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 			VkImageBlit blit = {};
 			blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 			blit.srcSubresource.layerCount = 1;
-			blit.srcOffsets[1].x = w;
-			blit.srcOffsets[1].y = h;
+			const VkExtent2D screen = getScreenExtent();
+			blit.srcOffsets[1].x = w*screen.width/vkGlobals.extent.width;
+			blit.srcOffsets[1].y = h*screen.height/vkGlobals.extent.height;
 			blit.srcOffsets[1].z = 1;
 			blit.dstSubresource = blit.srcSubresource;
 			// the swapchain is top down, the texture has gl's rows: flip into rows from the bottom
@@ -1158,7 +1200,7 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 			blit.dstOffsets[1].z = 1;
 			VkImage srcImage = getSwapchainImage();
 			vkCmdBlitImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				natdst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+				natdst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, inScene() ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 
 			transitionColor(cmd, src, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 			transitionRaster(cmd, dst, dstLayout == VK_IMAGE_LAYOUT_UNDEFINED ?
@@ -1188,8 +1230,8 @@ readbackRaster(Raster *raster, uint8 *out)
 	if(fb->type == Raster::CAMERA){
 		image = getSwapchainImage();
 		format = vkGlobals.colorFormat;
-		w = vkGlobals.extent.width;
-		h = vkGlobals.extent.height;
+		w = getScreenExtent().width;
+		h = getScreenExtent().height;
 	}else{
 		VkRaster *nat = GETVKRASTEREXT(fb);
 		image = nat->image;

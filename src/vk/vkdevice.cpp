@@ -31,14 +31,12 @@
 #include "vkrt.h"
 #include "vkcmaa.h"
 #include "vktaa.h"
+#include "vkscene.h"
 #include "vkprofile.h"
 #include "vkstream.h"
 #include "vkcompat.h"
 #include <tracy/Tracy.hpp>
 #include <SDL3/SDL_vulkan.h>
-#ifdef __ANDROID__
-#include <android/native_window.h>
-#endif
 #include <VkBootstrap.h>
 #ifdef _WIN32
 // VK_EXT_full_screen_exclusive's types are windows' (none of its functions are called)
@@ -1264,45 +1262,11 @@ getSwapchainFormatName(void)
 	}
 }
 
-static float32 surfaceScale = 1.0f;
-
-void
-setSurfaceScale(float32 scale)
-{
-	surfaceScale = scale;
-}
-
-void
-scaleToSurface(int32 *w, int32 *h)
-{
-#ifdef __ANDROID__
-	if(surfaceScale < 1.0f && *w > 0 && *h > 0){
-		*w = std::max((int32)(*w*surfaceScale + 2.0f) & ~3, 4);
-		*h = std::max((int32)(*h*surfaceScale + 2.0f) & ~3, 4);
-	}
-#endif
-}
-
-#ifdef __ANDROID__
-// what the surface was last asked to have
-static int32 askedWidth, askedHeight;
-#endif
-
 static bool32
 createSwapchain(void)
 {
 	int w, h;
 	SDL_GetWindowSizeInPixels(vkGlobals.window, &w, &h);
-#ifdef __ANDROID__
-	scaleToSurface(&w, &h);
-	ANativeWindow *native = (ANativeWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(vkGlobals.window),
-		SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nil);
-	// the surface's current extent follows it
-	if(native && w > 0 && h > 0)
-		ANativeWindow_setBuffersGeometry(native, w, h, 0);
-	askedWidth = w;
-	askedHeight = h;
-#endif
 
 	vkb::SwapchainBuilder builder(vkGlobals.physDevice, vkGlobals.device, vkGlobals.surface,
 		vkGlobals.queueFamily, vkGlobals.queueFamily);
@@ -1487,8 +1451,8 @@ createMsaaImage(VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags asp
 	VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	ici.imageType = VK_IMAGE_TYPE_2D;
 	ici.format = format;
-	ici.extent.width = vkGlobals.extent.width;
-	ici.extent.height = vkGlobals.extent.height;
+	ici.extent.width = getSceneExtent().width;
+	ici.extent.height = getSceneExtent().height;
 	ici.extent.depth = 1;
 	ici.mipLevels = 1;
 	ici.arrayLayers = 1;
@@ -1510,7 +1474,7 @@ createMsaaImage(VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags asp
 	return VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, view));
 }
 
-// (re)makes the attachments for the requested level and the swapchain size, outside a frame
+// (re)makes the attachments for the requested level and the world's size, outside a frame
 static void
 updateMsaa(void)
 {
@@ -1524,8 +1488,8 @@ updateMsaa(void)
 	while(samples*2 <= n)
 		samples *= 2;
 	if(samples == vkGlobals.msaaSamples &&
-	   (samples == 1 || vkGlobals.msaaExtent.width == vkGlobals.extent.width &&
-	                    vkGlobals.msaaExtent.height == vkGlobals.extent.height))
+	   (samples == 1 || vkGlobals.msaaExtent.width == getSceneExtent().width &&
+	                    vkGlobals.msaaExtent.height == getSceneExtent().height))
 		return;
 
 	deviceWaitIdle();
@@ -1533,7 +1497,7 @@ updateMsaa(void)
 	if(samples == 1)
 		return;
 	vkGlobals.msaaSamples = samples;
-	vkGlobals.msaaExtent = vkGlobals.extent;
+	vkGlobals.msaaExtent = getSceneExtent();
 	// the passes over it, the ray traced shadows and the ssao, sample the depth
 	bool32 readDepth = (vkGlobals.props.limits.sampledImageDepthSampleCounts & samples) != 0;
 	if(!createMsaaImage(vkGlobals.colorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -1588,16 +1552,6 @@ getSurfaceSize(int *w, int *h)
 	if(res == VK_SUCCESS && caps.currentExtent.width != 0xFFFFFFFF){
 		*w = caps.currentExtent.width;
 		*h = caps.currentExtent.height;
-#ifdef __ANDROID__
-		// it stays what the last swapchain asked for
-		int ww, wh;
-		SDL_GetWindowSizeInPixels(vkGlobals.window, &ww, &wh);
-		scaleToSurface(&ww, &wh);
-		if(*w > 0 && *h > 0 && ww > 0 && wh > 0 && (ww != askedWidth || wh != askedHeight)){
-			*w = ww;
-			*h = wh;
-		}
-#endif
 		return;
 	}
 	SDL_GetWindowSizeInPixels(vkGlobals.window, w, h);
@@ -1847,6 +1801,7 @@ beginFrame(void)
 				setMinimized(1);
 		}
 	}
+	sceneNewFrame();
 	updateMsaa();
 
 	{
@@ -1915,6 +1870,8 @@ beginFrame(void)
 VkImage
 getSwapchainImage(void)
 {
+	if(inScene())
+		return getSceneImage();
 	if(gammaIndirect)
 		return gammaImage;
 	return vkGlobals.minimized ? vkGlobals.standinImage : vkGlobals.images[vkGlobals.imageIndex];
@@ -1923,6 +1880,8 @@ getSwapchainImage(void)
 VkImageView
 getSwapchainView(void)
 {
+	if(inScene())
+		return getSceneView();
 	if(gammaIndirect)
 		return gammaView;
 	return vkGlobals.minimized ? vkGlobals.standinView : vkGlobals.imageViews[vkGlobals.imageIndex];
@@ -1931,6 +1890,8 @@ getSwapchainView(void)
 VkImageLayout*
 getSwapchainLayout(void)
 {
+	if(inScene())
+		return getSceneLayout();
 	if(gammaIndirect)
 		return &gammaImageLayout;
 	return vkGlobals.minimized ? &vkGlobals.standinLayout : &vkGlobals.imageLayouts[vkGlobals.imageIndex];
@@ -2092,9 +2053,8 @@ closeGamma(void)
 	gammaLocalSetLayout = VK_NULL_HANDLE;
 }
 
-// the curve over the swapchain image's format
-static bool32
-makeGammaPipeline(VkPipelineLayout layout, const uint32 *frag, size_t fragSize, VkPipeline *pipeline)
+bool32
+makeScreenPipeline(VkPipelineLayout layout, const uint32 *frag, size_t fragSize, VkPipeline *pipeline, VkFormat depthFormat)
 {
 	VkShaderModule vs, fs;
 	VkShaderModuleCreateInfo mci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
@@ -2138,8 +2098,13 @@ makeGammaPipeline(VkPipelineLayout layout, const uint32 *frag, size_t fragSize, 
 	VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
 	ri.colorAttachmentCount = 1;
 	ri.pColorAttachmentFormats = &vkGlobals.colorFormat;
+	ri.depthAttachmentFormat = depthFormat;
+	if(hasStencil(depthFormat))
+		ri.stencilAttachmentFormat = depthFormat;
+	VkPipelineDepthStencilStateCreateInfo dss = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	VkGraphicsPipelineCreateInfo gpi = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
 	gpi.pNext = &ri;
+	gpi.pDepthStencilState = &dss;
 	gpi.stageCount = 2;
 	gpi.pStages = stages;
 	gpi.pVertexInputState = &vi;
@@ -2188,7 +2153,7 @@ createGammaLocal(void)
 		w.pImageInfo = &img;
 		vkUpdateDescriptorSets(vkGlobals.device, 1, &w, 0, nil);
 	}
-	if(!makeGammaPipeline(gammaLocalLayout, gamma_local_frag_spv, sizeof(gamma_local_frag_spv), &gammaLocalPipeline)){
+	if(!makeScreenPipeline(gammaLocalLayout, gamma_local_frag_spv, sizeof(gamma_local_frag_spv), &gammaLocalPipeline)){
 		destroyGammaTarget();
 		return 0;
 	}
@@ -2240,7 +2205,7 @@ createGammaTarget(void)
 	w.pImageInfo = &img;
 	vkUpdateDescriptorSets(vkGlobals.device, 1, &w, 0, nil);
 
-	if(!makeGammaPipeline(gammaLayout, gamma_frag_spv, sizeof(gamma_frag_spv), &gammaPipeline)){
+	if(!makeScreenPipeline(gammaLayout, gamma_frag_spv, sizeof(gamma_frag_spv), &gammaPipeline)){
 		destroyGammaTarget();
 		return 0;
 	}
@@ -2542,6 +2507,7 @@ showRaster(Raster *raster, uint32 flags)
 	if(!vkGlobals.frameStarted)
 		return;
 	endRendering();
+	dropScene();
 	resolveColor();
 	// everything queued goes in before the frame ends. optimisation: the present thread waits for it, the next frame doesn't
 	VkCommandBuffer cmd = vkGlobals.minimized ? VK_NULL_HANDLE : streamTailCmd();
@@ -3359,6 +3325,7 @@ termVulkan(void)
 	closeGamma();
 	closeCmaa();
 	closeTaa();
+	closeScene();
 	closeState();
 	closeRt();
 	closeTarget();

@@ -17,6 +17,7 @@
 #include "vkraster.h"
 #include "vkstate.h"
 #include "vktarget.h"
+#include "vkscene.h"
 #include "vkrt.h"
 #include "vkcmaa.h"
 #include "vkprofile.h"
@@ -458,7 +459,8 @@ void
 cmaa(int32 quality)
 {
 	assert(quality >= 0 && quality < NUM_CMAA_QUALITIES);
-	if(!vkGlobals.frameStarted || !cmaaSupported() || vkGlobals.extent.width > CMAA_MAX_SIZE || vkGlobals.extent.height > CMAA_MAX_SIZE)
+	const VkExtent2D screen = getScreenExtent();
+	if(!vkGlobals.frameStarted || !cmaaSupported() || screen.width > CMAA_MAX_SIZE || screen.height > CMAA_MAX_SIZE)
 		return;
 	// a frame has one set
 	if(cmaaFrame == vkGlobals.frameIndex+1)
@@ -474,7 +476,7 @@ cmaa(int32 quality)
 	}
 	CmaaRecord rec;
 	rec.threshold = cmaaThresholds[quality];
-	rec.fresh = cmaaTarget.extent.width != vkGlobals.extent.width || cmaaTarget.extent.height != vkGlobals.extent.height;
+	rec.fresh = cmaaTarget.extent.width != screen.width || cmaaTarget.extent.height != screen.height;
 	if(rec.fresh){
 		if(cmaaTarget.buffer){
 			CmaaTarget *old = rwNewT(CmaaTarget, 1, MEMDUR_EVENT | ID_DRIVER);
@@ -482,7 +484,7 @@ cmaa(int32 quality)
 			deferDestroy(destroyCmaaTargetCB, old);
 		}
 		// no memory for it now, maybe the next frame
-		if(!createCmaaTarget(&cmaaTarget, vkGlobals.extent))
+		if(!createCmaaTarget(&cmaaTarget, screen))
 			return;
 	}
 	const VkPipelineStageFlags2 readers = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;

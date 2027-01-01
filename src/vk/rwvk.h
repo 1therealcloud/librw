@@ -153,9 +153,14 @@ void preferRgba8Swapchain(bool32 enabled);
 // the folder of the pipeline cache files, utf-8. Set before device creation, the working folder without it
 void setCacheDir(const char *path);
 const char *getSwapchainFormatName(void);
-// android: the window's images are this part of its size, the system stretches them over it. nothing elsewhere
-void setSurfaceScale(float32 scale);
-void scaleToSurface(int32 *w, int32 *h);
+// what's drawn between beginScene and endScene is this part of the screen's width and height, endScene stretches it over
+// the screen. the cameras keep the screen's size. what's drawn to the screen after it, or in a frame without it, has an
+// empty depth buffer of its own. 1 draws to the screen at once
+void setSceneScale(float32 scale);
+void beginScene(void);
+void endScene(Camera *cam);
+// for the rasters that follow the world's size
+void scaleToScene(int32 *w, int32 *h);
 
 // a tracy zone over its scope, on the cpu and in the frame's commands, for the game's passes. nothing without
 // TRACY_ENABLE

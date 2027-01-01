@@ -60,7 +60,7 @@ bool hasStencil(VkFormat fmt);
 void transitionRaster(VkCommandBuffer cmd, Raster *raster, VkImageLayout layout);
 // into the frame's command buffer with the queued draws (vkstream.h), for what goes through them after it
 void queueTransitionRaster(Raster *raster, VkImageLayout layout);
-bool32 resizeZbuffer(Raster *raster);
+bool32 resizeZbuffer(Raster *raster, int32 width, int32 height);
 // a camera texture of format that librw fills, sampled, with up to levels mip levels. the resize keeps the raster,
 // it makes a new image when the size or the format changed and returns 1 if it has one
 Raster *createCopyCameraTexture(int32 width, int32 height, VkFormat format, int32 levels, VkImageUsageFlags usage);

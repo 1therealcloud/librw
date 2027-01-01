@@ -15,6 +15,7 @@
 #include "rwvk.h"
 #include "rwvkpipe.h"
 #include "vkdevice.h"
+#include "vkscene.h"
 #include "vkshader.h"
 #include "vkstate.h"
 #include "vkpipe.h"
@@ -509,13 +510,14 @@ prepareMotion(MotionPass *pass, VkImageView depth)
 		closeMotion();
 		return VK_NULL_HANDLE;
 	}
-	if(motionImage.extent.width != vkGlobals.extent.width || motionImage.extent.height != vkGlobals.extent.height){
+	const VkExtent2D screen = getScreenExtent();
+	if(motionImage.extent.width != screen.width || motionImage.extent.height != screen.height){
 		if(motionImage.image){
 			MotionImage *old = rwNewT(MotionImage, 1, MEMDUR_EVENT | ID_DRIVER);
 			*old = motionImage;
 			deferDestroy(destroyMotionImageCB, old);
 		}
-		if(!createMotionImage(&motionImage, vkGlobals.extent))
+		if(!createMotionImage(&motionImage, screen))
 			return VK_NULL_HANDLE;
 	}
 	pass->image = motionImage.image;

@@ -53,16 +53,17 @@ hasStencil(VkFormat fmt)
 		fmt == VK_FORMAT_D16_UNORM_S8_UINT;
 }
 
+// of the raster's size unless another one is given
 static bool
-createImage(Raster *raster, VkImageUsageFlags usage)
+createImage(Raster *raster, VkImageUsageFlags usage, int32 width = 0, int32 height = 0)
 {
 	VkRaster *natras = GETVKRASTEREXT(raster);
 
 	VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	ici.imageType = VK_IMAGE_TYPE_2D;
 	ici.format = natras->format;
-	ici.extent.width = raster->width;
-	ici.extent.height = raster->height;
+	ici.extent.width = width ? width : raster->width;
+	ici.extent.height = height ? height : raster->height;
 	ici.extent.depth = 1;
 	ici.mipLevels = natras->numMips;
 	ici.arrayLayers = 1;
@@ -84,8 +85,8 @@ createImage(Raster *raster, VkImageUsageFlags usage)
 		return false;
 	}
 	natras->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-	natras->imageWidth = raster->width;
-	natras->imageHeight = raster->height;
+	natras->imageWidth = ici.extent.width;
+	natras->imageHeight = ici.extent.height;
 
 	VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 	vci.image = natras->image;
@@ -460,7 +461,7 @@ rasterCreateCamera(Raster *raster)
 }
 
 static Raster*
-rasterCreateZbuffer(Raster *raster)
+rasterCreateZbuffer(Raster *raster, int32 width, int32 height)
 {
 	VkRaster *natras = GETVKRASTEREXT(raster);
 
@@ -475,26 +476,26 @@ rasterCreateZbuffer(Raster *raster)
 
 	// saveDepth copies it aside and the copy takes its place, reserveSavedDepth makes it alike
 	if(!createImage(raster, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-	                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+	                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+	                width, height))
 		return nil;
 	return raster;
 }
 
-// a camera's z raster changes size with the window, the image has to follow.
+// a camera's z raster changes size with the window and the world's scale, the image has to follow.
 // returns 1 if it got a new one
 bool32
-resizeZbuffer(Raster *raster)
+resizeZbuffer(Raster *raster, int32 width, int32 height)
 {
 	VkRaster *natras = GETVKRASTEREXT(raster);
 	if(raster->type != Raster::ZBUFFER || natras->image == VK_NULL_HANDLE ||
-	   raster->width <= 0 || raster->height <= 0 ||
-	   natras->imageWidth == raster->width && natras->imageHeight == raster->height)
+	   width <= 0 || height <= 0 || natras->imageWidth == width && natras->imageHeight == height)
 		return 0;
 	waitDrawn();
 	// frames in flight keep the old one
 	destroyImage(natras);
 	rasterReplaced(raster);
-	rasterCreateZbuffer(raster);
+	rasterCreateZbuffer(raster, width, height);
 	return 1;
 }
 
@@ -699,7 +700,7 @@ rasterCreate(Raster *raster)
 		ret = rasterCreateCameraTexture(raster);
 		break;
 	case Raster::ZBUFFER:
-		ret = rasterCreateZbuffer(raster);
+		ret = rasterCreateZbuffer(raster, raster->width, raster->height);
 		break;
 	case Raster::CAMERA:
 		ret = rasterCreateCamera(raster);
