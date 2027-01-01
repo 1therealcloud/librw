@@ -392,8 +392,8 @@ void restoreDepth(void);
 void *destroyNativeData(void *object, int32, int32);
 
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
-// etc1 or etc2 rgb8, opaque. only where vkCaps.etcSupported
-void allocateETC(Raster *raster, int32 numLevels);
+// etc1 or etc2 rgb8, etc2 rgba8 with alpha. only where vkCaps.etcSupported
+void allocateETC(Raster *raster, int32 numLevels, bool32 hasAlpha);
 // 16 bit pixels kept as they are, of the raster's format: C4444 (b4g4r4a4, a in the low bits), C1555 or C565
 void allocate16(Raster *raster, int32 numLevels, bool32 hasAlpha);
 bool32 rasterHasAlpha(Raster *raster);

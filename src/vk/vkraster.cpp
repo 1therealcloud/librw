@@ -351,7 +351,7 @@ getLevelSize(Raster *raster, int32 level)
 
 	// whole 4x4 blocks, the size needn't be a multiple of 4
 	if(natras->isCompressed)
-		return (w+3)/4 * ((h+3)/4) * (natras->dxt <= 1 ? 8 : 16);
+		return (w+3)/4 * ((h+3)/4) * (natras->dxt > 1 || natras->dxt == 0 && natras->hasAlpha ? 16 : 8);
 
 	// halving the stride is wrong for odd widths
 	int s = level > 0 ? w*natras->bpp : raster->originalStride;
@@ -601,19 +601,19 @@ allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha)
 }
 
 void
-allocateETC(Raster *raster, int32 numLevels)
+allocateETC(Raster *raster, int32 numLevels, bool32 hasAlpha)
 {
 #ifdef RW_VULKAN
 	assert(raster->type == Raster::TEXTURE);
 
 	VkRaster *natras = GETVKRASTEREXT(raster);
 	// etc1's blocks are valid etc2 ones
-	natras->format = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
-	// 4x4 in 8 bytes, as dxt1
-	raster->stride = raster->width/2;
+	natras->format = hasAlpha ? VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK : VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+	// 4x4 in 8 bytes as dxt1, or in 16 with alpha
+	raster->stride = hasAlpha ? raster->width : raster->width/2;
 	natras->dxt = 0;
 	natras->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-	natras->hasAlpha = 0;
+	natras->hasAlpha = hasAlpha;
 	natras->bpp = 2;
 	raster->depth = 16;
 
