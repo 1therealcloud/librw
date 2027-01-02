@@ -89,7 +89,8 @@ void rasterReplaced(Raster *raster);	// image or view changed, rebind if bound
 // every submitAndWait. a raster whose useSerial is this was used by commands
 // that have not been submitted yet
 extern uint32 recordSerial;
-VkSampler getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 mipmaps);
+// mipBias: half mips sharper
+VkSampler getSampler(int32 filter, int32 addressU, int32 addressV, int32 maxAniso, bool32 mipmaps, int32 mipBias = 0);
 
 }
 }

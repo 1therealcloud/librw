@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 
 #include "../rwbase.h"
 #include "../rwerror.h"
@@ -65,6 +66,8 @@ static OverlayDepth overlayDepth;
 static std::atomic<float32> wantedScale(1.0f);
 static VkExtent2D frameExtent;
 static bool32 frameScaled;
+static int32 frameMipBias;
+static uint32 mipBiasSerial;
 static bool32 sceneActive;
 
 void setSceneScale(float32 scale) { wantedScale = scale; }
@@ -90,10 +93,21 @@ sceneNewFrame(void)
 		frameExtent.width = w;
 		frameExtent.height = h;
 	}
+	int32 bias = 0;
+#ifndef __APPLE__	// metal's samplers don't have it
+	if(frameScaled)
+		bias = std::min((int32)(-2.0f*std::log2(scale) + 0.5f), (int32)MAX_MIP_BIAS);
+#endif
+	if(bias != frameMipBias){
+		frameMipBias = bias;
+		mipBiasSerial++;
+	}
 }
 
 bool32 sceneScaled(void) { return frameScaled; }
 bool32 inScene(void) { return sceneActive; }
+int32 getSceneMipBias(void) { return frameMipBias; }
+uint32 getSceneMipBiasSerial(void) { return mipBiasSerial; }
 VkExtent2D getSceneExtent(void) { return frameScaled ? frameExtent : vkGlobals.extent; }
 VkExtent2D getScreenExtent(void) { return sceneActive ? frameExtent : vkGlobals.extent; }
 VkImage getSceneImage(void) { return scene.image; }
